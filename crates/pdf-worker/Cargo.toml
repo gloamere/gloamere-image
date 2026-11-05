@@ -7,3 +7,9 @@ license = "MIT OR Apache-2.0"
 description = "Out-of-process PDF page rasteriser for gloamere-image"
 
 [dependencies]
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["Data_Pdf", "Foundation", "Graphics_Imaging", "Storage", "Storage_Streams", "Win32_System_WinRT"] }

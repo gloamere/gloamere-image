@@ -127,3 +127,6 @@ mod tests {
     }
 }
 pub mod supervisor;
+
+#[cfg(windows)]
+pub mod raster;

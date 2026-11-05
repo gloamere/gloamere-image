@@ -2122,6 +2122,10 @@ dependencies = [
 [[package]]
 name = "gloamere-pdf-worker"
 version = "0.7.0"
+dependencies = [
+ "tempfile",
+ "windows",
+]
 
 [[package]]
 name = "gloamere-shell"
