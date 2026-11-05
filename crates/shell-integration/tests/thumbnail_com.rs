@@ -41,6 +41,7 @@ fn sdk_com_sequence_returns_a_real_thumbnail() {
         pixel.copy_from_slice(&[19, 45, 201, 255]);
     }
     std::fs::write(directory.path().join("sample.bmp"), bmp).unwrap();
+    std::fs::write(directory.path().join("invalid.bmp"), b"invalid image data").unwrap();
 
     let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/thumbnail_probe.cpp");
     let compile = Command::new("cl.exe")

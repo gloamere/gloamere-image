@@ -4,6 +4,7 @@
 #include <propsys.h>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 static const GUID CLSID_THUMB = {
     0x6f3a1c71, 0x7c1e, 0x4d2b, {0x9e, 0x52, 0x3b, 0x9e, 0x4c, 0x8a, 0x1d, 0x07}};
@@ -56,6 +57,26 @@ int main() {
     auto pixels = static_cast<const unsigned char*>(info.bmBits);
     check(pixels[0] == 19 && pixels[1] == 45 && pixels[2] == 201 && pixels[3] == 255, "BGRA pixels");
     DeleteObject(bitmap);
+
+    bitmap = nullptr;
+    check(provider->GetThumbnail(512, &bitmap, &alpha) == S_OK && bitmap, "large thumbnail request");
+    check(GetObjectW(bitmap, sizeof(info), &info) == sizeof(info), "large bitmap info");
+    check(info.bmWidth > 0 && info.bmWidth <= 256 && info.bmHeight > 0 && info.bmHeight <= 256 && info.bmBitsPixel == 32, "bounded large thumbnail");
+    DeleteObject(bitmap);
+
+    IThumbnailProvider* failure_provider = nullptr;
+    check(factory->CreateInstance(nullptr, IID_IThumbnailProvider, reinterpret_cast<void**>(&failure_provider)) == S_OK, "create uninitialized thumbnail");
+    bitmap = reinterpret_cast<HBITMAP>(1);
+    check(FAILED(failure_provider->GetThumbnail(96, &bitmap, &alpha)) && !bitmap, "uninitialized provider returns no bitmap");
+    IInitializeWithFile* failure_init = nullptr;
+    check(failure_provider->QueryInterface(IID_IInitializeWithFile, reinterpret_cast<void**>(&failure_init)) == S_OK, "initialize failure fixture");
+    for (auto path : {L"missing.bmp", L"invalid.bmp"}) {
+        check(failure_init->Initialize(path, STGM_READ) == S_OK, "initialize negative case");
+        bitmap = reinterpret_cast<HBITMAP>(1);
+        check(FAILED(failure_provider->GetThumbnail(96, &bitmap, &alpha)) && !bitmap, "invalid image returns no bitmap");
+    }
+    failure_init->Release();
+    failure_provider->Release();
 
     IUnknown *first = nullptr, *second = nullptr;
     check(init->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&first)) == S_OK, "initializer identity");

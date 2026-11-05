@@ -101,6 +101,7 @@ pub(crate) fn menu_group<R>(
 pub(super) struct Probe {
     server: Server,
     pending: Option<(mpsc::SyncSender<String>, Option<PathBuf>, Instant)>,
+    quitting: bool,
 }
 
 fn error(message: impl ToString) -> String {
@@ -117,6 +118,7 @@ impl ImageApp {
         self.probe = Some(Probe {
             server,
             pending: None,
+            quitting: false,
         });
         Ok(())
     }
@@ -142,6 +144,15 @@ impl ImageApp {
         let Some(mut probe) = self.probe.take() else {
             return;
         };
+        if probe.quitting {
+            if probe.server.quit_reply_drained() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(10));
+            }
+            self.probe = Some(probe);
+            return;
+        }
         if let Some((reply, path, started)) = probe.pending.take() {
             if let Some(path) = path {
                 let screenshot = input.events.iter().find_map(|event| match event {
@@ -199,7 +210,8 @@ impl ImageApp {
                     None
                 }
                 Ok(Command::Quit) => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    probe.quitting = true;
+                    ctx.request_repaint_after(std::time::Duration::from_millis(10));
                     Some("{\"ok\":true}".into())
                 }
                 Ok(command) => {
@@ -239,6 +251,57 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
 
     #[test]
+    fn quit_delivers_its_json_reply_before_the_viewer_closes() {
+        let ctx = egui::Context::default();
+        let mut app = ImageApp::from_context(ctx.clone(), "quit-probe-test".into(), None, None);
+        let name = format!(
+            "{}-quit-test-{}",
+            gloamere_ui_probe::pipe::NAME,
+            std::process::id()
+        );
+        app.probe = Some(Probe {
+            server: Server::start(&name, || {}).unwrap(),
+            pending: None,
+            quitting: false,
+        });
+        let client = std::thread::spawn(move || {
+            let mut stream = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(name)
+                .unwrap();
+            stream.write_all(b"quit\n").unwrap();
+            // A queued response must survive until a slow client actually reads it.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let mut reply = String::new();
+            BufReader::new(stream).read_line(&mut reply).unwrap();
+            reply
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let mut input = egui::RawInput::default();
+            app.probe_raw_input(&ctx, &mut input);
+            let mut output = ctx.run_ui(input, |_| {});
+            output.textures_delta.clear();
+            if output.viewport_output.values().any(|viewport| {
+                viewport
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, egui::ViewportCommand::Close))
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "quit did not close the viewport");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(app);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&client.join().unwrap()).unwrap(),
+            serde_json::json!({"ok":true})
+        );
+    }
+
+    #[test]
     fn pipe_drives_viewer_zoom_and_reports_actual_state() {
         let ctx = egui::Context::default();
         let mut app = ImageApp::from_context(ctx.clone(), "probe-test".into(), None, None);
@@ -255,6 +318,7 @@ mod tests {
         app.probe = Some(Probe {
             server,
             pending: None,
+            quitting: false,
         });
         ctx.data_mut(|data| data.insert_temp(egui::Id::new("ui-probe-enabled"), true));
         let (done, results) = mpsc::channel();

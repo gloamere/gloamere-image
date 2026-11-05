@@ -10,10 +10,10 @@ fn write_pdf(path: &Path) {
         "<< /Type /Pages /Count 2 /Kids [3 0 R 5 0 R] >>".to_owned(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << >> /Contents 4 0 R >>"
             .to_owned(),
-        "<< /Length 24 >>\nstream\n1 0 0 rg 0 0 200 100 re f\n\nendstream".to_owned(),
+        "<< /Length 27 >>\nstream\n1 0 0 rg 0 0 200 100 re f\n\nendstream".to_owned(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Resources << >> /Contents 6 0 R >>"
             .to_owned(),
-        "<< /Length 24 >>\nstream\n0 0 1 rg 0 0 100 200 re f\n\nendstream".to_owned(),
+        "<< /Length 27 >>\nstream\n0 0 1 rg 0 0 100 200 re f\n\nendstream".to_owned(),
     ];
     let mut bytes = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();

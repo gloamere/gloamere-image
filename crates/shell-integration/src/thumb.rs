@@ -208,7 +208,7 @@ unsafe extern "system" fn get_thumbnail(
     let Some(source) = source else {
         return E_NOTIMPL;
     };
-    let Some(bitmap) = render_thumbnail(&provider.executable, &source, edge.clamp(16, 4096)) else {
+    let Some(bitmap) = render_thumbnail(&provider.executable, &source, edge.clamp(16, 256)) else {
         return E_NOTIMPL;
     };
     // SAFETY: same slot as above; we own it now.

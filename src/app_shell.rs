@@ -62,17 +62,22 @@ impl ImageApp {
                 .iter()
                 .map(|extension| {
                     let owner = registry::thumbnail_owner(extension);
+                    let (owner, result) = match owner {
+                        Ok(owner) => (owner, None),
+                        Err(error) => (assoc::Owner::Unset, Some(Err(error.to_string()))),
+                    };
                     Choice {
                         extension,
                         selected: owner.is_us(),
                         registered: owner.is_us(),
                         foreign: matches!(owner, assoc::Owner::Other(_)),
-                        result: None,
+                        result,
                     }
                 })
                 .collect()
         });
         ui.label("选中会替换对应扩展名的缩略图提供者；取消仅移除本应用的注册。");
+        ui.small("PSD / PSB / EPS / AI / TGA 的缩略图解码尚未接通；其它格式取决于已安装解码组件。注册成功不等于已验证预览。");
         draw_choices(ui, choices);
         let pending = choices
             .iter()

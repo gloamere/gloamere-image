@@ -10,7 +10,9 @@
 
 use crate::assoc::{self, ExtensionState, Owner, PROGID_PREFIX, Plan};
 use std::ffi::c_void;
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
     RegCreateKeyW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -249,18 +251,30 @@ fn write_named(subkey: &str, name: &str, value: &str) -> Result<(), RegistryErro
 }
 
 /// CLSID currently handling thumbnails for `extension`, if any.
-pub fn thumbnail_owner(extension: &str) -> Owner {
-    let Some(normalized) = assoc::normalize(extension) else {
-        return Owner::Unset;
-    };
-    let path = wide(&format!(
-        r"{CLASSES_ROOT}\{normalized}\ShellEx\{THUMBNAIL_HANDLER}"
-    ));
+pub fn thumbnail_owner(extension: &str) -> Result<Owner, RegistryError> {
+    let normalized = assoc::normalize(extension).ok_or(RegistryError {
+        code: 0,
+        context: "扩展名不合法",
+    })?;
+    read_thumbnail_owner(
+        HKEY_CURRENT_USER,
+        &format!(r"{CLASSES_ROOT}\{normalized}\ShellEx\{THUMBNAIL_HANDLER}"),
+    )
+}
+
+fn read_thumbnail_owner(root: HKEY, path: &str) -> Result<Owner, RegistryError> {
+    let path = wide(path);
     let mut key: HKEY = std::ptr::null_mut();
     // SAFETY: `path` is NUL-terminated; `key` is a valid out pointer.
-    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) };
+    let status = unsafe { RegOpenKeyExW(root, path.as_ptr(), 0, KEY_READ, &mut key) };
+    if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+        return Ok(Owner::Unset);
+    }
     if status != ERROR_SUCCESS {
-        return Owner::Unset;
+        return Err(RegistryError {
+            code: status,
+            context: "读取缩略图注册项",
+        });
     }
     let mut buffer = [0u16; 128];
     let mut length = (buffer.len() * 2) as u32;
@@ -278,17 +292,29 @@ pub fn thumbnail_owner(extension: &str) -> Owner {
     };
     // SAFETY: the key came from a successful open and is closed exactly once.
     unsafe { RegCloseKey(key) };
-    if status != ERROR_SUCCESS || kind != REG_SZ || length < 2 {
-        return Owner::Unset;
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(Owner::Unset);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(RegistryError {
+            code: status,
+            context: "读取缩略图注册值",
+        });
+    }
+    if kind != REG_SZ || length < 2 || length as usize > std::mem::size_of_val(&buffer) {
+        return Err(RegistryError {
+            code: ERROR_INVALID_DATA,
+            context: "缩略图注册值格式无效",
+        });
     }
     let chars = (length as usize / 2).saturating_sub(1).min(buffer.len());
     let value = String::from_utf16_lossy(&buffer[..chars]);
     if value.eq_ignore_ascii_case(assoc::THUMBNAIL_CLSID) {
-        Owner::Us
+        Ok(Owner::Us)
     } else if value.is_empty() {
-        Owner::Unset
+        Ok(Owner::Unset)
     } else {
-        Owner::Other(value)
+        Ok(Owner::Other(value))
     }
 }
 
@@ -354,7 +380,7 @@ pub fn unregister_thumbnail(extension: &str) -> Result<(), RegistryError> {
     let Some(normalized) = assoc::normalize(extension) else {
         return Ok(());
     };
-    if thumbnail_owner(&normalized) != Owner::Us {
+    if thumbnail_owner(&normalized)? != Owner::Us {
         return Ok(());
     }
     delete_tree(&format!(r"{normalized}\ShellEx\{THUMBNAIL_HANDLER}"))
@@ -378,6 +404,17 @@ pub fn notify_shell() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_registry_read_failure_is_not_reported_as_an_absent_handler() {
+        let result =
+            read_thumbnail_owner(std::ptr::null_mut(), r"Software\Classes\does-not-matter");
+        assert!(
+            result.is_err(),
+            "invalid registry handles must remain errors"
+        );
+        assert!(thumbnail_owner("invalid/extension").is_err());
+    }
 
     #[test]
     fn threading_model_does_not_overwrite_the_dll_default_value() {

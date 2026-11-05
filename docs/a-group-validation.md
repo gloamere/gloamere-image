@@ -16,7 +16,10 @@ artifact when it is built elsewhere.
 The probe uses `IInitializeWithFile::QueryInterface(IID_IThumbnailProvider)` on the
 initialized instance. It checks a 96x72 32-bit DIB section, actual BGRA pixels,
 `WTSAT_ARGB` (SDK value **2**), IUnknown identity, reference release and server locks.
-It runs in a child process so access violations become test failures.
+It also covers a 512-pixel request and uninitialized/missing/invalid image failures.
+Large requests return at most 256 pixels, matching the existing bounded decoder;
+the COM API permits thumbnails smaller than the requested maximum. The probe runs
+in a child process so access violations become test failures.
 
 ## PDF worker
 
@@ -84,3 +87,17 @@ the registry regression uses and removes a unique isolated test key.
 The file-initialized COM class sets `DisableProcessIsolation=1`, as required by
 the [Windows SDK guidance](https://learn.microsoft.com/en-us/windows/win32/shell/building-thumbnail-providers).
 The DLL only launches the decoder child; it never decodes inside Explorer.
+
+## Delivery boundaries
+
+This task changes the A-group code and tests. The existing Setup payload manifest
+still packages the original executables; it does **not** yet include the shell DLL
+or PDF helper. The bundle checks above describe a manually staged component
+directory. Building a new installer or publishing those components is a separate
+release change.
+
+Registration success is not decoder acceptance. The pre-existing extension list
+contains PSD/PSB/EPS/AI/TGA, whose thumbnail decoding is not connected in this build.
+RAW and modern formats also depend on the existing preview/codec support. Real
+Explorer activation, the installed component layout, and each target format need
+their own acceptance; the COM regression validates its explicit BMP fixture.
