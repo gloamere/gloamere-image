@@ -2138,6 +2138,10 @@ dependencies = [
 [[package]]
 name = "gloamere-ui-probe"
 version = "0.7.0"
+dependencies = [
+ "egui",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "glob"
@@ -2909,6 +2913,7 @@ dependencies = [
  "env_logger",
  "flate2",
  "gif",
+ "gloamere-ui-probe",
  "image",
  "image-webp",
  "jpeg-decoder",

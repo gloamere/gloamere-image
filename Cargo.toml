@@ -22,6 +22,7 @@ default-members = ["."]
 resolver = "3"
 
 [dependencies]
+gloamere-ui-probe = { path = "crates/ui-probe" }
 zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }
 raw-window-handle = "0.6"
 safeupdate-core = { path = "crates/update-security" }

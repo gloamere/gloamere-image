@@ -262,6 +262,19 @@ pub fn icon_button(
     });
     let color = paint_action_state(ui, &response, enabled, selected, false);
     paint_icon(ui.painter(), rect.center(), icon, color);
+    #[cfg(windows)]
+    crate::app::probe_ui::record(
+        ui.ctx(),
+        match icon {
+            Icon::Plus => "zoom_in".into(),
+            Icon::Minus => "zoom_out".into(),
+            _ => format!("{icon:?}").to_ascii_lowercase(),
+        },
+        icon.label(),
+        &response,
+        false,
+        enabled,
+    );
     action_tooltip(response, icon.label())
 }
 
@@ -369,6 +382,15 @@ impl egui::Widget for CompactAction<'_> {
         });
         let color = paint_action_state(ui, &response, enabled, self.selected, false);
         paint_icon(ui.painter(), rect.center(), self.icon, color);
+        #[cfg(windows)]
+        crate::app::probe_ui::record(
+            ui.ctx(),
+            format!("widget-{:x}", response.id.value()),
+            self.name,
+            &response,
+            false,
+            enabled,
+        );
         action_tooltip(response, self.help)
     }
 }
@@ -448,6 +470,15 @@ impl egui::Widget for ActionButton<'_> {
             } else {
                 colors.text
             },
+        );
+        #[cfg(windows)]
+        crate::app::probe_ui::record(
+            ui.ctx(),
+            format!("widget-{:x}", response.id.value()),
+            self.label,
+            &response,
+            self.full_width,
+            enabled,
         );
         response.on_hover_text(self.label)
     }
@@ -791,6 +822,21 @@ pub fn paint_checker(painter: &egui::Painter, area: Rect, colors: ([u8; 3], [u8;
         }
     }
     painter.add(egui::Shape::mesh(mesh));
+}
+
+pub fn probe_collapsing<R>(
+    ui: &mut egui::Ui,
+    label: &str,
+    body: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::CollapsingResponse<R> {
+    #[cfg(windows)]
+    {
+        crate::app::probe_ui::menu_group(ui, label, body)
+    }
+    #[cfg(not(windows))]
+    {
+        ui.collapsing(label, body)
+    }
 }
 
 #[cfg(test)]

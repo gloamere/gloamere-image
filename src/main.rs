@@ -66,7 +66,11 @@ fn main() {
         return;
     }
 
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let probe_enabled = worker_args.iter().any(|arg| arg == "--ui-probe");
+    let args: Vec<_> = std::env::args_os()
+        .skip(1)
+        .filter(|arg| arg != "--ui-probe")
+        .collect();
     let is_smoke = args.first().is_some_and(|a| a == "--smoke");
     let initial = if is_smoke {
         args.get(2).map(std::path::PathBuf::from)
@@ -254,7 +258,16 @@ fn main() {
         eframe::run_native(
             "gloamere-image（未签名测试版）",
             options,
-            Box::new(move |cc| Ok(Box::new(app::ImageApp::new(cc, initial, smoke)))),
+            Box::new(move |cc| {
+                let mut app = app::ImageApp::new(cc, initial, smoke);
+                #[cfg(windows)]
+                if probe_enabled {
+                    app.enable_probe(&cc.egui_ctx)?;
+                }
+                #[cfg(not(windows))]
+                let _ = probe_enabled;
+                Ok(Box::new(app))
+            }),
         )
     }));
     log::info!("shutdown: eframe returned; renderer/window teardown completed");

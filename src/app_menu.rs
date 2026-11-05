@@ -64,7 +64,7 @@ impl ImageApp {
             close = true;
         }
         ui.separator();
-        ui.collapsing("文件", |ui| {
+        viewer_ui::probe_collapsing(ui, "文件", |ui| {
             let file = self.current_file_path().is_some() && self.work.is_none();
             if ui
                 .add_enabled(
@@ -129,8 +129,8 @@ impl ImageApp {
                 close = true;
             }
         });
-        ui.collapsing("查看", |ui| {
-            ui.collapsing("素材排序与筛选", |ui| {
+        viewer_ui::probe_collapsing(ui, "查看", |ui| {
+            viewer_ui::probe_collapsing(ui, "素材排序与筛选", |ui| {
                 self.browser_sort_filter_ui(ui)
             });
             let alpha = !self.comparison.active()
@@ -141,7 +141,7 @@ impl ImageApp {
                 self.refresh_texture(ctx);
                 self.refresh_pinned_sampler();
             }
-            ui.collapsing("双图 A/B 对比", |ui| {
+            viewer_ui::probe_collapsing(ui, "双图 A/B 对比", |ui| {
                 close |= self.comparison_menu(ui);
             });
             if ui
@@ -199,7 +199,7 @@ impl ImageApp {
                 close = true;
             }
         });
-        ui.collapsing("编辑", |ui| {
+        viewer_ui::probe_collapsing(ui, "编辑", |ui| {
             if ui
                 .add_enabled(
                     ready && !self.undo.is_empty(),
@@ -269,7 +269,7 @@ impl ImageApp {
         appearance_menu
             .response
             .on_hover_text("跟随系统，或为查看器单独选择浅色、深色");
-        ui.collapsing("高级与设置", |ui| {
+        viewer_ui::probe_collapsing(ui, "高级与设置", |ui| {
             if ui
                 .add(
                     ActionButton::new(Icon::Info, "信息 / 安全来源")
@@ -282,12 +282,14 @@ impl ImageApp {
                 self.editing = false;
                 close = true;
             }
-            ui.collapsing("AI 筛选与本地检查", |ui| {
+            viewer_ui::probe_collapsing(ui, "AI 筛选与本地检查", |ui| {
                 self.ai_filter_choices(ui);
                 ui.separator();
                 self.ai_settings_ui(ui);
             });
-            ui.collapsing("应用与组件更新", |ui| self.update_settings_ui(ui));
+            viewer_ui::probe_collapsing(ui, "应用与组件更新", |ui| {
+                self.update_settings_ui(ui)
+            });
             ui.label("画布背景");
             egui::Grid::new("canvas-background-menu")
                 .num_columns(2)

@@ -14,6 +14,9 @@ mod icon_ui;
 mod inspector_ui;
 #[path = "app_menu.rs"]
 mod menu_ui;
+#[cfg(windows)]
+#[path = "app_probe.rs"]
+pub(crate) mod probe_ui;
 #[path = "app_rename.rs"]
 mod rename_ui;
 #[path = "app_stickers.rs"]
@@ -385,6 +388,8 @@ struct ThumbnailEntry {
 }
 
 pub struct ImageApp {
+    #[cfg(windows)]
+    probe: Option<probe_ui::Probe>,
     brand_texture: egui::TextureHandle,
     loader: Loader,
     animation_worker: AnimationWorker,
@@ -687,6 +692,8 @@ impl ImageApp {
         smoke: Option<Smoke>,
     ) -> Self {
         let mut app = Self {
+            #[cfg(windows)]
+            probe: None,
             brand_texture: viewer_ui::load_brand_texture(&ctx),
             loader: Loader::new(ctx.clone()),
             animation_worker: AnimationWorker::new(ctx.clone()),
@@ -4206,6 +4213,12 @@ impl ImageApp {
 }
 
 impl eframe::App for ImageApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        #[cfg(windows)]
+        self.probe_raw_input(ctx, input);
+        #[cfg(not(windows))]
+        let _ = (ctx, input);
+    }
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
     }

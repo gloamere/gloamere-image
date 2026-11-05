@@ -7,3 +7,7 @@ license = "MIT OR Apache-2.0"
 description = "Headless command protocol for driving the gloamere-image UI in tests"
 
 [dependencies]
+egui = { version = "=0.36.2", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes"] }

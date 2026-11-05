@@ -10,6 +10,10 @@
 //! parts that must be exhaustive and boring, so they are separated from the plumbing
 //! that can only be exercised on a live desktop.
 
+pub mod input;
+#[cfg(windows)]
+pub mod pipe;
+
 /// One instruction from the harness.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
