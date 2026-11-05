@@ -512,10 +512,28 @@ pub(super) fn local_path(text: &str) -> ClipboardResult<PathBuf> {
         .map(|(_, ext)| ext.to_ascii_lowercase());
     if !matches!(
         ext.as_deref(),
-        Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "ico")
+        Some(
+            "jpg"
+                | "jpeg"
+                | "png"
+                | "apng"
+                | "gif"
+                | "webp"
+                | "bmp"
+                | "ico"
+                | "tif"
+                | "tiff"
+                | "avif"
+                | "heic"
+                | "heif"
+                | "dng"
+                | "nef"
+                | "arw"
+                | "cr2"
+        )
     ) {
         return Err(ClipboardError::UnsupportedData(
-            "路径必须明确指向 JPEG、PNG、GIF、WebP、BMP 或 ICO 图片",
+            "路径必须明确指向受支持的图片或 RAW 内嵌预览文件",
         ));
     }
     Ok(PathBuf::from(text.replace('/', "\\")))

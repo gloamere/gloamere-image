@@ -193,15 +193,21 @@ impl ImageApp {
         };
         self.loader.clear_cache();
         // Reuse the ordinary open intent so edited pixels still receive the save prompt.
-        let icon_entry = self
+        let image_load = self
             .loaded
             .as_ref()
             .and_then(|image| image.icon.as_ref())
             .map(|icon| {
                 let entry = &icon.entries[icon.selected_index];
-                IconLoad::Reload([entry.width, entry.height], entry.bit_depth)
+                ImageLoad::IconReload([entry.width, entry.height], entry.bit_depth)
+            })
+            .or_else(|| {
+                self.loaded
+                    .as_ref()
+                    .and_then(|image| image.tiff.as_ref())
+                    .map(|tiff| ImageLoad::TiffReload(tiff.selected_index))
             });
-        self.open_or_request(path, icon_entry);
+        self.open_or_request(path, image_load);
     }
 
     pub(super) fn show_current_in_folder(&mut self, ctx: &egui::Context) {

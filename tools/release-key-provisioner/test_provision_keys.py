@@ -4,6 +4,7 @@ These tests must never populate source/bootstrap, Library, or a live repository.
 Set TUF_ROOT_PROBE to the separately built debug verifier for cross-language QA.
 """
 import contextlib
+import ctypes
 import datetime as dt
 import hashlib
 import io
@@ -19,6 +20,47 @@ from unittest.mock import patch
 import provision_keys as p
 
 TEST_PASSWORD = b"EPHEMERAL-NOT-PRODUCTION-TEST-PASSWORD"
+
+
+def windows_acl_snapshot(path):
+    quoted = str(path).replace("'", "''")
+    script = ("$ErrorActionPreference='Stop';"
+              "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);"
+              f"$a=if([IO.File]::GetAttributes('{quoted}') -band [IO.FileAttributes]::Directory)"
+              f"{{[IO.Directory]::GetAccessControl('{quoted}')}}else{{[IO.File]::GetAccessControl('{quoted}')}};"
+              "$u=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;"
+              "$s=$a.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::All);"
+              "@{user=$u;sddl=$s}|ConvertTo-Json -Compress")
+    result = subprocess.run([str(p.windows_system_directory() / "WindowsPowerShell/v1.0/powershell.exe"),
+                             "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+                            check=True, capture_output=True, timeout=20)
+    return json.loads(result.stdout.decode("utf-8-sig"))
+
+
+def create_new_windows_directory_with_acl(path, sddl):
+    """Apply the fixture ACL only when CreateDirectoryW creates this absent object."""
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ulong), ("descriptor", ctypes.c_void_p), ("inherit", ctypes.c_int)]
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_ulong)]
+    convert.restype = ctypes.c_int
+    create = kernel.CreateDirectoryW
+    create.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(SecurityAttributes)]
+    create.restype = ctypes.c_int
+    release = kernel.LocalFree
+    release.argtypes = [ctypes.c_void_p]
+    release.restype = ctypes.c_void_p
+    descriptor = ctypes.c_void_p()
+    if not convert(sddl, 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        attributes = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, 0)
+        if not create(str(path), ctypes.byref(attributes)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        release(descriptor)
 
 
 def sign(body, record):
@@ -191,6 +233,46 @@ class OfflineProvisionerTests(unittest.TestCase):
                 p.windows_private_directory(self.parent / "encrypted-test-file")
             command = run.call_args.args[0]
             self.assertEqual(command[0], str(self.parent / "trusted-system/WindowsPowerShell/v1.0/powershell.exe"))
+
+    def test_windows_owner_rights_alias_requires_verified_current_owner_and_private_grants(self):
+        acl = {"user": "S-1-5-21-TEST", "owner": "S-1-5-21-TEST", "rules": [
+            {"sid": "S-1-3-4", "type": 0, "propagation": 0},
+            {"sid": "S-1-5-18", "type": 0, "propagation": 0}]}
+        cases = [("valid-owner-alias", acl, True),
+                 ("foreign-owner", dict(acl, owner="S-1-5-32-544"), False),
+                 ("authenticated-users", dict(acl, rules=acl["rules"] + [{"sid": "S-1-5-11", "type": 0, "propagation": 0}]), False),
+                 ("non-inherit-only-creator", dict(acl, rules=[{"sid": "S-1-3-0", "type": 0, "propagation": 0}]), False)]
+        for name, value, accepted in cases:
+            with self.subTest(name=name), patch.object(p, "windows_system_directory", return_value=self.parent / "trusted-system"), patch.object(p.subprocess, "run", return_value=SimpleNamespace(stdout=json.dumps(value).encode())):
+                if accepted:
+                    p.windows_private_directory(self.parent)
+                else:
+                    with self.assertRaises(p.Refused):
+                        p.windows_private_directory(self.parent)
+
+    @unittest.skipUnless(os.name == "nt", "native Windows DACL readback")
+    def test_native_windows_private_directory_and_file_audits_do_not_mutate_acls(self):
+        before = windows_acl_snapshot(self.parent)
+        p.private_directory(self.parent)
+        private = self.parent / "EPHEMERAL-ACL-TEST.txt"
+        private.write_bytes(b"EPHEMERAL ACL TEST; NO KEY MATERIAL")
+        file_before = windows_acl_snapshot(private)
+        p.private_file(private)
+        self.assertEqual(windows_acl_snapshot(self.parent), before)
+        self.assertEqual(windows_acl_snapshot(private), file_before)
+
+    @unittest.skipUnless(os.name == "nt", "native Windows ACL-at-creation fixture")
+    def test_native_windows_new_broad_parent_is_refused_without_changing_any_acl(self):
+        before = windows_acl_snapshot(self.parent)
+        exposed = self.parent / "EPHEMERAL-EXPOSED-EMPTY-DIRECTORY"
+        user = before["user"]
+        create_new_windows_directory_with_acl(exposed, f"O:{user}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})(A;OICI;FA;;;WD)")
+        exposed_before = windows_acl_snapshot(exposed)
+        with self.assertRaises(p.Refused):
+            p.validate_vault(exposed / "NEVER-CREATED-vault", test_only=True)
+        self.assertFalse((exposed / "NEVER-CREATED-vault").exists())
+        self.assertEqual(windows_acl_snapshot(exposed), exposed_before)
+        self.assertEqual(windows_acl_snapshot(self.parent), before)
     @unittest.skipUnless(os.environ.get("TUF_ROOT_PROBE"), "debug Rust probe has not been built")
     def test_tough_accepts_root_and_profile_rejects_tampering(self):
         records, root = p.generate_material(TEST_PASSWORD, dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=1))

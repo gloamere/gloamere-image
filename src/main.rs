@@ -157,6 +157,11 @@ fn main() {
                 .position(|value| value == "--icon-entry")
                 .and_then(|index| args.get(index + 1))
                 .and_then(|value| value.to_str()?.parse().ok());
+            smoke.tiff_page = args
+                .iter()
+                .position(|value| value == "--tiff-page")
+                .and_then(|index| args.get(index + 1))
+                .and_then(|value| value.to_str()?.parse().ok());
             smoke.cjk_fallback = args.iter().any(|v| v == "--cjk-fallback");
             smoke.destroy_during_export =
                 args.iter().any(|v| v == "--destroy-device-during-export");

@@ -1,4 +1,7 @@
 //! Nonshipping native fixture; no real installer, registry or permission setters.
+// Keep embedded module tests in their actual library crate. This example is an
+// explicit fixture executable, not a second crate for the library unit tests.
+#![cfg(not(test))]
 #[cfg(windows)]
 use light_image_tool::updater::{Result, UpdateError, storage};
 #[cfg(windows)]
@@ -150,35 +153,6 @@ mod fixture {
             .map(|p| (p.to_owned(), capture(p)))
             .collect();
         let mut rows = Vec::new();
-        for access in [FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY] {
-            let attempt = OpenOptions::new()
-                .access_mode(access)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&root);
-            let error = attempt.as_ref().err().and_then(std::io::Error::raw_os_error);
-            record(&mut rows, &format!("actual_directory_pin_blocks_new_writer_{access:x}"),
-                error == Some(32), serde_json::json!({"access":access,"winerror":error}));
-        }
-        // Create another object, then open its writer before the product pin.
-        // Only this new private object is involved; the root pins stay held.
-        let preopened = root.join("preopened-data-writer");
-        let owner = capture(&root)["sddl"].as_str().unwrap().split("D:").next().unwrap().to_owned();
-        new_directory_from_sddl(&preopened, &format!("{owner}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})", current_user_sid()));
-        let writer = OpenOptions::new().access_mode(FILE_ADD_FILE)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&preopened)?;
-        let before = capture(&preopened);
-        let refused = private_paths::pin_existing_private_tree(&preopened, &preopened);
-        record(&mut rows, "actual_candidate_rejects_preopened_data_writer",
-            matches!(refused, Err(UpdateError::Io(ref e)) if e.raw_os_error() == Some(32)) && capture(&preopened)==before,
-            serde_json::json!({"before":before,"unchanged":capture(&preopened)==before}));
-        drop(writer);
-        let reopened = private_paths::pin_existing_private_tree(&preopened, &preopened)?;
-        record(&mut rows, "candidate_readmission_after_writer_close",
-            capture(&preopened)==before, capture(&preopened));
-        drop(reopened);
         let root_pins = private_paths::ensure_private_tree(&root, &root)?;
         let root_before = capture(&root);
         record(
@@ -187,6 +161,67 @@ mod fixture {
             root_before["protected"] == true,
             root_before.clone(),
         );
+        for access in [
+            FILE_ADD_FILE,
+            FILE_ADD_SUBDIRECTORY,
+            FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY,
+        ] {
+            let attempt = OpenOptions::new()
+                .access_mode(access)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&root);
+            let error = attempt
+                .as_ref()
+                .err()
+                .and_then(std::io::Error::raw_os_error);
+            record(
+                &mut rows,
+                &format!("actual_directory_pin_blocks_new_writer_{access:x}"),
+                error == Some(32),
+                serde_json::json!({"access":access,"winerror":error}),
+            );
+        }
+        // Create another object, then open its writer before the product pin.
+        // Only this new private object is involved; the root pins stay held.
+        let preopened = root.join("preopened-data-writer");
+        let owner = capture(&root)["sddl"]
+            .as_str()
+            .unwrap()
+            .split("D:")
+            .next()
+            .unwrap()
+            .to_owned();
+        new_directory_from_sddl(
+            &preopened,
+            &format!(
+                "{owner}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})",
+                owner.strip_prefix("O:").unwrap()
+            ),
+        );
+        let writer = OpenOptions::new()
+            .access_mode(FILE_ADD_FILE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&preopened)?;
+        let before = capture(&preopened);
+        let refused = private_paths::pin_existing_private_tree(&preopened, &preopened);
+        record(
+            &mut rows,
+            "actual_candidate_rejects_preopened_data_writer",
+            matches!(refused, Err(UpdateError::Io(ref e)) if e.raw_os_error() == Some(32))
+                && capture(&preopened) == before,
+            serde_json::json!({"before":before,"unchanged":capture(&preopened)==before}),
+        );
+        drop(writer);
+        let reopened = private_paths::pin_existing_private_tree(&preopened, &preopened)?;
+        record(
+            &mut rows,
+            "candidate_readmission_after_writer_close",
+            capture(&preopened) == before,
+            capture(&preopened),
+        );
+        drop(reopened);
         let state = root.join("LightImageTool/updater-state");
         let state_pins = private_paths::ensure_private_tree(&root, &state)?;
         let before = capture(&state);

@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -58,6 +59,10 @@ REQUIRED_FILES = {
     "third-party-notices/inventory.json",
 }
 RESERVED_FILES = {"manifest.json", OWNER_MARKER.casefold()}
+CODEC_RUNTIME_PREFIX = "third-party-notices/codecs/runtime/"
+CODEC_MATERIAL_PREFIX = "third-party-notices/codecs/"
+CODEC_CORE_FILES = {"avifdec.exe", "heif-decoder.exe", "heif.dll", "libde265.dll"}
+CODEC_REQUIRED_PACKAGES = {"libavif", "libheif", "libde265", "dav1d", "aom", "libyuv", "libpng", "zlib", "libjpeg-turbo"}
 
 
 def sha256(path: Path) -> str:
@@ -123,13 +128,176 @@ def require_plain_ancestors(path: Path) -> None:
 
 
 def ensure_under_dist(path: Path, project: Path = PROJECT) -> Path:
+    return ensure_under_artifact_root(path, project)
+
+
+def ensure_under_artifact_root(path: Path, project: Path = PROJECT,
+                               artifact_root: Path | None = None) -> Path:
     require_plain_ancestors(path)
-    result = path.resolve()
-    dist = (project / "dist").resolve()
-    result.relative_to(dist)
-    if result == dist:
-        raise ValueError("Choose a subdirectory/file inside dist, not dist itself")
+    root = Path(artifact_root) if artifact_root is not None else project / "dist"
+    require_plain_ancestors(root)
+    if not root.is_absolute():
+        raise ValueError("Artifact root must be an explicit absolute directory")
+    result, root = path.resolve(), root.resolve()
+    if root == Path(root.anchor) or root == project.resolve() or root in project.resolve().parents:
+        raise ValueError("Artifact root must be a dedicated artifact directory")
+    try:
+        result.relative_to(root)
+    except ValueError as error:
+        raise ValueError("Output escapes the declared artifact root") from error
+    if result == root:
+        raise ValueError("Choose a child output, not the artifact root itself")
     return result
+
+
+def codec_runtime_lock(project: Path | None = None) -> dict[str, str]:
+    project = PROJECT if project is None else project
+    lock = load_json(project / "src/modern_formats/codecs-lock.json")
+    files = lock.get("files")
+    if lock.get("schema") != 1 or not isinstance(files, dict) or not 4 <= len(files) <= 32 or not CODEC_CORE_FILES.issubset(files):
+        raise ValueError("Missing or incomplete fixed codec runtime lock")
+    check_path_collisions(list(files))
+    for name, digest in files.items():
+        safe_relative_path(name)
+        if "/" in name or Path(name).suffix.lower() not in (".exe", ".dll") or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("Invalid fixed codec runtime identity")
+    return files
+
+
+def codec_distribution_lock(project: Path | None = None) -> dict:
+    project = PROJECT if project is None else project
+    lock = load_json(project / "scripts/codec-distribution-lock.json")
+    materials, packages = lock.get("materials"), lock.get("packages")
+    if lock.get("schema") != 1 or not isinstance(materials, dict) or not materials or not isinstance(packages, list) or not packages:
+        raise ValueError("Missing fixed codec corresponding-source/license inventory")
+    check_path_collisions(list(materials))
+    for relative, item in materials.items():
+        safe_relative_path(relative)
+        if not relative.startswith("materials/") or not isinstance(item, dict) or not isinstance(item.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"]) or item.get("role") not in (
+            "license", "patent", "corresponding_source", "build_instructions", "upstream_binary", "redistribution_notice") or not isinstance(item.get("source_url"), str) or not item["source_url"]:
+            raise ValueError("Invalid codec source/license material identity")
+    names, referenced, assigned_runtime = set(), set(), set()
+    pins = codec_runtime_lock(project)
+    for package in packages:
+        if not isinstance(package, dict):
+            raise ValueError("Invalid codec package record")
+        for key in ("name", "version", "license", "repository"):
+            if not isinstance(package.get(key), str) or not package[key]:
+                raise ValueError("Incomplete codec package identity")
+        package_id = safe_relative_path(package["name"] + "-" + package["version"])
+        if "/" in package_id or package["name"] in names:
+            raise ValueError("Duplicate or invalid codec package")
+        names.add(package["name"])
+        paths, runtime = package.get("material_paths"), package.get("runtime_files")
+        if not isinstance(paths, list) or not paths or len(paths) != len(set(paths)) or not set(paths).issubset(materials) or not isinstance(runtime, list) or len(runtime) != len(set(runtime)) or not set(runtime).issubset(pins) or assigned_runtime.intersection(runtime):
+            raise ValueError("Codec materials or runtime ownership are incomplete")
+        roles = {materials[path]["role"] for path in paths}
+        if "license" not in roles or ("LGPL" in package["license"] and not {"corresponding_source", "build_instructions"}.issubset(roles)):
+            raise ValueError("Codec LGPL corresponding source or rebuild instructions are missing")
+        referenced.update(paths)
+        assigned_runtime.update(runtime)
+    if not CODEC_REQUIRED_PACKAGES.issubset(names) or referenced != set(materials) or assigned_runtime != set(pins):
+        raise ValueError("Codec dependency, source/license or runtime inventory is incomplete")
+    return lock
+
+
+def codec_inventory(codecs_root: Path, project: Path | None = None) -> tuple[list[dict], list[tuple[Path, str]]]:
+    project = PROJECT if project is None else project
+    pins, distribution = codec_runtime_lock(project), codec_distribution_lock(project)
+    require_plain_ancestors(codecs_root)
+    if load_json(codecs_root / "distribution.json") != distribution:
+        raise ValueError("Codec distribution differs from the fixed source/license lock")
+    copies, records = [], []
+    for name, digest in pins.items():
+        source = codecs_root / "runtime" / name
+        require_plain_ancestors(source)
+        require_regular_file(source)
+        if sha256(source) != digest:
+            raise ValueError("Codec runtime hash mismatch: " + name)
+        with source.open("rb") as stream:
+            if stream.read(2) != b"MZ":
+                raise ValueError("Expected Windows codec executable/library: " + name)
+        copies.append((source, "codecs/runtime/" + name))
+    for relative, item in distribution["materials"].items():
+        source = codecs_root / relative
+        require_plain_ancestors(source)
+        require_regular_file(source)
+        if sha256(source) != item["sha256"]:
+            raise ValueError("Codec source/license material hash mismatch: " + relative)
+        copies.append((source, "codecs/" + relative))
+    runtime_lock = project / "src/modern_formats/codecs-lock.json"
+    material_lock = project / "scripts/codec-distribution-lock.json"
+    copies.extend([(runtime_lock, "codecs/codecs-lock.json"), (material_lock, "codecs/distribution.json")])
+    for package in distribution["packages"]:
+        record = {key: package[key] for key in ("name", "version", "license", "repository")}
+        record.update(external_codec=True, notices=[], bundled_notices=[], bundled_runtime=[])
+        for relative in package["material_paths"]:
+            item = distribution["materials"][relative]
+            record["bundled_notices"].append({"original_published_path": item["source_url"],
+                "payload_path": CODEC_MATERIAL_PREFIX + relative, "sha256": item["sha256"], "role": item["role"]})
+        for name in package["runtime_files"]:
+            record["bundled_runtime"].append({"original_published_path": package["repository"],
+                "payload_path": CODEC_RUNTIME_PREFIX + name, "sha256": pins[name], "role": "runtime"})
+        if package["name"] == "libavif":
+            for source, relative in copies[-2:]:
+                record["bundled_notices"].append({"original_published_path": relative,
+                    "payload_path": "third-party-notices/" + relative, "sha256": sha256(source), "role": "build_metadata"})
+        records.append(record)
+    return records, copies
+
+
+def validate_codec_payload(payload: Path, project: Path | None = None) -> None:
+    project = PROJECT if project is None else project
+    prefix = payload / "third-party-notices/codecs"
+    records, _ = codec_inventory(prefix, project)
+    inventory = load_json(payload / "third-party-notices/inventory.json")
+    bundled = [record for record in inventory.get("packages", []) if record.get("external_codec")]
+    if bundled != records:
+        raise ValueError("Codec runtime/source/license inventory differs from the fixed distribution")
+    for record in records:
+        for item in record["bundled_notices"] + record["bundled_runtime"]:
+            local = payload / item["payload_path"]
+            require_plain_ancestors(local)
+            require_regular_file(local)
+            if sha256(local) != item["sha256"]:
+                raise ValueError("Codec bundled inventory hash mismatch: " + item["payload_path"])
+
+
+def stage_test_codecs(codecs_root: Path, binary_root: Path, artifact_root: Path,
+                      project: Path | None = None) -> dict:
+    project = PROJECT if project is None else project
+    binary_root = ensure_under_artifact_root(binary_root, project, artifact_root)
+    codec_inventory(codecs_root, project)
+    pins = codec_runtime_lock(project)
+    runtime = binary_root / CODEC_RUNTIME_PREFIX
+    copies = []
+    reused = 0
+    for name, digest in pins.items():
+        destination = runtime / name
+        require_plain_ancestors(destination)
+        if destination.exists():
+            require_regular_file(destination)
+            if sha256(destination) != digest:
+                raise ValueError("Conflicting test codec runtime; existing file is preserved: " + str(destination))
+            reused += 1
+        else:
+            copies.append((codecs_root / "runtime" / name, destination, digest))
+    runtime.mkdir(parents=True, exist_ok=True)
+    for source, destination, digest in copies:
+        # Exclusive creation preserves any concurrently created file as well.
+        with destination.open("xb") as output:
+            try:
+                with source.open("rb") as original:
+                    shutil.copyfileobj(original, output)
+            except BaseException:
+                output.close()
+                destination.unlink()
+                raise
+        if sha256(destination) != digest:
+            destination.unlink()
+            raise ValueError("Test codec runtime changed during copy: " + source.name)
+    return {"test_codec_staging": "passed", "binary_root": str(binary_root),
+            "copied": len(copies), "reused": reused, "pinned_files": len(pins)}
 
 
 def regular_tree(root: Path) -> list[Path]:
@@ -172,7 +340,8 @@ def load_json(path: Path) -> dict:
     return value
 
 
-def validate_payload(payload: Path) -> dict:
+def validate_payload(payload: Path, project: Path | None = None) -> dict:
+    project = PROJECT if project is None else project
     payload = Path(payload)
     actual = {local.relative_to(payload).as_posix() for local in regular_tree(payload)}
     manifest = load_json(payload / "MANIFEST.json")
@@ -201,8 +370,12 @@ def validate_payload(payload: Path) -> dict:
     expected = set(paths) | {"MANIFEST.json"}
     if actual != expected:
         raise ValueError("Unexpected or missing payload files: " + repr(sorted(actual ^ expected)))
-    if not REQUIRED_FILES.issubset(paths):
-        raise ValueError("Required payload files missing: " + repr(sorted(REQUIRED_FILES - set(paths))))
+    codec_files = {CODEC_RUNTIME_PREFIX + name for name in codec_runtime_lock(project)}
+    codec_files.update(CODEC_MATERIAL_PREFIX + relative for relative in codec_distribution_lock(project)["materials"])
+    codec_files.update({"third-party-notices/codecs/codecs-lock.json", "third-party-notices/codecs/distribution.json"})
+    required = REQUIRED_FILES | codec_files
+    if not required.issubset(paths):
+        raise ValueError("Required payload files missing: " + repr(sorted(required - set(paths))))
     for entry in records:
         local = payload / entry["path"]
         require_regular_file(local)
@@ -215,6 +388,7 @@ def validate_payload(payload: Path) -> dict:
         with (payload / name).open("rb") as stream:
             if stream.read(2) != b"MZ":
                 raise ValueError(f"Expected Windows executable: {name}")
+    validate_codec_payload(payload, project)
     return manifest
 
 
@@ -396,13 +570,16 @@ def validate_setup_filename(name: str) -> None:
         raise ValueError("Setup filename exceeds Inno 6.7.3 OriginalFileName capacity (50 UTF-16 units)")
 
 
-def compile_installer(compiler: Path, payload: Path, output: Path) -> dict:
+def compile_installer(compiler: Path, payload: Path, output: Path,
+                      artifact_root: Path | None = None) -> dict:
     if not running_on_windows():
         raise ValueError("Inno compilation requires Windows; use --validate-only elsewhere")
-    payload = ensure_under_dist(payload, PROJECT)
-    output = ensure_under_dist(output, PROJECT)
+    payload = ensure_under_artifact_root(payload, PROJECT, artifact_root)
+    output = ensure_under_artifact_root(output, PROJECT, artifact_root)
     if output == payload or payload in output.parents or output in payload.parents:
         raise ValueError("Payload and installer output must be separate directories")
+    if output.exists():
+        raise ValueError("Use a fresh output directory; release evidence is never overwritten")
     manifest = validate_payload(payload)
     compiler = compiler.resolve(strict=True)
     compiler_metadata = compiler_identity(compiler)
@@ -471,22 +648,32 @@ def main(argv=None) -> int:
     parser.add_argument("--compiler", type=Path, help="Preinstalled official Inno Setup 6.7.3 ISCC.exe")
     parser.add_argument("--payload", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--artifact-root", type=Path, help="Explicit absolute artifact root; payload and output must remain below it")
+    parser.add_argument("--stage-test-codecs", action="store_true")
+    parser.add_argument("--codecs-root", type=Path)
+    parser.add_argument("--binary-root", type=Path)
     parser.add_argument("--validate-only", action="store_true")
     parser.add_argument("--print-version", action="store_true", help="Print the paired Cargo candidate version, without building")
     args = parser.parse_args(argv)
     if args.print_version:
         print(VERSION)
         return 0
+    if args.stage_test_codecs:
+        if args.codecs_root is None or args.binary_root is None or args.artifact_root is None:
+            parser.error("--stage-test-codecs requires --codecs-root, --binary-root and --artifact-root")
+        print(json.dumps(stage_test_codecs(args.codecs_root, args.binary_root, args.artifact_root), indent=2))
+        return 0
     if args.payload is None:
         parser.error("--payload is required unless --print-version")
     if args.validate_only:
+        ensure_under_artifact_root(args.payload, PROJECT, args.artifact_root)
         manifest = validate_payload(args.payload)
         print(json.dumps({"payload_validation": "passed", "files": len(manifest["files"]),
                           "version": manifest["version"], "inno_compile": "not_run"}, indent=2))
     else:
         if args.compiler is None or args.output is None:
             parser.error("--compiler and --output are required unless --validate-only")
-        print(json.dumps(compile_installer(args.compiler, args.payload, args.output), indent=2))
+        print(json.dumps(compile_installer(args.compiler, args.payload, args.output, args.artifact_root), indent=2))
     return 0
 
 

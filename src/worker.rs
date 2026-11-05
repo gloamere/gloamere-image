@@ -247,6 +247,19 @@ fn load_recent(
         file = File::open(path)?;
         before = FileStamp::from_file(&file);
     }
+    // Second tier: a persisted decode for this exact source identity. The stamp is
+    // revalidated against the open handle so a file replaced between scan and read
+    // can never serve another file's pixels.
+    if let Some(key) = before.as_ref().map(|stamp| stamp.source_key(path, 0))
+        && before
+            .as_ref()
+            .is_some_and(|stamp| stamp.matches_current(&file, path))
+        && let Some(mut image) = restore_cached(&key, path, cancel)
+    {
+        cancel.check()?;
+        image.load_ms = started.elapsed().as_millis();
+        return Ok(image);
+    }
     let mut epoch = {
         let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
         cache.stats.misses += 1;
@@ -293,12 +306,137 @@ fn load_recent(
     // snapshot to A's identity; in-place writes and unresolved paths skip caching.
     if let Some(before) = before.filter(|before| before.matches_current(&file, path)) {
         cancel.check()?;
+        persist_if_worthwhile(&before, path, &image, started.elapsed(), cancel);
         let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
         if cache.epoch == epoch {
             cache.insert(before, &image);
         }
     }
     Ok(image)
+}
+
+impl FileStamp {
+    fn source_key(&self, path: &Path, variant: u32) -> crate::pixel_cache::SourceKey {
+        crate::pixel_cache::SourceKey::new(path, self.bytes, Some(self.modified), variant)
+    }
+}
+
+/// A decode slower than this is worth reusing; faster ones would spend more time
+/// writing the record than they save.
+const PERSIST_MIN_DECODE_MS: u128 = 350;
+
+/// Rebuild a [`LoadedImage`] from a persisted decode.
+///
+/// Anything the record cannot describe — animation frames, icon directories, TIFF
+/// pages, RAW inspection structures — is simply absent, which is why only plain
+/// single-image decodes are ever persisted.
+fn restore_cached(
+    key: &crate::pixel_cache::SourceKey,
+    path: &Path,
+    cancel: &Cancellation,
+) -> Option<LoadedImage> {
+    let cache = crate::pixel_cache::shared()?;
+    let record = cache.load(key)?;
+    cancel.check().ok()?;
+    let format = pipeline::input_format_from_cache_tag(record.header.format)?;
+    let (width, height) = record.dimensions();
+    let buffer = image::RgbaImage::from_raw(width, height, record.pixels)?;
+    let pixels = crate::memory::Pixels::from_image(buffer).ok()?;
+    cancel.check().ok()?;
+    pixels
+        .prepare_display_with_alpha(cancel, Some(record.header.has_alpha))
+        .ok()?;
+    Some(LoadedImage {
+        animation: None,
+        icon: None,
+        tiff: None,
+        raw: None,
+        path: path.to_path_buf(),
+        pixels: Arc::new(pixels),
+        format,
+        file_bytes: record.header.source_bytes,
+        has_alpha: record.header.has_alpha,
+        orientation: record.header.orientation,
+        color_status: record.color_status,
+        color_managed: record.header.color_managed,
+        source_sha256: record.source_digest,
+        warnings: record.warnings,
+        load_ms: 0,
+    })
+}
+
+fn persist_if_worthwhile(
+    stamp: &FileStamp,
+    path: &Path,
+    image: &LoadedImage,
+    elapsed: std::time::Duration,
+    cancel: &Cancellation,
+) {
+    if elapsed.as_millis() < PERSIST_MIN_DECODE_MS || cancel.check().is_err() {
+        return;
+    }
+    if image.animation.is_some()
+        || image.icon.is_some()
+        || image.tiff.is_some()
+        || image.raw.is_some()
+    {
+        return;
+    }
+    let tag = pipeline::cache_tag(image.format);
+    if tag == 0 {
+        return;
+    }
+    let Some(cache) = crate::pixel_cache::shared() else {
+        return;
+    };
+    let header = crate::cache_format::RecordHeader {
+        width: image.pixels.width(),
+        height: image.pixels.height(),
+        format: tag,
+        orientation: image.orientation,
+        has_alpha: image.has_alpha,
+        color_managed: image.color_managed,
+        source_bytes: image.file_bytes,
+        decode_ms: elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
+        created_unix: SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs()),
+    };
+    let key = stamp.source_key(path, 0);
+    cache.store(
+        &key,
+        header,
+        &image.color_status,
+        &image.source_sha256,
+        &image.warnings,
+        image.pixels.as_raw(),
+    );
+}
+
+fn retry_with_cache_release<T>(
+    cache: &SharedRecentImages,
+    cancel: &Cancellation,
+    mut operation: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    cancel.check()?;
+    let mut result = operation();
+    cancel.check()?;
+    if matches!(&result, Err(ToolError::ResourceBusy(_))) {
+        let released = {
+            let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+            let released = !cache.entries.is_empty();
+            if released {
+                cache.clear();
+            }
+            released
+        };
+        if released {
+            cancel.check()?;
+            result = operation();
+            cancel.check()?;
+        }
+    }
+    result
 }
 
 pub struct LoadRequest {
@@ -343,11 +481,22 @@ impl Loader {
             pipeline::reload_icon(path, dimensions, bit_depth, cancel)
         });
     }
+    pub fn request_tiff_page(&self, request: LoadRequest, index: usize) {
+        self.request_variant(request, move |path, cancel| {
+            pipeline::load_tiff_page(path, index, cancel)
+        });
+    }
+    pub fn request_tiff_reload(&self, request: LoadRequest, index: usize) {
+        self.request_variant(request, move |path, cancel| {
+            pipeline::reload_tiff_page(path, index, cancel)
+        });
+    }
     fn request_variant(
         &self,
         request: LoadRequest,
-        operation: impl FnOnce(&Path, &Cancellation) -> Result<LoadedImage> + Send + 'static,
+        mut operation: impl FnMut(&Path, &Cancellation) -> Result<LoadedImage> + Send + 'static,
     ) {
+        let cache = self.cache.clone();
         self.worker.request_with_operation(
             Request {
                 generation: request.generation,
@@ -355,10 +504,15 @@ impl Loader {
                 cancel: request.cancel,
             },
             move |path, cancel| {
-                let image = operation(path, cancel)?;
-                image
-                    .pixels
-                    .prepare_display_with_alpha(cancel, Some(image.has_alpha))?;
+                // Container selections bypass the default-image cache, but can release its
+                // obsolete entries under pressure. UI-held pixels retain their own ownership.
+                let image = retry_with_cache_release(&cache, cancel, || operation(path, cancel))?;
+                retry_with_cache_release(&cache, cancel, || {
+                    image
+                        .pixels
+                        .prepare_display_with_alpha(cancel, Some(image.has_alpha))
+                        .map(|_| ())
+                })?;
                 cancel.check()?;
                 Ok(image)
             },
@@ -683,6 +837,158 @@ mod tests {
         assert_eq!(attempts, 2);
         assert_eq!(result.path, b);
         assert_eq!(cache.lock().unwrap().entries.len(), 1);
+    }
+
+    #[test]
+    fn variant_budget_retry_releases_only_cache_and_preserves_visible_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("visible.png");
+        fixture(&path, [10, 20, 30, 255]);
+        let visible = pipeline::load(&path, &Cancellation::default()).unwrap();
+        let cache = Arc::new(Mutex::new(RecentImages::default()));
+        cache
+            .lock()
+            .unwrap()
+            .insert(FileStamp::read(&path).unwrap(), &visible);
+        let mut attempts = 0;
+        let loaded = retry_with_cache_release(&cache, &Cancellation::default(), || {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(ToolError::ResourceBusy(
+                    "injected variant decode pressure".into(),
+                ));
+            }
+            assert!(cache.lock().unwrap().entries.is_empty());
+            pipeline::load(&path, &Cancellation::default())
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(loaded.pixels.get_pixel(0, 0).0, [10, 20, 30, 255]);
+        assert_eq!(visible.pixels.get_pixel(0, 0).0, [10, 20, 30, 255]);
+        assert!(!Arc::ptr_eq(&loaded.pixels, &visible.pixels));
+        assert!(cache.lock().unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn variant_budget_retry_requires_cache_and_never_repeats_a_second_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cached.png");
+        fixture(&path, [1, 2, 3, 255]);
+        let cached = pipeline::load(&path, &Cancellation::default()).unwrap();
+        for populated in [false, true] {
+            let cache = Arc::new(Mutex::new(RecentImages::default()));
+            if populated {
+                cache
+                    .lock()
+                    .unwrap()
+                    .insert(FileStamp::read(&path).unwrap(), &cached);
+            }
+            let mut attempts = 0;
+            let result: Result<()> =
+                retry_with_cache_release(&cache, &Cancellation::default(), || {
+                    attempts += 1;
+                    Err(ToolError::ResourceBusy(
+                        "injected persistent pressure".into(),
+                    ))
+                });
+            assert!(matches!(result, Err(ToolError::ResourceBusy(_))));
+            assert_eq!(attempts, if populated { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn variant_nonbudget_errors_and_cancellation_do_not_evict_or_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cached.png");
+        fixture(&path, [1, 2, 3, 255]);
+        let cached = pipeline::load(&path, &Cancellation::default()).unwrap();
+        for cancel_during_operation in [false, true] {
+            let cache = Arc::new(Mutex::new(RecentImages::default()));
+            cache
+                .lock()
+                .unwrap()
+                .insert(FileStamp::read(&path).unwrap(), &cached);
+            let cancel = Cancellation::default();
+            let mut attempts = 0;
+            let result: Result<()> = retry_with_cache_release(&cache, &cancel, || {
+                attempts += 1;
+                if cancel_during_operation {
+                    cancel.cancel();
+                    Err(ToolError::ResourceBusy("cancelled during decode".into()))
+                } else {
+                    Err(ToolError::Invalid("malformed container".into()))
+                }
+            });
+            assert_eq!(attempts, 1);
+            if cancel_during_operation {
+                assert!(matches!(result, Err(ToolError::Cancelled)));
+            } else {
+                assert!(matches!(result, Err(ToolError::Invalid(_))));
+            }
+            assert_eq!(cache.lock().unwrap().entries.len(), 1);
+        }
+    }
+
+    #[test]
+    fn variant_display_preparation_can_release_cache_without_redecoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prepare.png");
+        fixture(&path, [70, 80, 90, 128]);
+        let image = pipeline::load(&path, &Cancellation::default()).unwrap();
+        let cache = Arc::new(Mutex::new(RecentImages::default()));
+        cache
+            .lock()
+            .unwrap()
+            .insert(FileStamp::read(&path).unwrap(), &image);
+        let cancel = Cancellation::default();
+        let mut preparations = 0;
+        retry_with_cache_release(&cache, &cancel, || {
+            preparations += 1;
+            if preparations == 1 {
+                return Err(ToolError::ResourceBusy(
+                    "injected display preparation pressure".into(),
+                ));
+            }
+            assert!(cache.lock().unwrap().entries.is_empty());
+            image
+                .pixels
+                .prepare_display_with_alpha(&cancel, Some(image.has_alpha))
+                .map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(preparations, 2);
+        assert_eq!(image.pixels.get_pixel(0, 0).0, [70, 80, 90, 128]);
+    }
+
+    #[test]
+    fn variant_results_do_not_replace_the_cached_default_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("variants.png");
+        fixture(&path, [1, 2, 3, 255]);
+        let loader = Loader::new(eframe::egui::Context::default());
+        let default = request_image(&loader, &path, 1);
+        loader.request_variant(
+            LoadRequest {
+                generation: 2,
+                path: path.clone(),
+                cancel: Cancellation::default(),
+            },
+            |path, cancel| {
+                let mut image = pipeline::load(path, cancel)?;
+                image.pixels = Arc::new(crate::memory::Pixels::from_image(
+                    image::RgbaImage::from_pixel(2, 3, image::Rgba([70, 80, 90, 255])),
+                )?);
+                Ok(image)
+            },
+        );
+        let response = wait_result(&loader);
+        assert_eq!(response.generation, 2);
+        let variant = response.result.unwrap();
+        assert_eq!(variant.pixels.get_pixel(0, 0).0, [70, 80, 90, 255]);
+        let reopened = request_image(&loader, &path, 3);
+        assert!(Arc::ptr_eq(&reopened.pixels, &default.pixels));
+        assert_eq!(reopened.pixels.get_pixel(0, 0).0, [1, 2, 3, 255]);
+        assert_eq!(loader.cache_stats().entries, 1);
     }
 
     #[test]

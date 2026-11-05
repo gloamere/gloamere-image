@@ -36,6 +36,10 @@ begin
     Description := 'Local JPEG, PNG, GIF and WebP viewer with static-copy editing.';
     ImageLabel := ' JPEG / PNG / GIF / WebP image';
   end;
+  if Profile = dapV07 then begin
+    Description := 'Local image viewer with animation, multi-page TIFF and RAW preview.';
+    ImageLabel := ' image';
+  end;
   AddDefaultAppValue(Values, Root, 'OwnerId', OwnerId);
   AddDefaultAppValue(Values, Root, 'OwnerPath', Path);
   AddDefaultAppValue(Values, Capabilities, 'ApplicationName', LabelName);
@@ -44,9 +48,23 @@ begin
   AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.jpg', 'LightImageTool.Image');
   AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.jpeg', 'LightImageTool.Image');
   AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.png', 'LightImageTool.Image');
-  if Profile = dapV05 then begin
+  if (Profile = dapV05) or (Profile = dapV07) then begin
     AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.gif', 'LightImageTool.Image');
     AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.webp', 'LightImageTool.Image');
+  end;
+  if Profile = dapV07 then begin
+    AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.bmp', 'LightImageTool.Image');
+    AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.ico', 'LightImageTool.Image');
+    AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.apng', 'LightImageTool.Image');
+    AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.tif', 'LightImageTool.Image');
+    AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.tiff', 'LightImageTool.Image');
+    AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.avif', 'LightImageTool.Image');
+    AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.heic', 'LightImageTool.Image');
+    AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.heif', 'LightImageTool.Image');
+    AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.dng', 'LightImageTool.Image');
+    AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.nef', 'LightImageTool.Image');
+    AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.arw', 'LightImageTool.Image');
+    AddDefaultAppValue(Values, Capabilities + '\FileAssociations', '.cr2', 'LightImageTool.Image');
   end;
   AddDefaultAppValue(Values, ProgId, 'OwnerId', OwnerId);
   AddDefaultAppValue(Values, ProgId, 'OwnerPath', Path);
@@ -59,7 +77,7 @@ end;
 
 procedure PopulateDefaultAppValues(var Values: TDefaultAppValues);
 begin
-  PopulateDefaultAppProfile(Values, dapV05);
+  PopulateDefaultAppProfile(Values, dapV07);
 end;
 
 procedure RecordProductDeletion(Key, Name, Text: String);
@@ -106,7 +124,7 @@ var Values: TDefaultAppValues; LabelName, OtherName: String;
 begin
   Result := False;
   LabelName := ProductName; OtherName := LegacyProductName;
-  if (Profile <> dapV05) and not LegacyInstallationOwned then Exit;
+  if (Profile <> dapV05) and (Profile <> dapV07) and not LegacyInstallationOwned then Exit;
   if Profile = dapLegacy then begin
     LabelName := LegacyProductName; OtherName := ProductName;
   end;
@@ -126,7 +144,7 @@ begin
     not RegValueExists(HKCU, 'Software\RegisteredApplications', ProductName) and
     not RegValueExists(HKCU, 'Software\RegisteredApplications', LegacyProductName);
   if Result then Exit;
-  Result := DefaultAppProfileMatches(dapV05) or
+  Result := DefaultAppProfileMatches(dapV07) or DefaultAppProfileMatches(dapV05) or
     DefaultAppProfileMatches(dapV04) or DefaultAppProfileMatches(dapLegacy);
 end;
 
@@ -140,7 +158,7 @@ begin
   PopulateDefaultAppValues(Values);
   for I := 0 to GetArrayLength(Values)-1 do begin
     if not RegWriteStringValue(HKCU, Values[I].Key, Values[I].Name, Values[I].Text) then
-      RaiseException('Cannot register the JPEG / PNG / GIF / WebP candidate handler; restoring the installation snapshot.');
+      RaiseException('Cannot register the image candidate handler; restoring the installation snapshot.');
     AddDefaultAppValue(DefaultAppWrites, Values[I].Key, Values[I].Name, Values[I].Text);
   end;
   if LegacyDiscovery then begin

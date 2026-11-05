@@ -73,30 +73,45 @@ pub enum FormatFilter {
     All,
     Jpeg,
     Png,
+    Apng,
     Gif,
     WebP,
     Bmp,
     Ico,
+    Tiff,
+    Avif,
+    Heif,
+    Raw,
 }
 impl FormatFilter {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 12] = [
         Self::All,
         Self::Jpeg,
         Self::Png,
+        Self::Apng,
         Self::Gif,
         Self::WebP,
         Self::Bmp,
         Self::Ico,
+        Self::Tiff,
+        Self::Avif,
+        Self::Heif,
+        Self::Raw,
     ];
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "全部格式",
             Self::Jpeg => "JPEG",
-            Self::Png => "PNG",
+            Self::Png => "PNG (.png)",
+            Self::Apng => "APNG (.apng)",
             Self::Gif => "GIF",
             Self::WebP => "WebP",
             Self::Bmp => "BMP",
             Self::Ico => "ICO",
+            Self::Tiff => "TIFF",
+            Self::Avif => "AVIF",
+            Self::Heif => "HEIC / HEIF",
+            Self::Raw => "RAW 内嵌预览",
         }
     }
     pub fn matches(self, path: &Path) -> bool {
@@ -110,10 +125,21 @@ impl FormatFilter {
                 extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg")
             }
             Self::Png => extension.eq_ignore_ascii_case("png"),
+            Self::Apng => extension.eq_ignore_ascii_case("apng"),
             Self::Gif => extension.eq_ignore_ascii_case("gif"),
             Self::WebP => extension.eq_ignore_ascii_case("webp"),
             Self::Bmp => extension.eq_ignore_ascii_case("bmp"),
             Self::Ico => extension.eq_ignore_ascii_case("ico"),
+            Self::Tiff => {
+                extension.eq_ignore_ascii_case("tif") || extension.eq_ignore_ascii_case("tiff")
+            }
+            Self::Avif => extension.eq_ignore_ascii_case("avif"),
+            Self::Heif => {
+                extension.eq_ignore_ascii_case("heic") || extension.eq_ignore_ascii_case("heif")
+            }
+            Self::Raw => crate::raw_preview::SUPPORTED_EXTENSIONS
+                .iter()
+                .any(|candidate| extension.eq_ignore_ascii_case(candidate)),
         }
     }
 }
@@ -271,7 +297,23 @@ pub fn supported(path: &Path) -> bool {
     path.extension().is_some_and(|e| {
         matches!(
             e.to_string_lossy().to_ascii_lowercase().as_str(),
-            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "ico"
+            "jpg"
+                | "jpeg"
+                | "png"
+                | "apng"
+                | "gif"
+                | "webp"
+                | "bmp"
+                | "ico"
+                | "tif"
+                | "tiff"
+                | "avif"
+                | "heic"
+                | "heif"
+                | "dng"
+                | "nef"
+                | "arw"
+                | "cr2"
         )
     })
 }
@@ -750,25 +792,48 @@ mod tests {
         assert!(FormatFilter::Jpeg.matches(Path::new("image.JpEg")));
         assert!(!FormatFilter::Jpeg.matches(Path::new("image.png")));
         assert!(FormatFilter::Png.matches(Path::new("image.PNG")));
+        assert!(FormatFilter::Apng.matches(Path::new("image.ApNg")));
+        assert!(!FormatFilter::Png.matches(Path::new("image.apng")));
+        assert!(!FormatFilter::Apng.matches(Path::new("image.png")));
         assert!(FormatFilter::Gif.matches(Path::new("image.GIF")));
         assert!(FormatFilter::WebP.matches(Path::new("image.WeBp")));
         assert!(FormatFilter::Bmp.matches(Path::new("image.BmP")));
         assert!(FormatFilter::Ico.matches(Path::new("image.ICO")));
         assert!(!FormatFilter::Bmp.matches(Path::new("image.ico")));
         assert!(!FormatFilter::Ico.matches(Path::new("image.bmp")));
+        assert!(FormatFilter::Tiff.matches(Path::new("image.TIF")));
+        assert!(FormatFilter::Tiff.matches(Path::new("image.TiFf")));
+        assert!(!FormatFilter::Tiff.matches(Path::new("image.tiff.exe")));
+        assert!(FormatFilter::Avif.matches(Path::new("image.AvIf")));
+        assert!(FormatFilter::Heif.matches(Path::new("image.HEIC")));
+        assert!(FormatFilter::Heif.matches(Path::new("image.HeIf")));
+        for extension in crate::raw_preview::SUPPORTED_EXTENSIONS {
+            assert!(
+                FormatFilter::Raw
+                    .matches(Path::new(&format!("camera.{}", extension.to_uppercase())))
+            );
+        }
+        assert!(!FormatFilter::Raw.matches(Path::new("camera.cr3")));
+        assert!(!FormatFilter::Raw.matches(Path::new("camera.raw")));
+        assert_eq!(FormatFilter::Png.label(), "PNG (.png)");
+        assert_eq!(FormatFilter::Apng.label(), "APNG (.apng)");
         assert!(FormatFilter::All.matches(Path::new("new-file")));
     }
 
     #[test]
-    fn supported_extensions_include_bitmap_and_icon_without_accepting_containers() {
-        for extension in ["jpg", "JPEG", "png", "GIF", "WebP", "BmP", "ICO"] {
+    fn supported_extensions_include_phase_two_formats_without_accepting_other_containers() {
+        for extension in [
+            "jpg", "JPEG", "png", "ApNg", "GIF", "WebP", "BmP", "ICO", "TiF", "TIFF", "AVIF",
+            "HEIC", "heif", "DNG", "nef", "ArW", "CR2",
+        ] {
             assert!(supported(Path::new(&format!("image.{extension}"))));
         }
         for name in [
             "image",
             "image.cur",
             "image.svg",
-            "image.tiff",
+            "image.raw",
+            "image.apng.exe",
             "image.bmp.exe",
         ] {
             assert!(!supported(Path::new(name)), "{name}");
@@ -1116,6 +1181,9 @@ mod tests {
             "image2.GIF",
             "bitmap.BmP",
             "icon.ICO",
+            "animated.ApNg",
+            "scanned.TIF",
+            "pages.TiFf",
             "ignore.cur",
             "ignore.txt",
         ] {
@@ -1124,10 +1192,13 @@ mod tests {
         std::fs::create_dir(dir.path().join("folder.png")).unwrap();
         let source = dir.path().join("z.PNG");
         let listing = scan(&source, &Cancellation::default()).unwrap();
-        assert_eq!(listing.paths.len(), 7);
+        assert_eq!(listing.paths.len(), 10);
         assert_eq!(listing.paths[0].file_name().unwrap(), "a.jpeg");
         assert!(listing.paths.contains(&dir.path().join("bitmap.BmP")));
         assert!(listing.paths.contains(&dir.path().join("icon.ICO")));
+        assert!(listing.paths.contains(&dir.path().join("animated.ApNg")));
+        assert!(listing.paths.contains(&dir.path().join("scanned.TIF")));
+        assert!(listing.paths.contains(&dir.path().join("pages.TiFf")));
         assert!(!listing.truncated);
         let cancel = Cancellation::default();
         cancel.cancel();

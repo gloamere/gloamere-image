@@ -1,15 +1,24 @@
 pub mod ai;
 pub mod animation;
 pub mod browsing;
+pub mod cache_format;
 pub mod cli;
 pub mod clipboard;
+pub mod decode_plan;
 pub mod edit;
 pub mod export;
 pub mod icon_container;
 pub mod memory;
+pub mod modern_formats;
 pub mod pipeline;
+pub mod pixel_cache;
 pub mod provenance;
+pub mod pyramid;
+pub mod raw_preview;
+pub mod resample;
 pub mod settings;
+pub mod thumbnail;
+pub mod tiff_container;
 pub mod updater;
 pub mod worker;
 

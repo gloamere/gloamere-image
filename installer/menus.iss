@@ -63,6 +63,10 @@ procedure InstallMenus;
 begin
   InstallMenu('.jpg'); InstallMenu('.jpeg'); InstallMenu('.png');
   InstallMenu('.gif'); InstallMenu('.webp');
+  InstallMenu('.bmp'); InstallMenu('.ico'); InstallMenu('.apng');
+  InstallMenu('.tif'); InstallMenu('.tiff'); InstallMenu('.avif');
+  InstallMenu('.heic'); InstallMenu('.heif'); InstallMenu('.dng');
+  InstallMenu('.nef'); InstallMenu('.arw'); InstallMenu('.cr2');
 end;
 
 procedure RemoveOwnedMenu(Ext: String);

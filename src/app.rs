@@ -18,6 +18,8 @@ mod menu_ui;
 mod rename_ui;
 #[path = "app_stickers.rs"]
 mod stickers_ui;
+#[path = "app_tiff.rs"]
+mod tiff_ui;
 #[path = "app_update.rs"]
 mod update_ui;
 use crate::app_theme;
@@ -85,15 +87,19 @@ enum PendingIntent {
     Open(PathBuf),
     OpenIconEntry(PathBuf, usize),
     ReloadIcon(PathBuf, [u32; 2], u16),
+    OpenTiffPage(PathBuf, usize),
+    ReloadTiff(PathBuf, usize),
     Clipboard,
     Restore,
     Close,
 }
 
 #[derive(Clone, Copy)]
-enum IconLoad {
-    Entry(usize),
-    Reload([u32; 2], u16),
+enum ImageLoad {
+    IconEntry(usize),
+    IconReload([u32; 2], u16),
+    TiffPage(usize),
+    TiffReload(usize),
 }
 
 enum WorkResult {
@@ -264,6 +270,8 @@ struct Tile {
     y: u32,
     w: u32,
     h: u32,
+    /// Level pixels per base pixel; 1.0 for full resolution.
+    scale: f32,
 }
 pub struct Smoke {
     pub directory: PathBuf,
@@ -278,6 +286,7 @@ pub struct Smoke {
     pub background: Option<CanvasBackground>,
     pub appearance: Option<Appearance>,
     pub icon_entry: Option<usize>,
+    pub tiff_page: Option<usize>,
     pub hide_list: bool,
     pub compare_image: Option<PathBuf>,
     pub inspect_pixels: bool,
@@ -328,6 +337,7 @@ impl Smoke {
             background: None,
             appearance: None,
             icon_entry: None,
+            tiff_page: None,
             hide_list: true,
             compare_image: None,
             inspect_pixels: false,
@@ -387,6 +397,8 @@ pub struct ImageApp {
     loaded: Option<LoadedImage>,
     pixels: Option<Arc<light_image_tool::memory::Pixels>>,
     tiles: Vec<Tile>,
+    /// Pyramid level the current tiles were cut from; 0 is full resolution.
+    display_level: u32,
     canvas_unavailable: bool,
     retired_texture_reservations: Vec<(u64, Arc<light_image_tool::memory::Reservation>)>,
     retired_displays: Vec<(u64, Arc<light_image_tool::memory::PreparedDisplay>)>,
@@ -687,6 +699,7 @@ impl ImageApp {
             loaded: None,
             pixels: None,
             tiles: Vec::new(),
+            display_level: 0,
             canvas_unavailable: false,
             retired_texture_reservations: Vec::new(),
             retired_displays: Vec::new(),
@@ -825,6 +838,8 @@ impl ImageApp {
         if let Some(path) = initial {
             if let Some(index) = app.smoke.as_ref().and_then(|smoke| smoke.icon_entry) {
                 app.open_with_icon_entry(path, Some(index));
+            } else if let Some(index) = app.smoke.as_ref().and_then(|smoke| smoke.tiff_page) {
+                app.open_with_image_request(path, Some(ImageLoad::TiffPage(index)));
             } else {
                 app.open(path);
             }
@@ -892,22 +907,24 @@ impl ImageApp {
     fn open(&mut self, path: PathBuf) {
         self.open_or_request(path, None);
     }
-    fn open_or_request(&mut self, path: PathBuf, icon_entry: Option<IconLoad>) {
+    fn open_or_request(&mut self, path: PathBuf, image_load: Option<ImageLoad>) {
         if self.shutting_down || self.pending_intent.is_some() || self.rename.blocks_document() {
             return;
         }
         if self.unsaved() {
-            self.pending_intent = Some(match icon_entry {
-                Some(IconLoad::Entry(index)) => PendingIntent::OpenIconEntry(path, index),
-                Some(IconLoad::Reload(dimensions, bit_depth)) => {
+            self.pending_intent = Some(match image_load {
+                Some(ImageLoad::IconEntry(index)) => PendingIntent::OpenIconEntry(path, index),
+                Some(ImageLoad::IconReload(dimensions, bit_depth)) => {
                     PendingIntent::ReloadIcon(path, dimensions, bit_depth)
                 }
+                Some(ImageLoad::TiffPage(index)) => PendingIntent::OpenTiffPage(path, index),
+                Some(ImageLoad::TiffReload(index)) => PendingIntent::ReloadTiff(path, index),
                 None => PendingIntent::Open(path),
             });
             self.pending_focus = true;
             return;
         }
-        self.open_with_icon_request(path, icon_entry);
+        self.open_with_image_request(path, image_load);
     }
     fn open_now(&mut self, path: PathBuf) {
         self.open_with_icon_entry(path, None);
@@ -925,12 +942,12 @@ impl ImageApp {
         if index >= icon.entries.len() || index == icon.selected_index {
             return;
         }
-        self.open_or_request(image.path.clone(), Some(IconLoad::Entry(index)));
+        self.open_or_request(image.path.clone(), Some(ImageLoad::IconEntry(index)));
     }
     fn open_with_icon_entry(&mut self, path: PathBuf, icon_entry: Option<usize>) {
-        self.open_with_icon_request(path, icon_entry.map(IconLoad::Entry));
+        self.open_with_image_request(path, icon_entry.map(ImageLoad::IconEntry));
     }
-    fn open_with_icon_request(&mut self, path: PathBuf, icon_entry: Option<IconLoad>) {
+    fn open_with_image_request(&mut self, path: PathBuf, image_load: Option<ImageLoad>) {
         if self.rename.blocks_document() {
             return;
         }
@@ -947,7 +964,15 @@ impl ImageApp {
         self.exported_pixels = None;
         self.thumbnail_worker.cancel();
         self.thumbnail_busy = None;
-        self.thumbnail_cache.retain(|entry| entry.path != path);
+        if let Some(entry) = self
+            .thumbnail_cache
+            .iter_mut()
+            .find(|entry| entry.path == path)
+        {
+            // Keep the previous preview visible until a reload can replace it.
+            entry.retry_attempts = 0;
+            entry.retry_after = Some(Instant::now());
+        }
         self.load_cancel.cancel();
         self.load_cancel = Cancellation::default();
         if let Some(work) = &self.work {
@@ -969,12 +994,14 @@ impl ImageApp {
             path,
             cancel: self.load_cancel.clone(),
         };
-        match icon_entry {
-            Some(IconLoad::Entry(index)) => self.loader.request_icon_entry(request, index),
-            Some(IconLoad::Reload(dimensions, bit_depth)) => {
+        match image_load {
+            Some(ImageLoad::IconEntry(index)) => self.loader.request_icon_entry(request, index),
+            Some(ImageLoad::IconReload(dimensions, bit_depth)) => {
                 self.loader
                     .request_icon_reload(request, dimensions, bit_depth);
             }
+            Some(ImageLoad::TiffPage(index)) => self.loader.request_tiff_page(request, index),
+            Some(ImageLoad::TiffReload(index)) => self.loader.request_tiff_reload(request, index),
             None => self.loader.request(request),
         }
     }
@@ -1014,7 +1041,16 @@ impl ImageApp {
                 self.open_with_icon_entry(path, Some(index));
             }
             PendingIntent::ReloadIcon(path, dimensions, bit_depth) => {
-                self.open_with_icon_request(path, Some(IconLoad::Reload(dimensions, bit_depth)));
+                self.open_with_image_request(
+                    path,
+                    Some(ImageLoad::IconReload(dimensions, bit_depth)),
+                );
+            }
+            PendingIntent::OpenTiffPage(path, index) => {
+                self.open_with_image_request(path, Some(ImageLoad::TiffPage(index)));
+            }
+            PendingIntent::ReloadTiff(path, index) => {
+                self.open_with_image_request(path, Some(ImageLoad::TiffReload(index)));
             }
             PendingIntent::Clipboard => self.open_clipboard_now(ctx),
             PendingIntent::Restore => {
@@ -1229,12 +1265,15 @@ impl ImageApp {
                 }
             });
         if !visible {
-            self.pending_intent = None;
+            self.resolve_pending_choice(3, ctx);
             return;
         }
         self.resolve_pending_choice(choice, ctx);
     }
     fn resolve_pending_choice(&mut self, choice: u8, ctx: &egui::Context) {
+        let closed_focus = (matches!(choice, 2 | 3) && self.pending_intent.is_some())
+            .then(|| ctx.memory(|memory| memory.focused()))
+            .flatten();
         match choice {
             1 => {
                 self.pending_export = true;
@@ -1252,6 +1291,11 @@ impl ImageApp {
             3 => self.pending_intent = None,
             _ => {}
         }
+        if let Some(focused) = closed_focus {
+            // A closed confirmation button must not consume the next viewer shortcut.
+            ctx.memory_mut(|memory| memory.surrender_focus(focused));
+            ctx.request_repaint();
+        }
     }
     fn open_dialog(&mut self) {
         if self.rename.blocks_document() {
@@ -1260,8 +1304,11 @@ impl ImageApp {
         if let Some(path) = rfd::FileDialog::new()
             .set_title("gloamere-image · 打开图片")
             .add_filter(
-                "JPEG / PNG / GIF / WebP / BMP / ICO",
-                &["jpg", "jpeg", "png", "gif", "webp", "bmp", "ico"],
+                "图片 / RAW 内嵌预览",
+                &[
+                    "jpg", "jpeg", "png", "apng", "gif", "webp", "bmp", "ico", "tif", "tiff",
+                    "avif", "heic", "heif", "dng", "nef", "arw", "cr2",
+                ],
             )
             .pick_file()
         {
@@ -1463,6 +1510,13 @@ impl ImageApp {
             return;
         }
         if let Some(path) = self.siblings.get(position).cloned() {
+            if self.requested_path.as_ref() == Some(&path)
+                && (self.loading
+                    || self.error.is_none()
+                        && self.loaded.as_ref().is_some_and(|image| image.path == path))
+            {
+                return;
+            }
             self.open(path);
         }
     }
@@ -1581,6 +1635,11 @@ impl ImageApp {
             .iter()
             .find(|entry| entry.path == response.path)
             .map_or(0, |entry| entry.retry_attempts);
+        let previous_texture = self
+            .thumbnail_cache
+            .iter()
+            .find(|entry| entry.path == response.path)
+            .and_then(|entry| entry.texture.clone());
         let retryable = response
             .result
             .as_ref()
@@ -1593,13 +1652,17 @@ impl ImageApp {
         };
         let retry_after = (retryable && attempts < 3)
             .then(|| Instant::now() + std::time::Duration::from_secs(1 << attempts));
-        let texture = response.result.ok().map(|image| {
-            let color = egui::ColorImage::from_rgba_unmultiplied(
-                [image.width() as usize, image.height() as usize],
-                image.as_raw(),
-            );
-            ctx.load_texture("directory-thumbnail", color, egui::TextureOptions::LINEAR)
-        });
+        let texture = response
+            .result
+            .ok()
+            .map(|image| {
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [image.width() as usize, image.height() as usize],
+                    image.as_raw(),
+                );
+                ctx.load_texture("directory-thumbnail", color, egui::TextureOptions::LINEAR)
+            })
+            .or(previous_texture);
         self.thumbnail_cache
             .retain(|entry| entry.path != response.path);
         while self.thumbnail_cache.len() >= browsing::THUMBNAIL_CACHE_ENTRIES {
@@ -1658,18 +1721,29 @@ impl ImageApp {
         let row_height = 60.0;
         let mut scroll = egui::ScrollArea::vertical()
             .animated(false)
-            .stick_to_bottom(indices.last() == Some(&self.position))
             .id_salt("directory-rows")
             .auto_shrink([false, false]);
         if self.locate_current {
-            scroll = scroll.vertical_scroll_offset(
-                indices
-                    .iter()
-                    .position(|index| *index == self.position)
-                    .unwrap_or(0)
-                    .saturating_sub(1) as f32
-                    * (row_height + ui.spacing().item_spacing.y),
+            let top = indices
+                .iter()
+                .position(|index| *index == self.position)
+                .unwrap_or(0) as f32
+                * (row_height + ui.spacing().item_spacing.y);
+            let state = egui::scroll_area::State::load(
+                ui.ctx(),
+                ui.make_persistent_id(egui::IdSalt::new("directory-rows")),
             );
+            let offset = state
+                .zip(self.list_viewport_rect)
+                .map_or(top, |(state, viewport)| {
+                    // Navigation only scrolls enough to reveal an off-screen row.
+                    // Clicking a visible row must not move the list under the pointer.
+                    state.offset.y.clamp(
+                        (top + row_height - viewport.height()).max(0.0).min(top),
+                        top,
+                    )
+                });
+            scroll = scroll.vertical_scroll_offset(offset);
             self.locate_current = false;
         }
         let mut select = None;
@@ -1834,6 +1908,9 @@ impl ImageApp {
             self.thumbnail_cache
                 .retain(|entry| visible.contains(&entry.path));
         }
+        if let Some(position) = select {
+            self.select_image(position);
+        }
         if self.thumbnail_busy.is_none()
             && !self.loading
             && self.work.is_none()
@@ -1850,9 +1927,6 @@ impl ImageApp {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(16));
         }
-        if let Some(position) = select {
-            self.select_image(position);
-        }
     }
     fn dimensions(&self) -> [u32; 2] {
         self.pixels
@@ -1867,6 +1941,9 @@ impl ImageApp {
         self.crop_selecting = false;
         self.crop_anchor = None;
         self.close_export();
+        // A new document starts at full resolution; the canvas re-selects a level on
+        // its first frame once the fit zoom is known.
+        self.display_level = 0;
         if let Some(image) = self.pixels.clone() {
             if let Err(error) = self.upload_pixels(&image, ctx, &Cancellation::default()) {
                 // Edits have already changed document identity; never label old pixels as the edit.
@@ -1889,6 +1966,17 @@ impl ImageApp {
         if !self.canvas_actions_ready() || self.tiles.is_empty() {
             return;
         }
+        // A sticker is an independent window that pans on its own, so it must capture
+        // full resolution: a level chosen for this window's zoom would visibly blur
+        // as soon as the sticker is zoomed in.
+        if self.display_level != 0 {
+            self.display_level = 0;
+            if let Some(pixels) = self.pixels.clone()
+                && let Err(error) = self.upload_pixels(&pixels, ctx, &Cancellation::default())
+            {
+                log::warn!("创建贴图前恢复全分辨率失败：{error}");
+            }
+        }
         self.status = match self.stickers.push(
             self.document_name(),
             self.dimensions(),
@@ -1907,6 +1995,44 @@ impl ImageApp {
         self.notice_until = Some(Instant::now() + std::time::Duration::from_secs(5));
         ctx.request_repaint();
     }
+    /// Re-cut the display tiles from a coarser pyramid level when the zoom no longer
+    /// needs full resolution.
+    ///
+    /// A 16 MP image fitted to a 900 pt window is drawn at roughly 0.2×, so uploading
+    /// four 2048² tiles (64 MB) to show an image that needs one 1000² level is waste.
+    /// The hysteresis in [`pyramid::Pyramid::pick_level_stable`] keeps a wheel sweep
+    /// from thrashing the upload path.
+    fn sync_display_level(&mut self, ctx: &egui::Context) {
+        if self.loading || self.work.is_some() || self.playback.is_some() {
+            return;
+        }
+        let Some(pixels) = self.pixels.clone() else {
+            return;
+        };
+        // One tile means the image is already smaller than the texture budget.
+        if self.tiles.len() < 2 {
+            return;
+        }
+        let [width, height] = self.dimensions();
+        // Below a few megapixels the coarser level saves neither upload time nor
+        // memory worth the second buffer it has to hold while switching.
+        if u64::from(width) * u64::from(height) < 8_000_000 {
+            return;
+        }
+        let pyramid = light_image_tool::pyramid::Pyramid::new(width, height);
+        let wanted = pyramid.pick_level_stable(self.display_level, self.zoom);
+        if wanted == self.display_level {
+            return;
+        }
+        self.display_level = wanted;
+        if let Err(error) = self.upload_pixels(&pixels, ctx, &Cancellation::default()) {
+            // A failed level switch must not replace a good frame with an error state;
+            // fall back to full resolution on the next frame.
+            log::warn!("切换显示级别到 {wanted} 失败：{error}");
+            self.display_level = 0;
+        }
+        ctx.request_repaint();
+    }
     fn upload_pixels(
         &mut self,
         image: &Arc<light_image_tool::memory::Pixels>,
@@ -1914,7 +2040,7 @@ impl ImageApp {
         cancel: &Cancellation,
     ) -> light_image_tool::Result<()> {
         // Normal loads, edits and animation frames arrive with this work already done off-thread.
-        let display = image.prepare_display(cancel)?.clone();
+        let display = image.prepare_display_level(self.display_level, cancel)?;
         let same_grid = self.tiles.len() == display.tiles.len()
             && !self.tiles.iter().any(|t| {
                 self.comparison.shares_texture(t.texture.id())
@@ -1960,6 +2086,7 @@ impl ImageApp {
                     y: prepared.y,
                     w: w as u32,
                     h: h as u32,
+                    scale: display.scale,
                 });
             }
             self.retire_tiles();
@@ -2218,7 +2345,7 @@ impl ImageApp {
                 self.status = if self.loaded.is_some() {
                     "打开失败；上一张图片仍可查看"
                 } else {
-                    "打开失败；请选择另一张 JPEG / PNG / GIF / WebP / BMP / ICO 图片"
+                    "打开失败；请选择另一张 JPEG / PNG / APNG / GIF / WebP / BMP / ICO / TIFF 图片"
                 }
                 .into();
             }
@@ -2605,6 +2732,19 @@ impl ImageApp {
     }
     fn suggested_export(&self) -> String {
         if let Some(image) = &self.loaded {
+            if image.raw.is_some() {
+                let stem = image.path.file_stem().unwrap_or_default().to_string_lossy();
+                let extension = if self.format == ExportFormat::Png {
+                    "png"
+                } else {
+                    "jpg"
+                };
+                return image
+                    .path
+                    .with_file_name(format!("{stem}-预览-副本.{extension}"))
+                    .to_string_lossy()
+                    .into_owned();
+            }
             return export::suggest_path(&image.path, self.format)
                 .to_string_lossy()
                 .into();
@@ -2622,6 +2762,18 @@ impl ImageApp {
                 "jpg"
             }
         )
+    }
+    fn raw_preview_metadata(&self) -> Option<serde_json::Value> {
+        let image = self.loaded.as_ref()?;
+        let raw = image.raw.as_ref()?;
+        Some(serde_json::json!({
+            "format": raw.format.label(),
+            "embedded_preview_only": true,
+            "raw_dimensions": raw.raw_dimensions,
+            "encoded_preview_dimensions": raw.preview.as_ref().map(|preview| preview.dimensions),
+            "preview_dimensions": image.pixels.dimensions(),
+            "display_dimensions": self.dimensions(),
+        }))
     }
     fn begin_export(&mut self) {
         if self.rename.blocks_document() {
@@ -2809,7 +2961,7 @@ impl ImageApp {
     }
     fn toolbar_metadata(&self, compact: bool) -> String {
         let Some(image) = &self.loaded else {
-            return "JPEG / PNG / GIF / WebP / BMP / ICO".into();
+            return "JPEG / PNG / APNG / GIF / WebP / BMP / ICO / TIFF".into();
         };
         // Navigation selects its target before decoding; metadata follows the
         // image that is still visible until the new image is committed.
@@ -3081,14 +3233,24 @@ impl ImageApp {
             if !self.editing {
                 ui.label(egui::RichText::new(self.document_name()).strong());
                 ui.label(format!("{w} × {h} 像素"));
+                if let Some(raw) = self.loaded.as_ref().and_then(|image| image.raw.as_ref()) {
+                    ui.label(format!("{} · 内嵌 JPEG 预览", raw.format.label()));
+                    if let Some((width, height)) = raw.raw_dimensions {
+                        ui.small(format!("原片 {width} × {height}；当前显示预览 {w} × {h}"));
+                    } else {
+                        ui.small("原片尺寸未提供；当前尺寸仅为内嵌预览");
+                    }
+                    ui.small("复制、贴图、编辑与导出仅处理预览，原片未解码");
+                }
                 self.icon_size_selector(ui);
+                self.tiff_page_selector(ui);
                 ui.separator();
                 self.ai_details(ui);
                 ui.separator();
                 if let Some(image) = &self.loaded {
                     ui.label(format!(
-                        "{:?} · {:.2} MiB",
-                        image.format,
+                        "{} · {:.2} MiB",
+                        tiff_ui::image_format_label(image),
                         image.file_bytes as f64 / 1048576.0
                     ));
                 }
@@ -3287,7 +3449,7 @@ impl ImageApp {
         } else {
             ui.label("打开一张本地图片后，在这里核对尺寸、透明度与来源。");
             ui.separator();
-            ui.small("支持 JPEG / PNG / GIF / WebP / BMP / ICO");
+            ui.small("支持 JPEG / PNG / APNG / GIF / WebP / BMP / ICO / TIFF / AVIF / HEIC，以及 DNG / NEF / ARW / CR2 内嵌预览");
             ui.small("单图最多 1600 万像素、64 MiB");
         }
     }
@@ -3422,6 +3584,7 @@ impl ImageApp {
                 .min((area.height() - 40.0) / base.y)
                 .clamp(0.01, 1.0);
         }
+        self.sync_display_level(ui.ctx());
         if canvas_input && response.dragged_by(egui::PointerButton::Secondary) {
             self.crop_anchor = None;
         }
@@ -3518,11 +3681,11 @@ impl ImageApp {
             .as_ref()
             .is_some_and(|pixels| self.inspector.draw_alpha(&painter, rect, area, pixels));
         for tile in self.tiles.iter().filter(|_| !alpha_drawn) {
-            let min = top + Vec2::new(tile.x as f32, tile.y as f32) * (self.zoom / ppp);
-            let dest = Rect::from_min_size(
-                min,
-                Vec2::new(tile.w as f32, tile.h as f32) * (self.zoom / ppp),
-            );
+            // Tile coordinates are in level pixels, so the level scale folds into the
+            // points-per-pixel step rather than into the tile geometry.
+            let step = self.zoom * tile.scale / ppp;
+            let min = top + Vec2::new(tile.x as f32, tile.y as f32) * step;
+            let dest = Rect::from_min_size(min, Vec2::new(tile.w as f32, tile.h as f32) * step);
             if dest.intersects(area) {
                 painter.image(
                     tile.texture.id(),
@@ -3900,7 +4063,7 @@ impl ImageApp {
                 .default_width(480.0)
                 .max_width((ctx.viewport_rect().width() - 32.0).max(200.0))
                 .show(ctx, |ui| {
-                    ui.label("粘贴或输入 JPEG / PNG / GIF / WebP / BMP / ICO 的本地完整路径");
+                    ui.label("粘贴或输入 JPEG / PNG / APNG / GIF / WebP / BMP / ICO / TIFF 的本地完整路径");
                     accessible_path_input(
                         ui,
                         &mut self.open_path,
@@ -3918,97 +4081,100 @@ impl ImageApp {
         if self.export_dialog {
             let mut visible = true;
             let mut save = false;
-            egui::Window::new("导出新副本")
-                .open(&mut visible)
-                .resizable(false)
-                .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .default_width(480.0)
-                .max_width((ctx.viewport_rect().width() - 32.0).max(200.0))
-                .max_height((ctx.viewport_rect().height() - 60.0).max(120.0))
-                .show(ctx, |ui| {
-                    ui.label("原图保持不变。已存在的文件绝不会被覆盖。");
-                    egui::ScrollArea::vertical()
-                        .id_salt("export-dialog-options")
-                        .max_height((ctx.viewport_rect().height() - 200.0).max(80.0))
-                        .show(ui, |ui| {
-                            let mut selected_format = self.format;
-                            ui.horizontal(|ui| {
-                                ui.selectable_value(
-                                    &mut selected_format,
-                                    ExportFormat::Png,
-                                    "PNG（保留透明度）",
-                                );
-                                ui.selectable_value(
-                                    &mut selected_format,
-                                    ExportFormat::Jpeg,
-                                    "JPEG",
-                                );
-                            });
-                            if selected_format != self.format {
-                                self.set_export_format(selected_format);
-                            }
-                            if self.format == ExportFormat::Jpeg {
-                                ui.add(egui::Slider::new(&mut self.quality, 1..=100).text("质量"));
-                                if self.current_has_alpha {
-                                    ui.horizontal(|ui| {
-                                        ui.label("透明区域背景（缩略预览）");
-                                        ui.color_edit_button_srgb(&mut self.matte);
-                                    });
-                                }
-                            }
-                            ui.label("新文件完整路径");
-                            accessible_path_input(
-                                ui,
-                                &mut self.export_name,
-                                "export-path-input",
-                                ui.available_width(),
+            let raw_preview = self
+                .loaded
+                .as_ref()
+                .is_some_and(|image| image.raw.is_some());
+            egui::Window::new(if raw_preview {
+                "导出 RAW 预览副本"
+            } else {
+                "导出新副本"
+            })
+            .open(&mut visible)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(480.0)
+            .max_width((ctx.viewport_rect().width() - 32.0).max(200.0))
+            .max_height((ctx.viewport_rect().height() - 60.0).max(120.0))
+            .show(ctx, |ui| {
+                ui.label("原图保持不变。已存在的文件绝不会被覆盖。");
+                if raw_preview {
+                    ui.label("仅导出当前内嵌预览及其编辑结果；不输出完整 RAW 原片。");
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("export-dialog-options")
+                    .max_height((ctx.viewport_rect().height() - 200.0).max(80.0))
+                    .show(ui, |ui| {
+                        let mut selected_format = self.format;
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut selected_format,
+                                ExportFormat::Png,
+                                "PNG（保留透明度）",
                             );
-                            if ui
-                                .add(ActionButton::new(Icon::Open, "选择保存位置…"))
-                                .clicked()
-                            {
-                                let ext = if self.format == ExportFormat::Png {
-                                    "png"
-                                } else {
-                                    "jpg"
-                                };
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_title("gloamere-image · 导出新副本")
-                                    .set_file_name(
-                                        PathBuf::from(&self.export_name)
-                                            .file_name()
-                                            .unwrap_or_default()
-                                            .to_string_lossy(),
-                                    )
-                                    .add_filter(ext, &[ext])
-                                    .save_file()
-                                {
-                                    self.export_name = path.to_string_lossy().into();
-                                }
-                            }
-                            if self.format == ExportFormat::Jpeg && self.current_has_alpha {
-                                if let Some(texture) = &self.preview_texture {
-                                    ui.add(
-                                        egui::Image::new(texture).max_size(Vec2::new(360.0, 180.0)),
-                                    );
-                                    ui.small("取样预览，仅展示底色合成；不模拟 JPEG 压缩");
-                                } else {
-                                    ui.small("正在生成底色预览…");
-                                }
-                            }
-                            ui.small(
-                                "副本不继承原 EXIF、位置隐私或 C2PA 有效签名。当前按 sRGB 输出。",
-                            );
+                            ui.selectable_value(&mut selected_format, ExportFormat::Jpeg, "JPEG");
                         });
-                    ui.separator();
-                    save = ui
-                        .add_enabled(
-                            self.work.is_none(),
-                            ActionButton::new(Icon::Export, "导出副本"),
-                        )
-                        .clicked();
-                });
+                        if selected_format != self.format {
+                            self.set_export_format(selected_format);
+                        }
+                        if self.format == ExportFormat::Jpeg {
+                            ui.add(egui::Slider::new(&mut self.quality, 1..=100).text("质量"));
+                            if self.current_has_alpha {
+                                ui.horizontal(|ui| {
+                                    ui.label("透明区域背景（缩略预览）");
+                                    ui.color_edit_button_srgb(&mut self.matte);
+                                });
+                            }
+                        }
+                        ui.label("新文件完整路径");
+                        accessible_path_input(
+                            ui,
+                            &mut self.export_name,
+                            "export-path-input",
+                            ui.available_width(),
+                        );
+                        if ui
+                            .add(ActionButton::new(Icon::Open, "选择保存位置…"))
+                            .clicked()
+                        {
+                            let ext = if self.format == ExportFormat::Png {
+                                "png"
+                            } else {
+                                "jpg"
+                            };
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_title("gloamere-image · 导出新副本")
+                                .set_file_name(
+                                    PathBuf::from(&self.export_name)
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy(),
+                                )
+                                .add_filter(ext, &[ext])
+                                .save_file()
+                            {
+                                self.export_name = path.to_string_lossy().into();
+                            }
+                        }
+                        if self.format == ExportFormat::Jpeg && self.current_has_alpha {
+                            if let Some(texture) = &self.preview_texture {
+                                ui.add(egui::Image::new(texture).max_size(Vec2::new(360.0, 180.0)));
+                                ui.small("取样预览，仅展示底色合成；不模拟 JPEG 压缩");
+                            } else {
+                                ui.small("正在生成底色预览…");
+                            }
+                        }
+                        ui.small("副本不继承原 EXIF、位置隐私或 C2PA 有效签名。当前按 sRGB 输出。");
+                    });
+                ui.separator();
+                save = ui
+                    .add_enabled(
+                        self.work.is_none(),
+                        ActionButton::new(Icon::Export, "导出副本"),
+                    )
+                    .clicked();
+            });
             self.export_dialog = visible;
             if !visible {
                 self.close_export();
@@ -4165,11 +4331,8 @@ impl eframe::App for ImageApp {
                     let mut report = serde_json::json!({"adapter":self.adapter,"image_dimensions":self.dimensions(),"image_loaded":self.loaded.is_some(),"error":self.error,"frames":self.frames,"elapsed_ms":self.start.elapsed().as_millis(),"ui_scale":smoke.scale,"ui_input_tested":false,"workflow":smoke.workflow_result,"idle_seconds":smoke.idle_seconds,"idle_frame_delta":smoke.idle_frames,"idle_focus_start":smoke.idle_focus_start,"idle_lost_focus":smoke.idle_lost_focus,"resident_estimate_bytes":self.resident_estimate(),"owned_budget_bytes":light_image_tool::memory::in_use(),"owned_budget_peak_bytes":light_image_tool::memory::peak(),"evidence":self.evidence});
                     report["browser"] = serde_json::json!({"list_visible":self.preferences.list_visible,"directory_count":self.siblings.len(),"position":self.position,"directory_scanning":self.directory_scanning,"warning":self.directory_warning,"thumbnail_cache_entries":self.thumbnail_cache.len(),"thumbnail_busy":self.thumbnail_busy.is_some(),"background":self.preferences.background});
                     report["appearance"] = serde_json::json!({"preference":self.preferences.appearance,"effective":format!("{:?}",ctx.theme()),"canvas_colors":self.canvas_colors(ctx),"toolbar_island":self.toolbar_layout.as_ref().map(|layout|[layout.island.left(),layout.island.top(),layout.island.width(),layout.island.height()])});
-                    report["image_format"] = self
-                        .loaded
-                        .as_ref()
-                        .map(|image| format!("{:?}", image.format))
-                        .into();
+                    report["image_format"] =
+                        self.loaded.as_ref().map(tiff_ui::image_format_label).into();
                     report["displayed_rgba_sha256"] = self
                         .pixels
                         .as_ref()
@@ -4179,6 +4342,8 @@ impl eframe::App for ImageApp {
                         })
                         .into();
                     report["icon"] = self.loaded.as_ref().and_then(|image| image.icon.as_ref()).map(|icon| serde_json::json!({"selected_index":icon.selected_index,"entries":icon.entries.iter().map(|entry| serde_json::json!({"index":entry.index,"width":entry.width,"height":entry.height,"bit_depth":entry.bit_depth,"encoding":entry.encoding.label()})).collect::<Vec<_>>()})).into();
+                    report["tiff"] = self.loaded.as_ref().and_then(|image| image.tiff.as_ref()).map(|tiff| serde_json::json!({"selected_index":tiff.selected_index,"big_tiff":tiff.big_tiff,"entries":tiff.entries.iter().map(|page| serde_json::json!({"index":page.index,"width":page.width,"height":page.height,"bit_depth":page.bit_depth,"samples":page.samples,"orientation":page.orientation,"has_alpha":page.has_alpha})).collect::<Vec<_>>()})).into();
+                    report["raw"] = self.raw_preview_metadata().into();
                     report["playback"] = self.playback.as_ref().map(|playback| serde_json::json!({"frame_index":playback.frame_index,"traversal":playback.traversal,"elapsed_ms":playback.elapsed.as_millis(),"frame_delay_ms":playback.frame_delay.as_millis(),"ended":playback.ended,"manual_paused":playback.manual_paused,"suspended":playback.suspended,"warning":playback.warning,"loop_policy":format!("{:?}",playback.source.loops)})).into();
                     report["window_chrome"] = serde_json::json!({"custom_frame":true,"height":chrome_ui::HEIGHT,"pin_hit_size":chrome_ui::BUTTON,"pin_glyph_size":16,"document_name":self.document_name(),"file_path":self.current_file_path(),"rename_open":self.rename.is_open(),"rename_busy":self.rename.is_busy()});
                     report["memory_breakdown"] = self.memory_breakdown();
@@ -4291,7 +4456,7 @@ impl eframe::App for ImageApp {
             } else if self.extract_dialog {
                 self.extract_dialog = false;
             } else if self.pending_intent.is_some() && !self.pending_export {
-                self.pending_intent = None;
+                self.resolve_pending_choice(3, &ctx);
             } else if self.path_dialog {
                 self.path_dialog = false;
             } else if self.export_dialog {
@@ -5063,6 +5228,255 @@ mod tests {
         assert!(!app.edited);
     }
     #[test]
+    fn tiff_page_menu_switches_in_background_and_exports_only_the_selected_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pages.tiff");
+        tiff_fixture(&source, &[(4, 3, [20, 40, 60]), (2, 5, [110, 130, 150])]);
+        let original = std::fs::read(&source).unwrap();
+        let (mut app, ctx) = app_with(&source);
+        configure(&ctx);
+        app.info_open = true;
+        app.evidence_attempted = true;
+        let size = Vec2::new(1180.0, 780.0);
+        pointer_ui_size(&mut app, &ctx, vec![], size);
+        let trigger = ctx
+            .data(|data| data.get_temp::<Rect>(egui::Id::new("tiff-page-trigger")))
+            .unwrap();
+        click_at(&mut app, &ctx, trigger.center(), size);
+        pointer_ui_size(&mut app, &ctx, vec![], size);
+        let choice = ctx
+            .data(|data| data.get_temp::<Rect>(egui::Id::new(("tiff-page-choice", 1usize))))
+            .unwrap();
+        let previous = app.pixels.clone().unwrap();
+        for pressed in [true, false] {
+            pointer_ui_size(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(choice.center()),
+                    egui::Event::PointerButton {
+                        pos: choice.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                size,
+            );
+        }
+        assert!(app.loading);
+        assert!(Arc::ptr_eq(app.pixels.as_ref().unwrap(), &previous));
+        assert_eq!(
+            app.loaded
+                .as_ref()
+                .unwrap()
+                .tiff
+                .as_ref()
+                .unwrap()
+                .selected_index,
+            0
+        );
+        wait(&mut app, &ctx);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(app.dimensions(), [2, 5]);
+        assert_eq!(
+            app.pixels.as_ref().unwrap().get_pixel(0, 0).0,
+            [110, 130, 150, 255]
+        );
+        assert_eq!(
+            app.loaded
+                .as_ref()
+                .unwrap()
+                .tiff
+                .as_ref()
+                .unwrap()
+                .selected_index,
+            1
+        );
+        app.begin_export();
+        let output = dir.path().join("selected-page.png");
+        app.export_name = output.to_string_lossy().into_owned();
+        app.start_export(&ctx);
+        wait(&mut app, &ctx);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        let exported = light_image_tool::pipeline::load(&output, &Cancellation::default()).unwrap();
+        assert_eq!(exported.pixels.dimensions(), (2, 5));
+        assert_eq!(
+            exported.pixels.as_raw(),
+            app.pixels.as_ref().unwrap().as_raw()
+        );
+        assert!(exported.tiff.is_none());
+        assert_eq!(std::fs::read(source).unwrap(), original);
+    }
+
+    #[test]
+    fn tiff_page_controls_preserve_unsaved_guard_and_f5_page_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("guard.tif");
+        let pages = [(4, 3, [20, 40, 60]), (2, 5, [110, 130, 150])];
+        tiff_fixture(&source, &pages);
+        let (mut app, ctx) = app_with(&source);
+        configure(&ctx);
+        app.info_open = true;
+        app.evidence_attempted = true;
+        app.start_edit(EditOp::Rotate90, &ctx);
+        wait(&mut app, &ctx);
+        let edited = app.pixels.clone().unwrap();
+        let size = Vec2::new(1180.0, 780.0);
+        pointer_ui_size(&mut app, &ctx, vec![], size);
+        let next = ctx
+            .data(|data| data.get_temp::<Rect>(egui::Id::new("tiff-next-page")))
+            .unwrap();
+        click_at(&mut app, &ctx, next.center(), size);
+        assert_eq!(
+            app.pending_intent,
+            Some(PendingIntent::OpenTiffPage(source.clone(), 1))
+        );
+        assert!(!app.loading);
+        assert!(ctx.egui_wants_keyboard_input());
+        assert!(!viewer_ui::command_has_focus(&ctx));
+        app.resolve_pending_choice(3, &ctx);
+        assert!(app.pending_intent.is_none());
+        assert!(!ctx.egui_wants_keyboard_input());
+        assert!(Arc::ptr_eq(app.pixels.as_ref().unwrap(), &edited));
+        pointer_ui_size(&mut app, &ctx, vec![], size);
+        click_at(&mut app, &ctx, next.center(), size);
+        assert_eq!(
+            app.pending_intent,
+            Some(PendingIntent::OpenTiffPage(source.clone(), 1))
+        );
+        assert!(ctx.egui_wants_keyboard_input());
+        assert!(!viewer_ui::command_has_focus(&ctx));
+        app.resolve_pending_choice(2, &ctx);
+        assert!(!ctx.egui_wants_keyboard_input());
+        wait(&mut app, &ctx);
+        assert!(!app.edited);
+        assert_eq!(
+            app.loaded
+                .as_ref()
+                .unwrap()
+                .tiff
+                .as_ref()
+                .unwrap()
+                .selected_index,
+            1
+        );
+        let generation = app.generation;
+        raw_ui(&mut app, &ctx, Some(egui::Key::F5), egui::Modifiers::NONE);
+        assert!(app.generation > generation);
+        wait(&mut app, &ctx);
+        assert_eq!(
+            app.loaded
+                .as_ref()
+                .unwrap()
+                .tiff
+                .as_ref()
+                .unwrap()
+                .selected_index,
+            1
+        );
+        assert_eq!(app.dimensions(), [2, 5]);
+
+        app.start_edit(EditOp::Rotate90, &ctx);
+        wait(&mut app, &ctx);
+        app.reload_current();
+        assert_eq!(
+            app.pending_intent,
+            Some(PendingIntent::ReloadTiff(source.clone(), 1))
+        );
+        app.resolve_pending_choice(3, &ctx);
+        assert!(app.unsaved());
+        app.reload_current();
+        app.resolve_pending_choice(2, &ctx);
+        wait(&mut app, &ctx);
+        assert_eq!(app.dimensions(), [2, 5]);
+
+        tiff_fixture(&source, &pages[..1]);
+        raw_ui(&mut app, &ctx, Some(egui::Key::F5), egui::Modifiers::NONE);
+        wait(&mut app, &ctx);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(
+            app.loaded
+                .as_ref()
+                .unwrap()
+                .tiff
+                .as_ref()
+                .unwrap()
+                .selected_index,
+            0
+        );
+        assert_eq!(app.dimensions(), [4, 3]);
+    }
+
+    fn tiff_fixture(path: &std::path::Path, pages: &[(u32, u32, [u8; 3])]) {
+        let mut bytes = b"II\x2a\0\x08\0\0\0".to_vec();
+        for (index, &(width, height, color)) in pages.iter().enumerate() {
+            let offset = bytes.len() as u32;
+            let bits_offset = offset + 2 + 11 * 12 + 4;
+            let pixels_offset = bits_offset + 6;
+            let pixel_bytes = width * height * 3;
+            let entries = [
+                (256u16, 4u16, 1u32, width),
+                (257, 4, 1, height),
+                (258, 3, 3, bits_offset),
+                (259, 3, 1, 1),
+                (262, 3, 1, 2),
+                (273, 4, 1, pixels_offset),
+                (274, 3, 1, 1),
+                (277, 3, 1, 3),
+                (278, 4, 1, height),
+                (279, 4, 1, pixel_bytes),
+                (284, 3, 1, 1),
+            ];
+            bytes.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (tag, kind, count, value) in entries {
+                bytes.extend_from_slice(&tag.to_le_bytes());
+                bytes.extend_from_slice(&kind.to_le_bytes());
+                bytes.extend_from_slice(&count.to_le_bytes());
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            let next = if index + 1 < pages.len() {
+                pixels_offset + pixel_bytes
+            } else {
+                0
+            };
+            bytes.extend_from_slice(&next.to_le_bytes());
+            bytes.extend_from_slice(&[8, 0, 8, 0, 8, 0]);
+            for _ in 0..width * height {
+                bytes.extend_from_slice(&color);
+            }
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn apng_format_label_uses_content_instead_of_filename_extension() {
+        let directory = tempfile::tempdir().unwrap();
+        let static_path = directory.path().join("static.apng");
+        fixture(&static_path, false);
+        let static_png =
+            light_image_tool::pipeline::load(&static_path, &Cancellation::default()).unwrap();
+        assert_eq!(tiff_ui::image_format_label(&static_png), "Png");
+        let animated_path = directory.path().join("animated.png");
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_animated(1, 0).unwrap();
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[20, 40, 60, 255])
+                .unwrap();
+        }
+        std::fs::write(&animated_path, bytes).unwrap();
+        let animated_png =
+            light_image_tool::pipeline::load(&animated_path, &Cancellation::default()).unwrap();
+        assert_eq!(tiff_ui::image_format_label(&animated_png), "APNG");
+    }
+
+    #[test]
     fn appearance_switch_preserves_pixels_textures_view_and_layout() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("appearance.png");
@@ -5292,7 +5706,19 @@ mod tests {
     fn app_with(path: &std::path::Path) -> (ImageApp, egui::Context) {
         let ctx = egui::Context::default();
         let mut app = ImageApp::from_context(ctx.clone(), "headless-test".into(), None, None);
-        let loaded = light_image_tool::pipeline::load(path, &Cancellation::default()).unwrap();
+        // The decode budget is process-wide while every test keeps its own app alive,
+        // so a peer test's live buffers can make this load fail with ResourceBusy.
+        // Wait for them instead of blaming this fixture.
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        let loaded = loop {
+            match light_image_tool::pipeline::load(path, &Cancellation::default()) {
+                Ok(loaded) => break loaded,
+                Err(ToolError::ResourceBusy(_)) if Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("加载测试图片失败：{error}"),
+            }
+        };
         app.pixels = Some(loaded.pixels.clone());
         app.loaded = Some(loaded);
         (app, ctx)
@@ -5304,6 +5730,125 @@ mod tests {
             app.poll(ctx);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+    fn app_with_raw_preview(
+        path: &std::path::Path,
+        format: light_image_tool::raw_preview::RawFormat,
+    ) -> (ImageApp, egui::Context) {
+        let preview_path = path.with_extension("png");
+        assert!(!preview_path.exists());
+        std::fs::copy(path, &preview_path).unwrap();
+        let (mut app, ctx) = app_with(&preview_path);
+        std::fs::remove_file(preview_path).unwrap();
+        let image = app.loaded.as_mut().unwrap();
+        image.path = path.to_path_buf();
+        // The UI contract starts with a decoded preview; RAW byte parsing has
+        // independent integration coverage and does not need another encoder here.
+        image.format = light_image_tool::pipeline::InputFormat::Raw(format);
+        image.raw = Some(Arc::new(light_image_tool::raw_preview::RawInspection {
+            format,
+            raw_dimensions: Some((6000, 4000)),
+            orientation: 1,
+            preview: Some(light_image_tool::raw_preview::RawEmbeddedPreview {
+                range: 0..image.file_bytes as usize,
+                dimensions: image.pixels.dimensions(),
+                orientation: 1,
+                icc_range: None,
+                color_space: Some(2),
+            }),
+        }));
+        (app, ctx)
+    }
+    #[test]
+    fn raw_preview_export_suggestion_keeps_preview_copy_name_across_formats() {
+        use light_image_tool::raw_preview::RawFormat;
+        let dir = tempfile::tempdir().unwrap();
+        for (format, extension) in [
+            (RawFormat::Dng, "DNG"),
+            (RawFormat::Nef, "NEF"),
+            (RawFormat::Arw, "ARW"),
+            (RawFormat::Cr2, "CR2"),
+        ] {
+            let source = dir.path().join(format!("照片.final.{extension}"));
+            fixture(&source, false);
+            let original = std::fs::read(&source).unwrap();
+            let (mut app, _) = app_with_raw_preview(&source, format);
+            app.begin_export();
+            assert!(app.export_dialog);
+            assert_eq!(app.export_generation, Some(app.generation));
+            let png = dir.path().join("照片.final-预览-副本.png");
+            assert_eq!(PathBuf::from(&app.export_name), png);
+            app.set_export_format(ExportFormat::Jpeg);
+            assert_eq!(PathBuf::from(&app.export_name), png.with_extension("jpg"));
+            assert!(app.export_dialog);
+            app.set_export_format(ExportFormat::Png);
+            assert_eq!(PathBuf::from(&app.export_name), png);
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+        }
+    }
+    #[test]
+    fn raw_preview_export_rejects_original_and_existing_copy_then_saves_preview_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("原片.DNG");
+        fixture(&source, false);
+        let original = std::fs::read(&source).unwrap();
+        let (mut app, ctx) =
+            app_with_raw_preview(&source, light_image_tool::raw_preview::RawFormat::Dng);
+        app.begin_export();
+        app.export_name = source.to_string_lossy().into_owned();
+        app.start_export(&ctx);
+        wait(&mut app, &ctx);
+        assert!(app.error.is_some());
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        app.error = None;
+        let output = dir.path().join("原片-预览-副本.png");
+        std::fs::write(&output, b"existing preview copy").unwrap();
+        app.begin_export();
+        app.start_export(&ctx);
+        wait(&mut app, &ctx);
+        assert!(app.error.is_some());
+        assert_eq!(std::fs::read(&output).unwrap(), b"existing preview copy");
+        app.error = None;
+        app.begin_export();
+        app.export_name = dir
+            .path()
+            .join("原片-预览-副本-2.png")
+            .to_string_lossy()
+            .into_owned();
+        let saved = PathBuf::from(&app.export_name);
+        app.start_export(&ctx);
+        wait(&mut app, &ctx);
+        assert!(app.error.is_none());
+        let exported = light_image_tool::pipeline::load(&saved, &Cancellation::default()).unwrap();
+        assert_eq!(exported.pixels.dimensions(), (4, 3));
+        assert_eq!(
+            exported.pixels.as_raw(),
+            app.pixels.as_ref().unwrap().as_raw()
+        );
+        assert!(exported.raw.is_none());
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+    }
+    #[test]
+    fn raw_runtime_metadata_distinguishes_sensor_preview_and_edited_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("metadata.ARW");
+        fixture(&source, false);
+        let (mut app, ctx) =
+            app_with_raw_preview(&source, light_image_tool::raw_preview::RawFormat::Arw);
+        app.start_edit(EditOp::Rotate90, &ctx);
+        wait(&mut app, &ctx);
+        let metadata = app.raw_preview_metadata().unwrap();
+        assert_eq!(metadata["format"], "ARW");
+        assert_eq!(metadata["embedded_preview_only"], true);
+        assert_eq!(metadata["raw_dimensions"], serde_json::json!([6000, 4000]));
+        assert_eq!(
+            metadata["encoded_preview_dimensions"],
+            serde_json::json!([4, 3])
+        );
+        assert_eq!(metadata["preview_dimensions"], serde_json::json!([4, 3]));
+        assert_eq!(metadata["display_dimensions"], serde_json::json!([3, 4]));
+        app.loaded.as_mut().unwrap().raw = None;
+        assert!(app.raw_preview_metadata().is_none());
     }
     #[test]
     fn final_directory_row_is_fully_visible_when_panels_can_coexist() {
@@ -5334,6 +5879,93 @@ mod tests {
         let selected = app.selected_list_row_rect.unwrap();
         assert!(selected.min.y >= viewport.min.y - 1.0);
         assert!(selected.max.y <= viewport.max.y + 1.0);
+    }
+    #[test]
+    fn directory_clicks_keep_visible_rows_still_and_navigation_reveals_offscreen_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..70)
+            .map(|index| dir.path().join(format!("{index:03}.png")))
+            .collect();
+        for index in [20, 22, 40] {
+            fixture(&paths[index], false);
+        }
+        let (mut app, ctx) = app_with(&paths[20]);
+        configure(&ctx);
+        app.directory_worker.cancel();
+        app.directory_generation += 1;
+        app.directory_scanning = false;
+        app.siblings = paths.clone();
+        app.directory_path = Some(dir.path().to_path_buf());
+        app.requested_path = Some(paths[20].clone());
+        app.position = 20;
+        app.preferences.list_visible = true;
+        app.locate_current = true;
+        for _ in 0..3 {
+            pointer_ui(&mut app, &ctx, vec![]);
+        }
+        let viewport = app.list_viewport_rect.unwrap();
+        let target = app
+            .selected_list_row_rect
+            .unwrap()
+            .translate(Vec2::new(0.0, 128.0));
+        assert!(viewport.contains_rect(target));
+        let size = Vec2::new(1180.0, 780.0);
+        click_at(&mut app, &ctx, target.center(), size);
+        assert_eq!(app.requested_path.as_ref(), Some(&paths[22]));
+        for _ in 0..3 {
+            pointer_ui(&mut app, &ctx, vec![]);
+            let selected = app.selected_list_row_rect.unwrap();
+            assert!((selected.min.y - target.min.y).abs() < 1.0);
+            assert_eq!(app.list_viewport_rect.unwrap(), viewport);
+        }
+        let generation = app.generation;
+        click_at(&mut app, &ctx, target.center(), size);
+        assert_eq!(app.generation, generation);
+        app.select_image(40);
+        for _ in 0..3 {
+            pointer_ui(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.requested_path.as_ref(), Some(&paths[40]));
+        let selected = app.selected_list_row_rect.unwrap();
+        assert!(app.list_viewport_rect.unwrap().contains_rect(selected));
+        let short = Vec2::new(1180.0, 230.0);
+        pointer_ui_size(&mut app, &ctx, vec![], short);
+        app.select_image(20);
+        pointer_ui_size(&mut app, &ctx, vec![], short);
+    }
+    #[test]
+    fn repeated_navigation_does_not_restart_current_decode_but_errors_can_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.png");
+        let second = dir.path().join("second.png");
+        let missing = dir.path().join("missing.png");
+        fixture(&first, false);
+        fixture(&second, false);
+        let (mut app, ctx) = app_with(&first);
+        app.directory_path = Some(dir.path().to_path_buf());
+        app.requested_path = Some(first.clone());
+        app.siblings = vec![first, second.clone(), missing.clone()];
+        let generation = app.generation;
+        app.select_image(0);
+        assert_eq!(app.generation, generation);
+        app.select_image(1);
+        let generation = app.generation;
+        let cancel = app.load_cancel.clone();
+        for _ in 0..10 {
+            app.select_image(1);
+        }
+        assert_eq!(app.generation, generation);
+        assert!(cancel.check().is_ok());
+        wait(&mut app, &ctx);
+        assert_eq!(app.loaded.as_ref().unwrap().path, second);
+        app.siblings = vec![second, missing.clone()];
+        app.select_image(1);
+        wait(&mut app, &ctx);
+        assert!(app.error.is_some());
+        let generation = app.generation;
+        app.select_image(1);
+        assert_eq!(app.generation, generation + 1);
+        assert_eq!(app.requested_path.as_ref(), Some(&missing));
     }
     #[test]
     fn rotation_shortcuts_cycle_and_undo_without_touching_source() {
@@ -5529,8 +6161,6 @@ mod tests {
         );
         let texture = app.thumbnail_cache[0].texture.as_ref().unwrap().id();
         app.thumbnail_busy = Some((2, second.clone()));
-        app.open(second.clone());
-        assert!(app.thumbnail_busy.is_none());
         app.accept_thumbnail(
             browsing::Response {
                 generation: 2,
@@ -5539,31 +6169,40 @@ mod tests {
             },
             &ctx,
         );
-        assert_eq!(app.thumbnail_cache.len(), 1);
-        assert_eq!(app.thumbnail_cache[0].path, first);
+        assert_eq!(app.thumbnail_cache.len(), 2);
+        let second_texture = app.thumbnail_cache[1].texture.as_ref().unwrap().id();
+        for path in [&second, &first, &second] {
+            app.open(path.clone());
+            assert_eq!(app.thumbnail_cache.len(), 2);
+            assert!(
+                app.thumbnail_cache
+                    .iter()
+                    .find(|entry| &entry.path == path)
+                    .unwrap()
+                    .retry_after
+                    .is_some()
+            );
+            assert!(
+                app.thumbnail_cache
+                    .iter()
+                    .all(|entry| entry.texture.is_some())
+            );
+            wait(&mut app, &ctx);
+            assert_eq!(&app.loaded.as_ref().unwrap().path, path);
+        }
         assert_eq!(
             app.thumbnail_cache[0].texture.as_ref().unwrap().id(),
             texture
         );
-        wait(&mut app, &ctx);
-        assert_eq!(app.loaded.as_ref().unwrap().path, second);
-        assert_eq!(app.thumbnail_cache.len(), 1);
-
-        app.thumbnail_busy = Some((3, second.clone()));
-        app.accept_thumbnail(
-            browsing::Response {
-                generation: 3,
-                path: second.clone(),
-                result: Ok(image::RgbaImage::new(8, 8)),
-            },
-            &ctx,
+        assert_eq!(
+            app.thumbnail_cache[1].texture.as_ref().unwrap().id(),
+            second_texture
         );
-        assert_eq!(app.thumbnail_cache.len(), 2);
         image::RgbaImage::from_pixel(7, 5, image::Rgba([1, 2, 3, 255]))
             .save(&second)
             .unwrap();
         app.open(second.clone());
-        assert_eq!(app.thumbnail_cache.len(), 1);
+        assert_eq!(app.thumbnail_cache.len(), 2);
         assert_eq!(app.thumbnail_cache[0].path, first);
         assert_eq!(
             app.thumbnail_cache[0].texture.as_ref().unwrap().id(),
@@ -5572,6 +6211,43 @@ mod tests {
         wait(&mut app, &ctx);
         assert_eq!(app.loaded.as_ref().unwrap().path, second);
         assert_eq!(app.dimensions(), [7, 5]);
+        assert_eq!(
+            app.thumbnail_cache[1].texture.as_ref().unwrap().id(),
+            second_texture
+        );
+        app.thumbnail_busy = Some((3, second.clone()));
+        app.accept_thumbnail(
+            browsing::Response {
+                generation: 3,
+                path: second.clone(),
+                result: Err(ToolError::ResourceBusy("temporary fixture".into())),
+            },
+            &ctx,
+        );
+        let entry = app
+            .thumbnail_cache
+            .iter()
+            .find(|entry| entry.path == second)
+            .unwrap();
+        assert_eq!(entry.texture.as_ref().unwrap().id(), second_texture);
+        assert!(entry.retry_after.is_some());
+        app.thumbnail_busy = Some((4, second.clone()));
+        app.accept_thumbnail(
+            browsing::Response {
+                generation: 4,
+                path: second.clone(),
+                result: browsing::thumbnail(&second, &Cancellation::default()),
+            },
+            &ctx,
+        );
+        let entry = app
+            .thumbnail_cache
+            .iter()
+            .find(|entry| entry.path == second)
+            .unwrap();
+        assert_ne!(entry.texture.as_ref().unwrap().id(), second_texture);
+        assert_eq!(entry.texture.as_ref().unwrap().size(), [7, 5]);
+        assert!(entry.retry_after.is_none());
 
         let generation = app.directory_generation;
         app.refresh_browser();

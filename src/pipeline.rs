@@ -17,12 +17,79 @@ pub const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_ICC_BYTES: usize = 4 * 1024 * 1024;
 const READ_CHECK_BYTES: usize = 64 * 1024;
 
-struct CancellableReader<'a> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InputFormat {
+    Standard(ImageFormat),
+    Heif,
+    Raw(crate::raw_preview::RawFormat),
+}
+
+impl From<ImageFormat> for InputFormat {
+    fn from(format: ImageFormat) -> Self {
+        Self::Standard(format)
+    }
+}
+
+impl PartialEq<ImageFormat> for InputFormat {
+    fn eq(&self, other: &ImageFormat) -> bool {
+        matches!(self, Self::Standard(format) if format == other)
+    }
+}
+
+/// Compact tag written into decoded-pixel cache records.
+///
+/// The mapping is explicit rather than derived from enum order: a record outlives
+/// the build that wrote it, so tags may only ever be added, never renumbered.
+pub(crate) fn cache_tag(format: InputFormat) -> u8 {
+    match format {
+        // Container and RAW results carry side structures that the pixel cache does
+        // not persist, so they are deliberately unlabelled and never restored.
+        InputFormat::Raw(_) => 0,
+        InputFormat::Heif => 2,
+        InputFormat::Standard(format) => match format {
+            ImageFormat::Png => 11,
+            ImageFormat::Jpeg => 12,
+            ImageFormat::Gif => 13,
+            ImageFormat::WebP => 14,
+            ImageFormat::Tiff => 15,
+            ImageFormat::Bmp => 16,
+            ImageFormat::Ico => 17,
+            _ => 0,
+        },
+    }
+}
+
+/// Inverse of [`cache_tag`]; `None` means the tag cannot be restored safely.
+pub(crate) fn input_format_from_cache_tag(tag: u8) -> Option<InputFormat> {
+    let standard = match tag {
+        11 => ImageFormat::Png,
+        12 => ImageFormat::Jpeg,
+        13 => ImageFormat::Gif,
+        14 => ImageFormat::WebP,
+        15 => ImageFormat::Tiff,
+        16 => ImageFormat::Bmp,
+        17 => ImageFormat::Ico,
+        _ => return None,
+    };
+    Some(InputFormat::Standard(standard))
+}
+
+impl std::fmt::Debug for InputFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Standard(format) => std::fmt::Debug::fmt(format, f),
+            Self::Heif => f.write_str("HEIF"),
+            Self::Raw(format) => write!(f, "{} 预览", format.label()),
+        }
+    }
+}
+
+pub(crate) struct CancellableReader<'a> {
     inner: Cursor<&'a [u8]>,
     cancel: &'a Cancellation,
 }
 impl<'a> CancellableReader<'a> {
-    fn new(bytes: &'a [u8], cancel: &'a Cancellation) -> Self {
+    pub(crate) fn new(bytes: &'a [u8], cancel: &'a Cancellation) -> Self {
         Self {
             inner: Cursor::new(bytes),
             cancel,
@@ -63,9 +130,11 @@ impl Seek for CancellableReader<'_> {
 pub struct LoadedImage {
     pub animation: Option<Arc<crate::animation::AnimationSource>>,
     pub icon: Option<Arc<crate::icon_container::IconDirectory>>,
+    pub tiff: Option<Arc<crate::tiff_container::TiffDirectory>>,
+    pub raw: Option<Arc<crate::raw_preview::RawInspection>>,
     pub path: PathBuf,
     pub pixels: Arc<crate::memory::Pixels>,
-    pub format: ImageFormat,
+    pub format: InputFormat,
     pub file_bytes: u64,
     pub has_alpha: bool,
     pub orientation: u8,
@@ -101,14 +170,16 @@ pub fn load(path: &Path, cancel: &Cancellation) -> Result<LoadedImage> {
 }
 
 pub fn load_open_file(path: &Path, file: &mut File, cancel: &Cancellation) -> Result<LoadedImage> {
-    load_open_file_selected(path, file, IconSelection::Default, cancel)
+    load_open_file_selected(path, file, ContainerSelection::Default, cancel)
 }
 
 #[derive(Clone, Copy)]
-enum IconSelection {
+enum ContainerSelection {
     Default,
-    Index(usize),
-    Reload {
+    TiffIndex(usize),
+    TiffReload(usize),
+    IconIndex(usize),
+    IconReload {
         dimensions: [u32; 2],
         bit_depth: u16,
     },
@@ -129,7 +200,7 @@ pub fn reload_icon(
         load_open_file_selected(
             path,
             &mut file,
-            IconSelection::Reload {
+            ContainerSelection::IconReload {
                 dimensions,
                 bit_depth,
             },
@@ -157,28 +228,128 @@ pub fn load_open_file_icon_entry(
     index: usize,
     cancel: &Cancellation,
 ) -> Result<LoadedImage> {
-    load_open_file_selected(path, file, IconSelection::Index(index), cancel)
+    load_open_file_selected(path, file, ContainerSelection::IconIndex(index), cancel)
+}
+
+/// Read one TIFF page; pages are zero-based and only the selected page is decoded.
+pub fn load_tiff_page(path: &Path, index: usize, cancel: &Cancellation) -> Result<LoadedImage> {
+    let result = (|| {
+        cancel.check()?;
+        let mut file = File::open(path)?;
+        load_open_file_selected(
+            path,
+            &mut file,
+            ContainerSelection::TiffIndex(index),
+            cancel,
+        )
+    })();
+    cancel.check()?;
+    result
+}
+
+/// Preserve the current page number on reload, falling back to page one if removed.
+pub fn reload_tiff_page(path: &Path, index: usize, cancel: &Cancellation) -> Result<LoadedImage> {
+    let result = (|| {
+        cancel.check()?;
+        let mut file = File::open(path)?;
+        load_open_file_selected(
+            path,
+            &mut file,
+            ContainerSelection::TiffReload(index),
+            cancel,
+        )
+    })();
+    cancel.check()?;
+    result
+}
+
+fn detected_format(bytes: &[u8]) -> Result<ImageFormat> {
+    if crate::tiff_container::matches_signature(bytes) {
+        Ok(ImageFormat::Tiff)
+    } else {
+        Ok(image::guess_format(bytes)?)
+    }
 }
 
 fn load_open_file_selected(
     path: &Path,
     file: &mut File,
-    selection: IconSelection,
+    selection: ContainerSelection,
     cancel: &Cancellation,
 ) -> Result<LoadedImage> {
     let result = (|| {
         let started = Instant::now();
         let bytes = Arc::new(read_snapshot_file(file, cancel)?);
-        let format = image::guess_format(&bytes)?;
-        if matches!(selection, IconSelection::Index(_)) && format != ImageFormat::Ico {
+        // Record the first-frame path before a decoder is chosen: when a file opens
+        // slowly, this line says whether a cheap path existed and was not taken.
+        let plan = crate::decode_plan::plan(&bytes);
+        log::debug!(
+            "decode_plan path={} container={:?} fast={:?} cost={:?} refine={}",
+            path.display(),
+            plan.container,
+            plan.fast_path,
+            plan.cost,
+            plan.needs_refinement
+        );
+        if let Some(raw) = crate::raw_preview::inspect(&bytes, cancel)? {
+            if matches!(
+                selection,
+                ContainerSelection::IconIndex(_) | ContainerSelection::TiffIndex(_)
+            ) {
+                return Err(ToolError::Invalid(
+                    "当前文件是 RAW 内嵌预览，不是所选图片容器".into(),
+                ));
+            }
+            let preview = raw.preview.as_ref().ok_or_else(|| {
+                ToolError::Invalid(format!(
+                    "{} 未提供可显示的内嵌 JPEG 预览；当前仅支持快览，不解码原片",
+                    raw.format.label()
+                ))
+            })?;
+            let preview_bytes = &bytes[preview.range.clone()];
+            return decode(
+                preview_bytes,
+                path,
+                ContainerSelection::Default,
+                cancel,
+                started,
+                Some(RawDecodeOrigin {
+                    bytes: &bytes,
+                    inspection: Arc::new(raw),
+                }),
+            );
+        }
+        if path.extension().is_some_and(|extension| {
+            crate::raw_preview::SUPPORTED_EXTENSIONS
+                .iter()
+                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        }) {
+            return Err(ToolError::Invalid(
+                "未识别到受支持的 RAW 内嵌预览布局；不会将缩略图当作完整原片打开".into(),
+            ));
+        }
+        if crate::modern_formats::inspect(&bytes, cancel)?.is_some() {
+            if matches!(
+                selection,
+                ContainerSelection::IconIndex(_) | ContainerSelection::TiffIndex(_)
+            ) {
+                return Err(ToolError::Invalid("当前图片不是所选 ICO/TIFF 容器".into()));
+            }
+            return decode_modern(&bytes, path, cancel, started);
+        }
+        let format = detected_format(&bytes)?;
+        if matches!(selection, ContainerSelection::IconIndex(_)) && format != ImageFormat::Ico {
             return Err(ToolError::Invalid("当前文件不是 ICO 图片".into()));
+        }
+        if matches!(selection, ContainerSelection::TiffIndex(_)) && format != ImageFormat::Tiff {
+            return Err(ToolError::Invalid("当前文件不是 TIFF 图片".into()));
         }
         if let Some(animated) =
             crate::animation::try_load(bytes.clone(), path, format, cancel, started)?
         {
             return Ok(animated);
         }
-        decode(&bytes, path, selection, cancel, started)
+        decode(&bytes, path, selection, cancel, started, None)
     })();
     cancel.check()?;
     result
@@ -225,17 +396,23 @@ fn read_snapshot_file(file: &mut File, cancel: &Cancellation) -> Result<crate::m
     crate::memory::Snapshot::from_reserved(bytes, reservation)
 }
 
+struct RawDecodeOrigin<'a> {
+    bytes: &'a [u8],
+    inspection: Arc<crate::raw_preview::RawInspection>,
+}
+
 fn decode(
     bytes: &[u8],
     path: &Path,
-    selection: IconSelection,
+    selection: ContainerSelection,
     cancel: &Cancellation,
     started: Instant,
+    raw_origin: Option<RawDecodeOrigin<'_>>,
 ) -> Result<LoadedImage> {
     let mut reservation = crate::memory::reserve(MAX_DECODE_BYTES)?;
     // Never trust the extension. Restrict the accepted content formats explicitly.
     cancel.check()?;
-    let format = image::guess_format(bytes)?;
+    let format = detected_format(bytes)?;
     if !matches!(
         format,
         ImageFormat::Jpeg
@@ -244,9 +421,10 @@ fn decode(
             | ImageFormat::WebP
             | ImageFormat::Bmp
             | ImageFormat::Ico
+            | ImageFormat::Tiff
     ) {
         return Err(ToolError::Invalid(
-            "当前版本支持 JPEG、PNG、GIF、WebP、BMP 和 ICO".into(),
+            "当前版本支持 JPEG、PNG/APNG、GIF、WebP、BMP、ICO、TIFF、AVIF、HEIC/HEIF，以及 DNG/NEF/ARW/CR2 内嵌预览".into(),
         ));
     }
     let mut limits = image::Limits::default();
@@ -256,12 +434,27 @@ fn decode(
     let icon = if format == ImageFormat::Ico {
         let mut directory = crate::icon_container::IconDirectory::parse(bytes, cancel)?;
         match selection {
-            IconSelection::Default => {}
-            IconSelection::Index(index) => directory.select(Some(index))?,
-            IconSelection::Reload {
+            ContainerSelection::Default
+            | ContainerSelection::TiffIndex(_)
+            | ContainerSelection::TiffReload(_) => {}
+            ContainerSelection::IconIndex(index) => directory.select(Some(index))?,
+            ContainerSelection::IconReload {
                 dimensions,
                 bit_depth,
             } => directory.select_matching(dimensions, bit_depth),
+        }
+        Some(directory)
+    } else {
+        None
+    };
+    let tiff = if format == ImageFormat::Tiff {
+        let mut directory = crate::tiff_container::TiffDirectory::parse(bytes, cancel)?;
+        match selection {
+            ContainerSelection::TiffIndex(index) => directory.select(Some(index))?,
+            ContainerSelection::TiffReload(index) if index < directory.entries.len() => {
+                directory.select(Some(index))?;
+            }
+            _ => {}
         }
         Some(directory)
     } else {
@@ -292,11 +485,17 @@ fn decode(
         .is_apng()?
     {
         return Err(ToolError::Invalid(
-            "当前版本不支持动画 PNG（APNG）；请使用静态 PNG".into(),
+            "此操作只接受静态 PNG；APNG 请从文件打开播放并提取当前帧".into(),
         ));
     }
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder()?;
+    reader.limits(limits.clone());
+    let mut decoder: Box<dyn ImageDecoder + '_> = if let Some(directory) = &tiff {
+        let mut decoder = directory.selected_decoder(bytes, cancel)?;
+        decoder.set_limits(limits)?;
+        Box::new(decoder)
+    } else {
+        Box::new(reader.into_decoder()?)
+    };
     let (w, h) = decoder.dimensions();
     validate_dimensions(w, h)?;
     if decoder.total_bytes() > MAX_DECODE_BYTES {
@@ -311,20 +510,39 @@ fn decode(
             },
     )?;
     let mut warnings = Vec::new();
-    let orientation = match decoder.orientation() {
-        Ok(o) => o,
+    if raw_origin.is_some() {
+        warnings.push("当前为 RAW 内嵌 JPEG 预览；编辑、复制与导出仅处理预览，原片未解码".into());
+    }
+    let raw_orientation = raw_origin
+        .as_ref()
+        .and_then(|raw| {
+            image::metadata::Orientation::from_exif(
+                raw.inspection.preview.as_ref().unwrap().orientation,
+            )
+        })
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let orientation = match if raw_origin.is_some() {
+        jpeg_exif_orientation(decoder.as_mut())
+            .map(|orientation| orientation.unwrap_or(raw_orientation))
+    } else {
+        decoder.orientation()
+    } {
+        Ok(orientation) => orientation,
         Err(e) => {
             warnings.push(format!("方向元数据无法读取：{e}"));
-            image::metadata::Orientation::NoTransforms
+            raw_orientation
         }
     };
-    let icc = match decoder.icc_profile() {
+    let mut icc = match decoder.icc_profile() {
         Ok(p) => p,
         Err(e) => {
             warnings.push(format!("ICC 无法读取：{e}"));
             None
         }
     };
+    if let Some(origin) = &raw_origin {
+        raw_preview_color(origin.bytes, &origin.inspection, &mut icc, &mut warnings)?;
+    }
     let source_type = decoder.color_type();
     cancel.check()?;
     let mut decoded = if decode_format == ImageFormat::Png {
@@ -385,18 +603,28 @@ fn decode(
     Ok(LoadedImage {
         animation: None,
         icon: icon.map(Arc::new),
+        tiff: tiff.map(Arc::new),
+        raw: raw_origin.as_ref().map(|origin| origin.inspection.clone()),
         path: path.to_path_buf(),
         pixels: Arc::new(crate::memory::Pixels::from_reserved(
             rgba,
             &mut reservation,
         )?),
-        format,
-        file_bytes: bytes.len() as u64,
+        format: raw_origin.as_ref().map_or_else(
+            || format.into(),
+            |origin| InputFormat::Raw(origin.inspection.format),
+        ),
+        file_bytes: raw_origin
+            .as_ref()
+            .map_or(bytes.len(), |origin| origin.bytes.len()) as u64,
         has_alpha,
         orientation: orientation.to_exif(),
         color_status,
         color_managed,
-        source_sha256: source_hash(bytes, cancel)?,
+        source_sha256: source_hash(
+            raw_origin.as_ref().map_or(bytes, |origin| origin.bytes),
+            cancel,
+        )?,
         warnings,
         load_ms: started.elapsed().as_millis(),
     })
@@ -409,6 +637,115 @@ fn source_hash(bytes: &[u8], cancel: &Cancellation) -> Result<String> {
         digest.update(chunk);
     }
     Ok(format!("{:x}", digest.finalize()))
+}
+
+fn decode_modern(
+    bytes: &[u8],
+    path: &Path,
+    cancel: &Cancellation,
+    started: Instant,
+) -> Result<LoadedImage> {
+    let decoded = crate::modern_formats::decode(bytes, cancel)?;
+    let mut reservation = decoded.reservation;
+    let mut warnings = decoded.warnings;
+    let mut image = DynamicImage::ImageRgba8(decoded.image);
+    image.apply_orientation(decoded.orientation);
+    cancel.check()?;
+    let profile = decoded.icc.as_deref().map(parse_icc);
+    let gray = profile
+        .as_ref()
+        .and_then(|profile| profile.as_ref().ok())
+        .filter(|profile| profile.color_space == DataColorSpace::Gray)
+        .map(|_| image.to_luma_alpha8());
+    let mut rgba = image.into_rgba8();
+    let color_status = if let Some(profile) = profile {
+        match profile.and_then(|profile| transform_icc(&mut rgba, &profile, gray.as_ref(), cancel))
+        {
+            Ok(()) => "ICC 已转换为 sRGB".to_owned(),
+            Err(ToolError::Cancelled) => return Err(ToolError::Cancelled),
+            Err(error) => {
+                warnings.push(error.to_string());
+                "ICC 未完整处理；颜色可能不准确".into()
+            }
+        }
+    } else if warnings.iter().any(|warning| warning.starts_with("ICC")) {
+        "ICC 核验不完整".into()
+    } else {
+        "无 ICC，按 sRGB 显示".into()
+    };
+    let mut has_alpha = false;
+    for row in rgba.rows() {
+        cancel.check()?;
+        if row.into_iter().any(|pixel| pixel[3] < 255) {
+            has_alpha = true;
+            break;
+        }
+    }
+    let color_managed = !color_status.contains("未完整") && !color_status.contains("核验不完整");
+    let format = match decoded.info.format {
+        crate::modern_formats::ModernFormat::Avif => InputFormat::Standard(ImageFormat::Avif),
+        crate::modern_formats::ModernFormat::Heif => InputFormat::Heif,
+    };
+    Ok(LoadedImage {
+        animation: None,
+        icon: None,
+        tiff: None,
+        raw: None,
+        path: path.to_path_buf(),
+        pixels: Arc::new(crate::memory::Pixels::from_reserved(
+            rgba,
+            &mut reservation,
+        )?),
+        format,
+        file_bytes: bytes.len() as u64,
+        has_alpha,
+        orientation: decoded.orientation.to_exif(),
+        color_status,
+        color_managed,
+        source_sha256: source_hash(bytes, cancel)?,
+        warnings,
+        load_ms: started.elapsed().as_millis(),
+    })
+}
+
+fn raw_preview_color(
+    bytes: &[u8],
+    raw: &crate::raw_preview::RawInspection,
+    icc: &mut Option<Vec<u8>>,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    if icc
+        .as_deref()
+        .is_some_and(|profile| parse_icc(profile).is_ok())
+    {
+        return Ok(());
+    }
+    let Some(preview) = &raw.preview else {
+        return Ok(());
+    };
+    if let Some(range) = &preview.icc_range {
+        *icc = Some(bytes[range.clone()].to_vec());
+        return Ok(());
+    }
+    let profile = match preview.color_space {
+        Some(1) => Some(ColorProfile::new_gray_with_gamma(2.2)),
+        Some(2) => Some(ColorProfile::new_srgb()),
+        Some(3) => Some(ColorProfile::new_adobe_rgb()),
+        Some(4) => Some(ColorProfile::new_pro_photo_rgb()),
+        Some(_) => {
+            warnings.push("ICC 未提供且 RAW 预览声明的色域未知；颜色未核验".into());
+            None
+        }
+        None => None,
+    };
+    if let Some(profile) = profile {
+        *icc = Some(
+            profile
+                .encode()
+                .map_err(|error| ToolError::Invalid(format!("RAW 预览色域不可用：{error}")))?,
+        );
+    }
+    Ok(())
 }
 
 // image's BMP decoder does not expose V4/V5 color metadata. Read only the bounded
@@ -474,7 +811,7 @@ fn png_pixels(bytes: &[u8], cancel: &Cancellation) -> Result<DynamicImage> {
     validate_dimensions(width, height)?;
     if reader.info().animation_control.is_some() {
         return Err(ToolError::Invalid(
-            "当前版本不支持动画 PNG（APNG）；请使用静态 PNG".into(),
+            "此操作只接受静态 PNG；APNG 请从文件打开播放并提取当前帧".into(),
         ));
     }
     let (color, depth) = reader.output_color_type();
@@ -548,8 +885,18 @@ fn png_pixels(bytes: &[u8], cancel: &Cancellation) -> Result<DynamicImage> {
 struct PreviewPixels {
     image: DynamicImage,
     orientation: image::metadata::Orientation,
+    jpeg_orientation: Option<image::metadata::Orientation>,
     icc: Option<Vec<u8>>,
     rgb_encoded: bool,
+}
+
+fn jpeg_exif_orientation(
+    decoder: &mut dyn ImageDecoder,
+) -> image::ImageResult<Option<image::metadata::Orientation>> {
+    Ok(decoder
+        .exif_metadata()?
+        .as_deref()
+        .and_then(image::metadata::Orientation::from_exif_chunk))
 }
 
 fn preview_workspace(
@@ -576,26 +923,83 @@ fn thumbnail_inner(path: &Path, edge: u32, cancel: &Cancellation) -> Result<Rgba
         return Err(ToolError::Invalid("缩略图边长必须在 1 到 256 之间".into()));
     }
     cancel.check()?;
-    let bytes = read_snapshot(path, cancel)?;
-    let format = image::guess_format(&bytes)?;
-    let mut reservation = crate::memory::reserve(MAX_DECODE_BYTES)?;
-    let preview = match format {
-        ImageFormat::Gif => gif_preview(&bytes, cancel, &mut reservation)?,
-        ImageFormat::WebP => webp_preview(&bytes, cancel, &mut reservation)?,
-        ImageFormat::Jpeg => match jpeg_preview(&bytes, edge, cancel, &mut reservation) {
-            Ok(preview) => preview,
-            Err(ToolError::Cancelled) => return Err(ToolError::Cancelled),
-            Err(_) => static_preview(&bytes, format, cancel, &mut reservation)?,
-        },
-        ImageFormat::Png | ImageFormat::Bmp | ImageFormat::Ico => {
-            static_preview(&bytes, format, cancel, &mut reservation)?
+    let snapshot = read_snapshot(path, cancel)?;
+    let raw = crate::raw_preview::inspect(&snapshot, cancel)?;
+    if raw.is_none()
+        && path.extension().is_some_and(|extension| {
+            crate::raw_preview::SUPPORTED_EXTENSIONS
+                .iter()
+                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        })
+    {
+        return Err(ToolError::Invalid("未识别受支持的 RAW 内嵌预览布局".into()));
+    }
+    let bytes: &[u8] = if let Some(raw) = &raw {
+        let preview = raw
+            .preview
+            .as_ref()
+            .ok_or_else(|| ToolError::Invalid("RAW 没有可显示的内嵌 JPEG 预览".into()))?;
+        &snapshot[preview.range.clone()]
+    } else {
+        &snapshot
+    };
+    let mut reservation;
+    let mut preview = if crate::modern_formats::inspect(bytes, cancel)?.is_some() {
+        let decoded = crate::modern_formats::decode(bytes, cancel)?;
+        reservation = decoded.reservation;
+        PreviewPixels {
+            image: DynamicImage::ImageRgba8(decoded.image),
+            orientation: decoded.orientation,
+            jpeg_orientation: None,
+            icc: decoded.icc,
+            rgb_encoded: false,
         }
-        _ => {
-            return Err(ToolError::Invalid(
-                "当前版本支持 JPEG、PNG、GIF、WebP、BMP 和 ICO".into(),
-            ));
+    } else {
+        let format = detected_format(bytes)?;
+        reservation = crate::memory::reserve(MAX_DECODE_BYTES)?;
+        match format {
+            ImageFormat::Gif => gif_preview(bytes, cancel, &mut reservation)?,
+            ImageFormat::WebP => webp_preview(bytes, cancel, &mut reservation)?,
+            ImageFormat::Jpeg => match jpeg_preview(bytes, edge, cancel, &mut reservation) {
+                Ok(preview) => preview,
+                Err(ToolError::Cancelled) => return Err(ToolError::Cancelled),
+                Err(_) => static_preview(bytes, format, cancel, &mut reservation)?,
+            },
+            ImageFormat::Png => {
+                if let Some(preview) =
+                    crate::animation::first_frame_preview(bytes, cancel, &mut reservation)?
+                {
+                    PreviewPixels {
+                        image: DynamicImage::ImageRgba8(preview.pixels),
+                        orientation: preview.orientation,
+                        jpeg_orientation: None,
+                        icc: preview.icc,
+                        rgb_encoded: !preview.gray_encoded,
+                    }
+                } else {
+                    static_preview(bytes, format, cancel, &mut reservation)?
+                }
+            }
+            ImageFormat::Bmp | ImageFormat::Ico | ImageFormat::Tiff => {
+                static_preview(bytes, format, cancel, &mut reservation)?
+            }
+            _ => {
+                return Err(ToolError::Invalid(
+                    "当前版本支持 JPEG、PNG/APNG、GIF、WebP、BMP、ICO、TIFF、AVIF、HEIC/HEIF，以及 DNG/NEF/ARW/CR2 内嵌预览".into(),
+                ));
+            }
         }
     };
+    if let Some(raw) = &raw {
+        // Some(NoTransforms) is an explicit JPEG Orientation=1, not a missing tag.
+        preview.orientation = preview.jpeg_orientation.unwrap_or_else(|| {
+            image::metadata::Orientation::from_exif(raw.preview.as_ref().unwrap().orientation)
+                .unwrap_or(image::metadata::Orientation::NoTransforms)
+        });
+    }
+    if let Some(raw) = &raw {
+        raw_preview_color(&snapshot, raw, &mut preview.icc, &mut Vec::new())?;
+    }
     cancel.check()?;
     let mut reduced = if preview.image.width() > edge || preview.image.height() > edge {
         preview.image.thumbnail(edge, edge)
@@ -623,6 +1027,7 @@ fn thumbnail_inner(path: &Path, edge: u32, cancel: &Cancellation) -> Result<Rgba
         }
     }
     cancel.check()?;
+    drop(reservation);
     Ok(rgba)
 }
 
@@ -665,8 +1070,16 @@ fn static_preview_decode(
     limits.max_image_width = Some(MAX_DIMENSION);
     limits.max_image_height = Some(MAX_DIMENSION);
     limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder()?;
+    reader.limits(limits.clone());
+    let tiff;
+    let mut decoder: Box<dyn ImageDecoder + '_> = if format == ImageFormat::Tiff {
+        tiff = crate::tiff_container::TiffDirectory::parse(bytes, cancel)?;
+        let mut decoder = tiff.selected_decoder(bytes, cancel)?;
+        decoder.set_limits(limits)?;
+        Box::new(decoder)
+    } else {
+        Box::new(reader.into_decoder()?)
+    };
     let (width, height) = decoder.dimensions();
     validate_dimensions(width, height)?;
     // Keep the selected DIB container admitted throughout the resize; releasing its
@@ -680,6 +1093,11 @@ fn static_preview_decode(
     if decoder.total_bytes() > MAX_DECODE_BYTES {
         return Err(ToolError::Invalid("解码内存超过限制".into()));
     }
+    let jpeg_orientation = if format == ImageFormat::Jpeg {
+        jpeg_exif_orientation(decoder.as_mut()).ok().flatten()
+    } else {
+        None
+    };
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -704,6 +1122,7 @@ fn static_preview_decode(
     Ok(PreviewPixels {
         image,
         orientation,
+        jpeg_orientation,
         icc,
         rgb_encoded: false,
     })
@@ -752,13 +1171,14 @@ fn jpeg_preview(
         _ => None,
     }
     .ok_or_else(|| ToolError::Invalid("JPEG 预览像素尺寸无效".into()))?;
-    let orientation = decoder
+    let jpeg_orientation = decoder
         .exif_data()
-        .and_then(image::metadata::Orientation::from_exif_chunk)
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
+        .and_then(image::metadata::Orientation::from_exif_chunk);
+    let orientation = jpeg_orientation.unwrap_or(image::metadata::Orientation::NoTransforms);
     Ok(PreviewPixels {
         image,
         orientation,
+        jpeg_orientation,
         icc: decoder.icc_profile(),
         rgb_encoded: false,
     })
@@ -826,6 +1246,7 @@ fn gif_preview(
     Ok(PreviewPixels {
         image: DynamicImage::ImageRgba8(canvas),
         orientation: image::metadata::Orientation::NoTransforms,
+        jpeg_orientation: None,
         icc,
         rgb_encoded: true,
     })
@@ -898,6 +1319,7 @@ fn webp_preview(
         return Ok(PreviewPixels {
             image: DynamicImage::ImageRgba8(canvas),
             orientation,
+            jpeg_orientation: None,
             icc,
             rgb_encoded: true,
         });
@@ -921,6 +1343,7 @@ fn webp_preview(
     Ok(PreviewPixels {
         image,
         orientation,
+        jpeg_orientation: None,
         icc,
         rgb_encoded: true,
     })
@@ -1170,12 +1593,7 @@ pub fn sibling_images_cancellable(path: &Path, cancel: &Cancellation) -> Result<
             continue;
         };
         let candidate = entry.path();
-        let supported = candidate.extension().is_some_and(|e| {
-            matches!(
-                e.to_string_lossy().to_ascii_lowercase().as_str(),
-                "jpg" | "jpeg" | "png" | "gif" | "webp"
-            )
-        });
+        let supported = crate::browsing::supported(&candidate);
         if !supported {
             continue;
         }
@@ -1348,7 +1766,9 @@ mod preview_tests {
             std::fs::write(&path, &bytes).unwrap();
             let before = crate::memory::in_use();
             let thumb = thumbnail(&path, 96, &cancel).unwrap();
-            assert_eq!(crate::memory::in_use(), before);
+            // The budget is process-wide and other tests allocate concurrently, so
+            // wait for it to drain instead of sampling it once.
+            crate::memory::assert_no_leak(before, "thumbnail()");
             let full = load(&path, &cancel).unwrap();
             assert!(full.color_managed);
             assert_eq!(thumb, **full.pixels);

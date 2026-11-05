@@ -161,7 +161,7 @@ pub fn registry_pairs() -> Vec<(String, String)> {
     ] {
         pairs.push((format!("{root}\\Capabilities"), name.into()));
     }
-    for ext in [".jpg", ".jpeg", ".png", ".gif", ".webp"] {
+    for ext in super::integration::EXTENSIONS {
         pairs.push((
             format!("{root}\\Capabilities\\FileAssociations"),
             ext.into(),

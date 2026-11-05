@@ -2,7 +2,9 @@
 Build the only end-user install/update artifact: gloamere-image Setup EXE.
 Prerequisites are supplied locally: Python 3.11+, locked Rust/MSVC + Windows SDK,
 and official Inno Setup 6.7.3. Nothing is downloaded or installed by this script.
-Example: powershell -NoProfile -File scripts/build-release.ps1 -Compiler 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+Example: powershell -NoProfile -File scripts/build-release.ps1 -Compiler 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' -ArtifactRoot 'F:\CodexData\gloamere-image\finish-20261022\artifacts' -BuildTarget 'F:\CodexData\gloamere-image\ui-implementation-20261021\build\target' -CodecsRoot 'F:\CodexData\gloamere-image\finish-20261022\artifacts\codec-distribution'
+Use the resource-guard build wrapper for this command. For a short smoke only,
+set GLOAMERE_ANIMATION_SOAK_SECONDS=1; the report preserves that reduced scope.
 Output has internal evidence/staging and a release folder containing EXE, SHA256,
 and reports. No portable installation archive is generated. Lifecycle/visual QA
 must still be run on Windows and is never claimed by a successful build.
@@ -11,6 +13,9 @@ must still be run on Windows and is never claimed by a successful build.
 param(
     [Parameter(Mandatory=$true)][string]$Compiler,
     [string]$BuildTarget,
+    [Parameter(Mandatory=$true)][string]$ArtifactRoot,
+    [Parameter(Mandatory=$true)][string]$CodecsRoot,
+    [string]$ToolchainRoot,
     [string]$Output,
     [string]$PythonCommand = 'python',
     [string]$SourceCommit
@@ -20,27 +25,48 @@ if ($env:GLOAMERE_WINDOWS_RESOURCE_CHECK_ONLY) { throw 'GLOAMERE_WINDOWS_RESOURC
 if ($env:OS -ne 'Windows_NT') { throw 'Windows/MSVC is required for the release pipeline.' }
 $projectRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 $workspaceRoot = Split-Path -Parent $projectRoot
-if (-not $Output) { $Output = Join-Path $projectRoot ('dist\windows-release-' + (Get-Date -Format 'yyyyMMdd-HHmmss')) }
+$artifactAnchor = [IO.Path]::GetFullPath($ArtifactRoot).TrimEnd('\', '/')
+$dataRoot = [IO.Path]::GetFullPath('F:\CodexData\gloamere-image') + [IO.Path]::DirectorySeparatorChar
+if (-not $artifactAnchor.StartsWith($dataRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'ArtifactRoot must be a dedicated directory beneath F:\CodexData\gloamere-image.' }
+if (-not $Output) { $Output = Join-Path $artifactAnchor ('release-' + (Get-Date -Format 'yyyyMMdd-HHmmss')) }
 $outputRoot = [IO.Path]::GetFullPath($Output)
-$distRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot 'dist')) + [IO.Path]::DirectorySeparatorChar
-if (-not $outputRoot.StartsWith($distRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'Output must be a fresh directory beneath this project dist.' }
+if (-not $outputRoot.StartsWith($artifactAnchor + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'Output must be a fresh child directory of ArtifactRoot.' }
+if (-not $BuildTarget) { throw 'BuildTarget must explicitly name the existing shared build cache on F:\CodexData\gloamere-image.' }
+$targetRoot = [IO.Path]::GetFullPath($BuildTarget)
+$temporaryRoot = Join-Path (Split-Path -Parent $targetRoot) 'tmp'
+if (-not $targetRoot.StartsWith($dataRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'BuildTarget must remain beneath F:\CodexData\gloamere-image.' }
 if (Test-Path -LiteralPath $outputRoot) { throw 'Use a fresh output directory; previous evidence is never replaced.' }
-$ancestor = [IO.DirectoryInfo]$outputRoot
-while ($null -ne $ancestor) {
-    if ((Test-Path -LiteralPath $ancestor.FullName) -and ((Get-Item -LiteralPath $ancestor.FullName -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw 'Output ancestors must not be symlinks, junctions or other reparse points.'
+foreach ($protectedPath in @($outputRoot, $targetRoot, $temporaryRoot, [IO.Path]::GetFullPath($CodecsRoot))) {
+    $ancestor = [IO.DirectoryInfo]$protectedPath
+    while ($null -ne $ancestor) {
+        if ((Test-Path -LiteralPath $ancestor.FullName) -and ((Get-Item -LiteralPath $ancestor.FullName -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Release paths must not contain symlinks, junctions or other reparse points.'
+        }
+        $ancestor = $ancestor.Parent
     }
-    $ancestor = $ancestor.Parent
 }
 $compilerPath = (Resolve-Path -LiteralPath $Compiler).Path
 if ([IO.Path]::GetFileName($compilerPath) -ine 'ISCC.exe') { throw 'Supply the installed official Inno Setup ISCC.exe.' }
-$python = (Get-Command $PythonCommand -CommandType Application -ErrorAction Stop).Source
+$python = (Get-Command $PythonCommand -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+& $python -B (Join-Path $env:USERPROFILE '.codex\resource-guard\guard.py') preflight --output $outputRoot --reserve-gib 12
+if ($LASTEXITCODE -ne 0) { throw 'Release volume identity or free-space preflight failed.' }
 $previous = @{}
-foreach ($key in @('CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS', 'CARGO_HOME', 'RUSTUP_HOME', 'CARGO_TARGET_DIR', 'CARGO_TERM_COLOR', 'PATH')) {
+foreach ($key in @('CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS', 'CARGO_HOME', 'RUSTUP_HOME', 'CARGO_TARGET_DIR', 'CARGO_TERM_COLOR', 'PATH', 'TEMP', 'TMP', 'CARGO_BUILD_JOBS', 'CARGO_PROFILE_DEV_DEBUG', 'CARGO_PROFILE_DEV_INCREMENTAL', 'CARGO_PROFILE_TEST_DEBUG', 'CARGO_PROFILE_TEST_INCREMENTAL', 'RUST_MIN_STACK', 'GLOAMERE_AI_RENDER_DIR', 'GLOAMERE_AI_QA_RECORDS', 'GLOAMERE_TEST_OUTPUT')) {
     $previous[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
 }
+$env:CARGO_BUILD_JOBS = '1'
+$env:CARGO_PROFILE_DEV_DEBUG = '0'
+$env:CARGO_PROFILE_DEV_INCREMENTAL = 'false'
+$env:CARGO_PROFILE_TEST_DEBUG = '0'
+$env:CARGO_PROFILE_TEST_INCREMENTAL = 'false'
+$env:RUST_MIN_STACK = '16777216'
+$env:GLOAMERE_AI_RENDER_DIR = $null
+$env:GLOAMERE_AI_QA_RECORDS = $null
+New-Item -ItemType Directory -Path $temporaryRoot -Force | Out-Null
+$env:TEMP = $temporaryRoot
+$env:TMP = $temporaryRoot
 $stages = [ordered]@{}
-foreach ($name in @('python_preflight', 'environment_preflight', 'packaging_contracts', 'installer_contracts', 'migration_contracts', 'native_installer_contracts', 'resource_contracts', 'format', 'clippy', 'debug_build', 'debug_tests', 'release_build', 'release_tests', 'pe_resources', 'dependency_tree', 'license_notices', 'stage_payload', 'validate_payload', 'compile_setup')) {
+foreach ($name in @('python_preflight', 'environment_preflight', 'packaging_contracts', 'installer_contracts', 'migration_contracts', 'native_installer_contracts', 'resource_contracts', 'format', 'clippy', 'debug_build', 'debug_codecs', 'debug_tests', 'release_build', 'release_codecs', 'release_tests', 'pe_resources', 'dependency_tree', 'license_notices', 'stage_payload', 'validate_payload', 'compile_setup')) {
     $stages[$name] = 'not_run'
 }
 $activeStage = 'preflight'
@@ -55,6 +81,7 @@ if ($env:GLOAMERE_ANIMATION_SOAK_SECONDS) {
 }
 $animationSoakMode = if ($animationSoakSeconds -lt 1800) { 'short_smoke_only' } else { 'core_long_run_requested' }
 $internal = Join-Path $outputRoot 'internal'
+$env:GLOAMERE_TEST_OUTPUT = Join-Path $internal 'test-output'
 $release = Join-Path $outputRoot 'release'
 $logs = Join-Path $internal 'logs'
 New-Item -ItemType Directory -Path $logs -Force | Out-Null
@@ -62,9 +89,9 @@ $report = [ordered]@{
     product = 'gloamere-image'; version = $null; distribution = 'Setup EXE only'
     started_utc = [DateTime]::UtcNow.ToString('o'); status = 'running'
     signature_status = 'NotSigned'; stages = $stages
-    windows_lifecycle_qa = 'not_run'; windows_visual_qa = 'not_run'
+    windows_lifecycle_qa = 'not_run'; windows_visual_qa = 'not_run'; ai_ui_render_qa = 'not_requested'
     animation_core_test = [ordered]@{ seconds_per_profile = $animationSoakSeconds; mode = $animationSoakMode; gui_playback_qa = 'not_run' }
-    limitations = @('Compilation is not installation/upgrade/rollback/uninstall acceptance.', 'Unsigned test build; no signing or trust validation claimed.')
+    limitations = @('Compilation is not installation/upgrade/rollback/uninstall acceptance.', 'Unsigned test build; no signing or trust validation claimed.', 'Three opt-in AI UI artifact tests return without rendering; AI UI rendering QA is not performed by this command.')
 }
 function Invoke-Gate([string]$Name, [string]$Executable, [string[]]$Arguments) {
     $script:activeStage = $Name
@@ -88,18 +115,24 @@ try {
     if ($LASTEXITCODE -ne 0 -or $productVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Cannot resolve paired Cargo candidate versions.' }
     $report['version'] = $productVersion
     $activeStage = 'environment_preflight'
-    & (Join-Path $PSScriptRoot 'init-build-environment.ps1') -WorkspaceRoot $workspaceRoot
-    $scopedCargo = Join-Path $workspaceRoot 'toolchain\cargo'
-    $scopedRustup = Join-Path $workspaceRoot 'toolchain\rustup'
+    $environmentRoot = if ($ToolchainRoot) { Split-Path -Parent ([IO.Path]::GetFullPath($ToolchainRoot)) } else { $workspaceRoot }
+    $selectedToolchain = if ($ToolchainRoot) { [IO.Path]::GetFullPath($ToolchainRoot) } else { Join-Path $workspaceRoot 'toolchain' }
+    & (Join-Path $PSScriptRoot 'init-build-environment.ps1') -WorkspaceRoot $environmentRoot -ToolchainRoot $selectedToolchain
+    $nativeBuildTools = [ordered]@{}
+    foreach ($toolName in @('cmake.exe', 'ninja.exe', 'nasm.exe')) {
+        $nativeBuildTools[$toolName] = (Get-Command $toolName -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    }
+    $report['native_build_tools'] = $nativeBuildTools
+    $scopedCargo = Join-Path $selectedToolchain 'cargo'
+    $scopedRustup = Join-Path $selectedToolchain 'rustup'
     if ((Test-Path -LiteralPath (Join-Path $scopedCargo 'bin\cargo.exe')) -and (Test-Path -LiteralPath $scopedRustup)) {
         $env:CARGO_HOME = $scopedCargo
         $env:RUSTUP_HOME = $scopedRustup
         $env:PATH = (Join-Path $scopedCargo 'bin') + ';' + $env:PATH
     }
-    $cargo = (Get-Command cargo -CommandType Application -ErrorAction Stop).Source
+    $cargo = (Get-Command cargo -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $cargoRoot = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
     $rustupRoot = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
-    $targetRoot = if ($BuildTarget) { [IO.Path]::GetFullPath($BuildTarget) } else { Join-Path $projectRoot 'target' }
     $env:CARGO_TARGET_DIR = $targetRoot
     $env:CARGO_TERM_COLOR = 'never'
     $env:RUSTFLAGS = $null
@@ -120,7 +153,7 @@ try {
     $report['architecture'] = $target
     $report['static_crt_requested'] = $true
     $provenance = [ordered]@{ source_commit = 'unversioned-working-tree'; git_dirty = $null }
-    $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue
+    $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($git -and (Test-Path -LiteralPath (Join-Path $projectRoot '.git'))) {
         $inside = & $git.Source rev-parse --is-inside-work-tree 2>$null
         if ($LASTEXITCODE -eq 0 -and $inside -eq 'true') {
@@ -152,24 +185,29 @@ try {
     Invoke-Gate 'format' $cargo @('fmt', '--all', '--check')
     Invoke-Gate 'clippy' $cargo @('clippy', '--workspace', '--all-targets', '--locked', '--offline', '--target', $target, '--', '-D', 'warnings')
     Invoke-Gate 'debug_build' $cargo @('build', '--workspace', '--all-targets', '--locked', '--offline', '--target', $target)
+    $debugBinaryRoot = Join-Path $targetRoot ($target + '\debug')
+    Invoke-Gate 'debug_codecs' $python @((Join-Path $PSScriptRoot 'build-installer.py'), '--stage-test-codecs', '--codecs-root', $CodecsRoot, '--binary-root', $debugBinaryRoot, '--artifact-root', $targetRoot)
     Write-Host ("Animation core test: {0} seconds per profile ({1}). This does not test GUI playback." -f $animationSoakSeconds, $animationSoakMode)
+    $env:GLOAMERE_TEST_OUTPUT = Join-Path (Join-Path $internal 'test-output') 'debug'
     Invoke-Gate 'debug_tests' $cargo @('test', '--workspace', '--all-targets', '--locked', '--offline', '--target', $target, '--', '--include-ignored', '--nocapture', '--test-threads=1')
     Invoke-Gate 'release_build' $cargo @('build', '--workspace', '--release', '--all-targets', '--locked', '--offline', '--target', $target)
-    Invoke-Gate 'release_tests' $cargo @('test', '--workspace', '--release', '--all-targets', '--locked', '--offline', '--target', $target, '--', '--include-ignored', '--nocapture', '--test-threads=1')
     $binaryRoot = Join-Path $targetRoot ($target + '\release')
+    Invoke-Gate 'release_codecs' $python @((Join-Path $PSScriptRoot 'build-installer.py'), '--stage-test-codecs', '--codecs-root', $CodecsRoot, '--binary-root', $binaryRoot, '--artifact-root', $targetRoot)
+    $env:GLOAMERE_TEST_OUTPUT = Join-Path (Join-Path $internal 'test-output') 'release'
+    Invoke-Gate 'release_tests' $cargo @('test', '--workspace', '--release', '--all-targets', '--locked', '--offline', '--target', $target, '--', '--include-ignored', '--nocapture', '--test-threads=1')
     Invoke-Gate 'pe_resources' $python @((Join-Path $projectRoot 'build-support\verify_windows_resources.py'), '--version', $productVersion, (Join-Path $binaryRoot 'gloamere-image.exe'), (Join-Path $binaryRoot 'gloamere-image-ui.exe'), (Join-Path $binaryRoot 'gloamere-image-worker.exe'))
     Invoke-Gate 'dependency_tree' $cargo @('tree', '--workspace', '--locked', '--offline', '--target', $target, '--edges', 'normal,build', '--prefix', 'none', '--format', '{p}')
     $licenseRoot = Join-Path $internal 'licenses'
-    Invoke-Gate 'license_notices' $python @((Join-Path $PSScriptRoot 'collect-licenses.py'), '--tree', (Join-Path $logs 'dependency_tree.log'), '--registry', (Join-Path $cargoRoot 'registry\src'), '--cache', (Join-Path $projectRoot 'third-party-notices'), '--output', $licenseRoot)
+    Invoke-Gate 'license_notices' $python @((Join-Path $PSScriptRoot 'collect-licenses.py'), '--tree', (Join-Path $logs 'dependency_tree.log'), '--registry', (Join-Path $cargoRoot 'registry\src'), '--cache', (Join-Path $projectRoot 'third-party-notices'), '--output', $licenseRoot, '--codecs-root', $CodecsRoot)
     $validation = Join-Path $internal 'VALIDATION.md'
     $validationText = "# gloamere-image $productVersion build validation`n`n"
     foreach ($entry in $stages.GetEnumerator()) { $validationText += '- ' + $entry.Key + ': ' + $entry.Value + "`n" }
     $validationText += "`nStatic CRT requested for x86_64-pc-windows-msvc. Unsigned test build.`nWindows installation, upgrade, rollback, uninstall and visual QA: NOT RUN by this command.`nInno compile outcome and artifact hash appear in the accompanying installer-build.json.`n"
     [IO.File]::WriteAllText($validation, $validationText, $utf8)
     $payload = Join-Path $internal 'payload'
-    Invoke-Gate 'stage_payload' $python @((Join-Path $PSScriptRoot 'stage-installer-payload.py'), '--release', $binaryRoot, '--licenses', $licenseRoot, '--output', $payload, '--commit', $provenance.source_commit, '--report', $validation, '--provenance', $provenanceFile)
-    Invoke-Gate 'validate_payload' $python @((Join-Path $PSScriptRoot 'build-installer.py'), '--payload', $payload, '--validate-only')
-    Invoke-Gate 'compile_setup' $python @((Join-Path $PSScriptRoot 'build-installer.py'), '--compiler', $compilerPath, '--payload', $payload, '--output', $release)
+    Invoke-Gate 'stage_payload' $python @((Join-Path $PSScriptRoot 'stage-installer-payload.py'), '--release', $binaryRoot, '--licenses', $licenseRoot, '--output', $payload, '--commit', $provenance.source_commit, '--report', $validation, '--provenance', $provenanceFile, '--artifact-root', $artifactAnchor)
+    Invoke-Gate 'validate_payload' $python @((Join-Path $PSScriptRoot 'build-installer.py'), '--payload', $payload, '--validate-only', '--artifact-root', $artifactAnchor)
+    Invoke-Gate 'compile_setup' $python @((Join-Path $PSScriptRoot 'build-installer.py'), '--compiler', $compilerPath, '--payload', $payload, '--output', $release, '--artifact-root', $artifactAnchor)
     $report['status'] = 'passed'
     $report['installer'] = Get-Content -LiteralPath (Join-Path $release 'installer-build.json') -Raw | ConvertFrom-Json
 } catch {

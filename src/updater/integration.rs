@@ -19,7 +19,25 @@ const MAX_TOTAL: usize = 524_288;
 const ROOT: &str = r"Software\LightImageTool\DefaultApps";
 const PROG: &str = r"Software\Classes\LightImageTool.Image";
 const DISCOVERY: &str = r"Software\RegisteredApplications";
-const EXTENSIONS: [&str; 5] = [".jpg", ".jpeg", ".png", ".gif", ".webp"];
+const LEGACY_EXTENSIONS: [&str; 5] = [".jpg", ".jpeg", ".png", ".gif", ".webp"];
+pub(super) const EXTENSIONS: [&str; 17] = [
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".ico", ".apng", ".tif", ".tiff", ".avif",
+    ".heic", ".heif", ".dng", ".nef", ".arw", ".cr2",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Profile {
+    Legacy,
+    Formats,
+}
+impl Profile {
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Legacy => &LEGACY_EXTENSIONS,
+            Self::Formats => &EXTENSIONS,
+        }
+    }
+}
 const UNINSTALL_NAMES: [&str; 23] = [
     "DisplayName",
     "DisplayVersion",
@@ -248,6 +266,9 @@ trait Backend {
     ) -> Result<()>;
 }
 fn fixed_keys() -> Vec<String> {
+    fixed_keys_for(Profile::Formats)
+}
+fn fixed_keys_for(profile: Profile) -> Vec<String> {
     let mut result: BTreeSet<String> = [
         uninstall_key(),
         ROOT.into(),
@@ -261,7 +282,7 @@ fn fixed_keys() -> Vec<String> {
     ]
     .into_iter()
     .collect();
-    for ext in EXTENSIONS {
+    for ext in profile.extensions() {
         let k = menu_key(ext);
         result.insert(format!(r"{k}\command"));
         result.insert(k);
@@ -278,7 +299,16 @@ fn string_path(path: &Path) -> Result<String> {
     Ok(s.to_owned())
 }
 type ExpectedValues = BTreeMap<(String, String), (bool, Option<RawValue>)>;
+#[cfg(test)]
 fn expected_values(installation: &Path, explorer: bool, version: &str) -> Result<ExpectedValues> {
+    expected_values_for(installation, explorer, version, Profile::Formats)
+}
+fn expected_values_for(
+    installation: &Path,
+    explorer: bool,
+    version: &str,
+    profile: Profile,
+) -> Result<ExpectedValues> {
     let exe = string_path(&installation.join("gloamere-image.exe"))?;
     let icon = string_path(&installation.join("assets").join("gloamere-image.ico"))?;
     let app = string_path(installation)?;
@@ -298,14 +328,19 @@ fn expected_values(installation: &Path, explorer: bool, version: &str) -> Result
     put(
         &capabilities,
         "ApplicationDescription",
-        Some("Local JPEG, PNG, GIF and WebP viewer with static-copy editing."),
+        Some(match profile {
+            Profile::Legacy => "Local JPEG, PNG, GIF and WebP viewer with static-copy editing.",
+            Profile::Formats => {
+                "Local image viewer with animation, multi-page TIFF and RAW preview."
+            }
+        }),
     );
     put(
         &capabilities,
         "ApplicationIcon",
         Some(&format!("\"{icon}\",0")),
     );
-    for ext in EXTENSIONS {
+    for ext in profile.extensions() {
         put(
             &format!(r"{capabilities}\FileAssociations"),
             ext,
@@ -330,7 +365,10 @@ fn expected_values(installation: &Path, explorer: bool, version: &str) -> Result
     put(
         PROG,
         "",
-        Some("gloamere-image JPEG / PNG / GIF / WebP image"),
+        Some(match profile {
+            Profile::Legacy => "gloamere-image JPEG / PNG / GIF / WebP image",
+            Profile::Formats => "gloamere-image image",
+        }),
     );
     put(
         &format!(r"{PROG}\DefaultIcon"),
@@ -396,6 +434,124 @@ fn expected_values(installation: &Path, explorer: bool, version: &str) -> Result
     Ok(map)
 }
 impl Snapshot {
+    fn profile(&self) -> Result<Profile> {
+        if self.fixture {
+            return Ok(Profile::Legacy);
+        }
+        for profile in [Profile::Legacy, Profile::Formats] {
+            if self.registry.len()
+                == expected_values_for(&self.installation, self.explorer, &self.version, profile)?
+                    .len()
+                && self.keys.len() == fixed_keys_for(profile).len()
+            {
+                return Ok(profile);
+            }
+        }
+        Err(security("Unknown fixed integration profile"))
+    }
+
+    /// A legacy-shaped journal stays readable by the old stable launcher until its
+    /// replacement is durable. New extension preimages must be absent for this bridge.
+    pub(super) fn launcher_bridge_snapshot(&self) -> Result<Option<Self>> {
+        self.validate_structure(&self.installation)?;
+        if self.fixture || self.profile()? == Profile::Legacy {
+            return Ok(None);
+        }
+        let associations = format!(r"{ROOT}\Capabilities\FileAssociations");
+        let added: Vec<_> = self
+            .registry
+            .iter()
+            .filter(|record| {
+                record.key == associations && !LEGACY_EXTENSIONS.contains(&record.name.as_str())
+            })
+            .collect();
+        if added.iter().any(|record| record.before.is_some()) {
+            if added.iter().all(|record| record.before == record.expected) {
+                return Ok(None);
+            }
+            return Err(security("New format registration is partial or foreign"));
+        }
+        Ok(Some(self.legacy_projection()?))
+    }
+
+    fn legacy_projection(&self) -> Result<Self> {
+        self.validate_structure(&self.installation)?;
+        if self.fixture {
+            return Ok(self.clone());
+        }
+        let expected = expected_values_for(
+            &self.installation,
+            self.explorer,
+            &self.version,
+            Profile::Legacy,
+        )?;
+        let keys: BTreeSet<_> = fixed_keys_for(Profile::Legacy).into_iter().collect();
+        if self.registry.iter().any(|record| {
+            !expected.contains_key(&(record.key.clone(), record.name.clone()))
+                && record.before.is_some()
+        }) || self
+            .keys
+            .iter()
+            .any(|record| !keys.contains(&record.key) && record.before.is_some())
+        {
+            return Err(security(
+                "New integration preimages cannot be projected into a legacy journal",
+            ));
+        }
+        let mut legacy = self.clone();
+        legacy.sealed = false;
+        legacy
+            .registry
+            .retain(|record| expected.contains_key(&(record.key.clone(), record.name.clone())));
+        for record in &mut legacy.registry {
+            let (dynamic, value) = expected
+                .get(&(record.key.clone(), record.name.clone()))
+                .unwrap();
+            record.dynamic = *dynamic;
+            record.expected = value.clone();
+            record.after = None;
+        }
+        legacy.keys.retain(|record| keys.contains(&record.key));
+        for record in &mut legacy.keys {
+            record.after = None;
+        }
+        for record in &mut legacy.shortcuts {
+            record.after = None;
+            record.directory_after = None;
+        }
+        legacy.validate_structure(&self.installation)?;
+        Ok(legacy)
+    }
+
+    pub(super) fn promote_after_launcher(&self, directory: &Path) -> Result<Self> {
+        self.validate(&self.installation, directory)?;
+        if self.fixture || self.profile()? == Profile::Formats {
+            return Ok(self.clone());
+        }
+        let current = Self::capture(&self.installation, directory, self.explorer, &self.version)?;
+        self.accept_promoted_snapshot(current)
+    }
+
+    fn accept_promoted_snapshot(&self, mut current: Self) -> Result<Self> {
+        if self.profile()? != Profile::Legacy || current.profile()? != Profile::Formats {
+            return Err(security("Invalid integration profile promotion"));
+        }
+        let mut legacy = current.legacy_projection()?;
+        legacy.write_intent = self.write_intent;
+        if serde_json::to_vec(&legacy)? != serde_json::to_vec(self)? {
+            return Err(security(
+                "Integration changed during stable-launcher bridge",
+            ));
+        }
+        current.write_intent = self.write_intent;
+        current.validate_structure(&current.installation)?;
+        Ok(current)
+    }
+
+    pub(super) fn downgrade_after_restore(&self) -> Result<Self> {
+        self.legacy_projection()
+    }
+
     pub fn capture(
         installation: &Path,
         directory: &Path,
@@ -589,7 +745,16 @@ impl Snapshot {
         explorer: bool,
         version: &str,
     ) -> Result<Self> {
-        let expected = expected_values(installation, explorer, version)?;
+        Self::capture_with_profile(backend, installation, explorer, version, Profile::Formats)
+    }
+    fn capture_with_profile(
+        backend: &mut impl Backend,
+        installation: &Path,
+        explorer: bool,
+        version: &str,
+        profile: Profile,
+    ) -> Result<Self> {
+        let expected = expected_values_for(installation, explorer, version, profile)?;
         let mut registry = Vec::new();
         for ((key, name), (dynamic, expected)) in expected {
             let before = backend.value(&key, &name)?;
@@ -603,7 +768,7 @@ impl Snapshot {
             });
         }
         let mut keys = Vec::new();
-        for key in fixed_keys() {
+        for key in fixed_keys_for(profile) {
             keys.push(KeyRecord {
                 before: backend.key(&key)?,
                 key,
@@ -683,9 +848,10 @@ impl Snapshot {
                 return Ok(());
             }
         }
-        let expected = expected_values(installation, self.explorer, &self.version)?;
+        let profile = self.profile()?;
+        let expected = expected_values_for(installation, self.explorer, &self.version, profile)?;
         if self.registry.len() != expected.len()
-            || self.keys.len() != fixed_keys().len()
+            || self.keys.len() != fixed_keys_for(profile).len()
             || self.shortcuts.len() != 2
         {
             return Err(security("Integration snapshot is incomplete"));
@@ -726,7 +892,7 @@ impl Snapshot {
                 ));
             }
         }
-        let expected_keys: BTreeSet<_> = fixed_keys().into_iter().collect();
+        let expected_keys: BTreeSet<_> = fixed_keys_for(profile).into_iter().collect();
         let mut seen = BTreeSet::new();
         for record in &self.keys {
             if !expected_keys.contains(&record.key) || !seen.insert(&record.key) {
@@ -847,7 +1013,7 @@ impl Snapshot {
         };
         for key in [ROOT.to_owned(), PROG.to_owned()]
             .into_iter()
-            .chain(EXTENSIONS.map(menu_key))
+            .chain(self.profile()?.extensions().iter().map(|ext| menu_key(ext)))
         {
             if self.keys.iter().any(|r| r.key == key && r.before.is_some()) && !owner(&key) {
                 return Err(security("Product registration has foreign ownership"));
@@ -2403,6 +2569,130 @@ mod tests {
         let mut snapshot = Snapshot::capture_with(memory, installation, explorer, "0.7.0").unwrap();
         snapshot.mark_write_intent().unwrap();
         snapshot
+    }
+    fn legacy_fixture() -> (tempfile::TempDir, PathBuf, MemoryBackend) {
+        let (directory, installation, mut memory) = fixture();
+        let expected = expected_values_for(&installation, true, "0.6.0", Profile::Legacy).unwrap();
+        let keys: BTreeSet<_> = fixed_keys_for(Profile::Legacy).into_iter().collect();
+        memory
+            .values
+            .retain(|(key, name), _| expected.contains_key(&(key.clone(), name.clone())));
+        memory
+            .keys
+            .retain(|key, _| keys.contains(key) || key == DISCOVERY);
+        for ((key, name), (dynamic, value)) in expected {
+            if !dynamic {
+                match value {
+                    Some(value) => {
+                        memory.values.insert((key, name), value);
+                    }
+                    None => {
+                        memory.values.remove(&(key, name));
+                    }
+                }
+            }
+        }
+        (directory, installation, memory)
+    }
+
+    #[test]
+    fn legacy_journal_shape_and_values_stay_exact_through_format_bridge() {
+        let (_directory, installation, mut memory) = legacy_fixture();
+        let original_values = memory.values.clone();
+        let original_keys = memory.keys.clone();
+        let current = Snapshot::capture_with(&mut memory, &installation, true, "0.7.0").unwrap();
+        assert_eq!(current.profile().unwrap(), Profile::Formats);
+        assert_eq!((current.registry.len(), current.keys.len()), (154, 43));
+        let mut legacy = current.launcher_bridge_snapshot().unwrap().unwrap();
+        assert_eq!(legacy.profile().unwrap(), Profile::Legacy);
+        assert_eq!((legacy.registry.len(), legacy.keys.len()), (70, 19));
+        let json = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(json["schema"], 1);
+        assert!(json.get("profile").is_none());
+        assert!(json.get("extensions").is_none());
+        assert_eq!(
+            legacy
+                .registry
+                .iter()
+                .find(|record| record.name == "ApplicationDescription")
+                .unwrap()
+                .expected,
+            Some(RawValue::sz(
+                "Local JPEG, PNG, GIF and WebP viewer with static-copy editing."
+            ))
+        );
+        legacy.mark_write_intent().unwrap();
+        let fresh = Snapshot::capture_with(&mut memory, &installation, true, "0.7.0").unwrap();
+        let mut promoted = legacy.accept_promoted_snapshot(fresh).unwrap();
+        assert_eq!(promoted.profile().unwrap(), Profile::Formats);
+        assert!(promoted.write_intent);
+        memory.install(&installation, true, "0.7.0");
+        promoted.seal_with(&mut memory).unwrap();
+        let serialized = serde_json::to_vec(&promoted).unwrap();
+        let promoted: Snapshot = serde_json::from_slice(&serialized).unwrap();
+        promoted.restore_with(&mut memory).unwrap();
+        assert_eq!(memory.values, original_values);
+        assert_eq!(memory.keys, original_keys);
+        let downgraded = promoted.downgrade_after_restore().unwrap();
+        assert_eq!((downgraded.registry.len(), downgraded.keys.len()), (70, 19));
+        assert!(!downgraded.sealed);
+        assert!(downgraded.write_intent);
+        downgraded.verify_before(&mut memory).unwrap();
+        downgraded.restore_with(&mut memory).unwrap();
+    }
+
+    #[test]
+    fn promotion_rechecks_every_legacy_preimage_without_adopting_changes() {
+        let (_directory, installation, mut memory) = legacy_fixture();
+        let current = Snapshot::capture_with(&mut memory, &installation, false, "0.7.0").unwrap();
+        let mut legacy = current.launcher_bridge_snapshot().unwrap().unwrap();
+        legacy.mark_write_intent().unwrap();
+        memory.values.insert(
+            (PROG.into(), String::new()),
+            RawValue::sz("changed during root replacement"),
+        );
+        let fresh = Snapshot::capture_with(&mut memory, &installation, false, "0.7.0").unwrap();
+        let writes = memory.writes;
+        assert!(legacy.accept_promoted_snapshot(fresh).is_err());
+        assert_eq!(memory.writes, writes);
+        assert_eq!(legacy.profile().unwrap(), Profile::Legacy);
+    }
+
+    #[test]
+    fn modern_profile_does_not_request_another_launcher_bridge() {
+        let (_directory, installation, mut memory) = fixture();
+        let snapshot = Snapshot::capture_with(&mut memory, &installation, true, "0.7.0").unwrap();
+        assert!(snapshot.launcher_bridge_snapshot().unwrap().is_none());
+        assert!(snapshot.downgrade_after_restore().is_err());
+    }
+
+    #[test]
+    fn partial_added_registration_and_foreign_added_menu_refuse_the_bridge() {
+        let (_directory, installation, mut memory) = legacy_fixture();
+        memory.values.insert(
+            (
+                format!(r"{ROOT}\Capabilities\FileAssociations"),
+                ".bmp".into(),
+            ),
+            RawValue::sz("LightImageTool.Image"),
+        );
+        let snapshot = Snapshot::capture_with(&mut memory, &installation, true, "0.7.0").unwrap();
+        assert!(snapshot.launcher_bridge_snapshot().is_err());
+        memory.values.remove(&(
+            format!(r"{ROOT}\Capabilities\FileAssociations"),
+            ".bmp".into(),
+        ));
+        memory.keys.insert(menu_key(".bmp"), key_image());
+        memory.values.insert(
+            (menu_key(".bmp"), "OwnerId".into()),
+            RawValue::sz(PRODUCT_ID),
+        );
+        memory.values.insert(
+            (menu_key(".bmp"), "OwnerPath".into()),
+            RawValue::sz(&installation.join("gloamere-image.exe").to_string_lossy()),
+        );
+        let snapshot = Snapshot::capture_with(&mut memory, &installation, true, "0.7.0").unwrap();
+        assert!(snapshot.launcher_bridge_snapshot().is_err());
     }
     #[test]
     fn exact_raw_types_bytes_shortcuts_acl_and_absence_roundtrip() {

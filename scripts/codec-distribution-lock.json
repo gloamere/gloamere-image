@@ -1,0 +1,326 @@
+{
+  "schema": 1,
+  "materials": {
+    "materials/DISTRIBUTION-NOTICES.txt": {
+      "sha256": "9d8758885ece107523c5b00bb92cef7bcad3db7aa9e69b27786a846023d29205",
+      "role": "redistribution_notice",
+      "source_url": "repository-file:scripts/codec-distribution-notices.txt"
+    },
+    "materials/aom/LICENSE": {
+      "sha256": "4764a286d8b2faeaf42f4418e7d7a28d58fc8fd4d00a3d0a7f44b0a4099de7f2",
+      "role": "license",
+      "source_url": "https://aomedia.googlesource.com/aom/+/refs/tags/v3.14.1/LICENSE?format=TEXT"
+    },
+    "materials/aom/PATENTS": {
+      "sha256": "661fb8e504744e95587b556b94a58343448300606a41bea8c7a9b97125696e61",
+      "role": "patent",
+      "source_url": "https://aomedia.googlesource.com/aom/+/refs/tags/v3.14.1/PATENTS?format=TEXT"
+    },
+    "materials/dav1d/COPYING": {
+      "sha256": "dd92c3c2247c5651606fc23a5e2d6a1ebc5ace9a3e49cbde0e12f05ad1cb1ee5",
+      "role": "license",
+      "source_url": "https://raw.githubusercontent.com/videolan/dav1d/1.5.3/COPYING"
+    },
+    "materials/helper/CMakeLists.txt": {
+      "sha256": "fe9c98927e7a538c5431be144cf7c77c5d54d44720b645a2704b98335ddec7f8",
+      "role": "corresponding_source",
+      "source_url": "repository-file:src/modern_formats/CMakeLists.txt"
+    },
+    "materials/helper/LICENSE-APACHE": {
+      "sha256": "86bdd5dafab77451044b6fd6d2efab23e3410ce658eb097f04c04f4f54aed62f",
+      "role": "license",
+      "source_url": "repository-file:LICENSE-APACHE"
+    },
+    "materials/helper/LICENSE-MIT": {
+      "sha256": "0e5b3a428fe84119192859fb4306ffa7b8ad57ae702d8e622cd174d56daffff1",
+      "role": "license",
+      "source_url": "repository-file:LICENSE-MIT"
+    },
+    "materials/helper/REBUILD.md": {
+      "sha256": "01d6593a60fde80ef36df4859a83b2e25c36d71c0250d14c8e7b9336e47fd104",
+      "role": "build_instructions",
+      "source_url": "repository-file:src/modern_formats/REBUILD.md"
+    },
+    "materials/helper/build-native-codecs.ps1": {
+      "sha256": "b47224596af0526727262ef5cb5950a7e0ebf3ad947823b27ec33211d0e1a87c",
+      "role": "build_instructions",
+      "source_url": "repository-file:scripts/build-native-codecs.ps1"
+    },
+    "materials/helper/extract_sources.py": {
+      "sha256": "ff953d95305fcd8d46d93419d938275c1fae4dce79ee997e1222aca6e2bd91fe",
+      "role": "corresponding_source",
+      "source_url": "repository-file:src/modern_formats/extract_sources.py"
+    },
+    "materials/helper/heif_decoder.cpp": {
+      "sha256": "0cf4ee80e2ed679544df586e9d106b87d928e2390ed9272ca94bcde58bbda448",
+      "role": "corresponding_source",
+      "source_url": "repository-file:src/modern_formats/heif_decoder.cpp"
+    },
+    "materials/libavif/LICENSE": {
+      "sha256": "165abf92cc04b39e80d29cadea7a6a7e8fddf59407d4ad2616507a7ebe8216f9",
+      "role": "license",
+      "source_url": "https://raw.githubusercontent.com/AOMediaCodec/libavif/v1.4.2/LICENSE"
+    },
+    "materials/libavif/ext/aom.cmd": {
+      "sha256": "425106e77ecbeec4fe85cda60f2d9e975d137c7c31e64c43d10a1423807f4fb9",
+      "role": "build_instructions",
+      "source_url": "https://raw.githubusercontent.com/AOMediaCodec/libavif/v1.4.2/ext/aom.cmd"
+    },
+    "materials/libavif/ext/dav1d.cmd": {
+      "sha256": "d03539d9d2983af18566c6368d0dc5de41141f7681c37d32893a266b212dcfa1",
+      "role": "build_instructions",
+      "source_url": "https://raw.githubusercontent.com/AOMediaCodec/libavif/v1.4.2/ext/dav1d.cmd"
+    },
+    "materials/libavif/ext/libjpeg.cmd": {
+      "sha256": "2db0246cf93ebd5cd0b0f0986dffc4dfacd801f232acaac4dd7a375ef06b5fd7",
+      "role": "build_instructions",
+      "source_url": "https://raw.githubusercontent.com/AOMediaCodec/libavif/v1.4.2/ext/libjpeg.cmd"
+    },
+    "materials/libavif/ext/libyuv.cmd": {
+      "sha256": "843bede85784551adf36f3faf13b794b8623a4f6e1b9797d6d14c8384dcebbce",
+      "role": "build_instructions",
+      "source_url": "https://raw.githubusercontent.com/AOMediaCodec/libavif/v1.4.2/ext/libyuv.cmd"
+    },
+    "materials/libavif/ext/zlibpng.cmd": {
+      "sha256": "8842c102d45bc1e5e25429dda83dc9f251c44417b1a10ff723dfd1055ef46c6f",
+      "role": "build_instructions",
+      "source_url": "https://raw.githubusercontent.com/AOMediaCodec/libavif/v1.4.2/ext/zlibpng.cmd"
+    },
+    "materials/libde265/COPYING": {
+      "sha256": "02cc1585a20677992e0ba578fa692635dc193735f2691dc81de924b51c4e8020",
+      "role": "license",
+      "source_url": "https://github.com/strukturag/libde265/blob/v1.1.3/COPYING"
+    },
+    "materials/libheif/COPYING": {
+      "sha256": "fa81ce652315b013359d6e8e4744335f31a50c7c192907176d3632f78a3b4596",
+      "role": "license",
+      "source_url": "https://github.com/strukturag/libheif/blob/v1.23.6/COPYING"
+    },
+    "materials/libjpeg-turbo/LICENSE.md": {
+      "sha256": "e10114e6e40f3d0311c401ca25245ac5ef459a43c20f976fd63f03e816f5741f",
+      "role": "license",
+      "source_url": "https://raw.githubusercontent.com/libjpeg-turbo/libjpeg-turbo/3.1.4.1/LICENSE.md"
+    },
+    "materials/libjpeg-turbo/README.ijg": {
+      "sha256": "75815e3bf6484201a3c3d17a1bbf10f2e8e3237f84df10a2357ea896db2a81d6",
+      "role": "license",
+      "source_url": "https://raw.githubusercontent.com/libjpeg-turbo/libjpeg-turbo/3.1.4.1/README.ijg"
+    },
+    "materials/libpng/LICENSE": {
+      "sha256": "bdb0a645ea18c60507d0368379b1ac5474b92255fcc2d115e07486a7672ba526",
+      "role": "license",
+      "source_url": "https://raw.githubusercontent.com/pnggroup/libpng/v1.6.58/LICENSE"
+    },
+    "materials/libyuv/LICENSE": {
+      "sha256": "2b2cc1180c7e6988328ad2033b04b80117419db9c4c584918bbb3cfec7e9364f",
+      "role": "license",
+      "source_url": "https://chromium.googlesource.com/libyuv/libyuv/+/644251f25/LICENSE?format=TEXT"
+    },
+    "materials/libyuv/PATENTS": {
+      "sha256": "4da84211f947c6f9f7dd8fbce513e1522e01833407ae732b8c9a2bbb75fed495",
+      "role": "patent",
+      "source_url": "https://chromium.googlesource.com/libyuv/libyuv/+/644251f25/PATENTS?format=TEXT"
+    },
+    "materials/sources/libde265-1.1.3.tar.gz": {
+      "sha256": "554228bd17788c99a7e63b37ab5634722190e6e2bf60c1dcb01cef328e133905",
+      "role": "corresponding_source",
+      "source_url": "https://github.com/strukturag/libde265/releases/download/v1.1.3/libde265-1.1.3.tar.gz"
+    },
+    "materials/sources/libheif-1.23.6.tar.gz": {
+      "sha256": "4484346dc5995319dbc11e3a1c35d0a2ec46511ce370900869337fd2c7033125",
+      "role": "corresponding_source",
+      "source_url": "https://github.com/strukturag/libheif/releases/download/v1.23.6/libheif-1.23.6.tar.gz"
+    },
+    "materials/vcruntime/LICENSE.txt": {
+      "sha256": "ed875263593823eb4b685cd543eda0ab075a6f57a76f7718908f2237466c442f",
+      "role": "license",
+      "source_url": "https://visualstudio.microsoft.com/wp-content/uploads/2021/09/Visual-C-Runtime-2015-2022-License-1.docx#word/document.xml-paragraph-text"
+    },
+    "materials/vcruntime/Redist.txt": {
+      "sha256": "da53b097e02b08e0fc69706102a60bc384fe756426ae4dc4a855e96f95cb2b9c",
+      "role": "redistribution_notice",
+      "source_url": "Microsoft Visual Studio 2022 distribution:Licenses/2052/Redist.txt"
+    },
+    "materials/vcruntime/Visual-C-Runtime-2015-2022-License.docx": {
+      "sha256": "f1e3d56ceb2ad68aae0711b910375009e651ac5530fa0760f0dea6e81e54fae1",
+      "role": "license",
+      "source_url": "https://visualstudio.microsoft.com/wp-content/uploads/2021/09/Visual-C-Runtime-2015-2022-License-1.docx"
+    },
+    "materials/vcruntime/determining-dlls.html": {
+      "sha256": "8b42f8fbd88e0f647d994118aa03b762a9386732fcf2518cd3377f7339752968",
+      "role": "redistribution_notice",
+      "source_url": "https://learn.microsoft.com/en-us/cpp/windows/determining-which-dlls-to-redistribute?view=msvc-170"
+    },
+    "materials/vcruntime/redistribution-2022.html": {
+      "sha256": "fe1f2210beb91682ad76cc1fadbecac95718d410409bc9a00bb4b8bd81d1dc61",
+      "role": "redistribution_notice",
+      "source_url": "https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution"
+    },
+    "materials/zlib/LICENSE": {
+      "sha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2",
+      "role": "license",
+      "source_url": "https://raw.githubusercontent.com/madler/zlib/v1.3.2/LICENSE"
+    }
+  },
+  "packages": [
+    {
+      "name": "libavif",
+      "version": "1.4.2",
+      "license": "BSD-2-Clause",
+      "repository": "https://github.com/AOMediaCodec/libavif/tree/v1.4.2",
+      "material_paths": [
+        "materials/DISTRIBUTION-NOTICES.txt",
+        "materials/libavif/LICENSE",
+        "materials/libavif/ext/aom.cmd",
+        "materials/libavif/ext/dav1d.cmd",
+        "materials/libavif/ext/libjpeg.cmd",
+        "materials/libavif/ext/libyuv.cmd",
+        "materials/libavif/ext/zlibpng.cmd"
+      ],
+      "runtime_files": [
+        "avifdec.exe"
+      ]
+    },
+    {
+      "name": "libheif",
+      "version": "1.23.6",
+      "license": "LGPL-3.0-or-later",
+      "repository": "https://github.com/strukturag/libheif/tree/v1.23.6",
+      "material_paths": [
+        "materials/DISTRIBUTION-NOTICES.txt",
+        "materials/helper/CMakeLists.txt",
+        "materials/helper/LICENSE-APACHE",
+        "materials/helper/LICENSE-MIT",
+        "materials/helper/REBUILD.md",
+        "materials/helper/build-native-codecs.ps1",
+        "materials/helper/extract_sources.py",
+        "materials/helper/heif_decoder.cpp",
+        "materials/libheif/COPYING",
+        "materials/sources/libheif-1.23.6.tar.gz"
+      ],
+      "runtime_files": [
+        "heif.dll"
+      ]
+    },
+    {
+      "name": "libde265",
+      "version": "1.1.3",
+      "license": "LGPL-3.0-or-later",
+      "repository": "https://github.com/strukturag/libde265/tree/v1.1.3",
+      "material_paths": [
+        "materials/DISTRIBUTION-NOTICES.txt",
+        "materials/helper/CMakeLists.txt",
+        "materials/helper/LICENSE-APACHE",
+        "materials/helper/LICENSE-MIT",
+        "materials/helper/REBUILD.md",
+        "materials/helper/build-native-codecs.ps1",
+        "materials/helper/extract_sources.py",
+        "materials/helper/heif_decoder.cpp",
+        "materials/libde265/COPYING",
+        "materials/sources/libde265-1.1.3.tar.gz"
+      ],
+      "runtime_files": [
+        "libde265.dll"
+      ]
+    },
+    {
+      "name": "gloamere-heif-helper",
+      "version": "0.7.0",
+      "license": "MIT OR Apache-2.0",
+      "repository": "repository-file:src/modern_formats/",
+      "material_paths": [
+        "materials/DISTRIBUTION-NOTICES.txt",
+        "materials/helper/CMakeLists.txt",
+        "materials/helper/LICENSE-APACHE",
+        "materials/helper/LICENSE-MIT",
+        "materials/helper/REBUILD.md",
+        "materials/helper/build-native-codecs.ps1",
+        "materials/helper/extract_sources.py",
+        "materials/helper/heif_decoder.cpp"
+      ],
+      "runtime_files": [
+        "heif-decoder.exe"
+      ]
+    },
+    {
+      "name": "dav1d",
+      "version": "1.5.3",
+      "license": "BSD-2-Clause",
+      "repository": "https://code.videolan.org/videolan/dav1d/-/tree/1.5.3",
+      "material_paths": [
+        "materials/dav1d/COPYING"
+      ],
+      "runtime_files": []
+    },
+    {
+      "name": "aom",
+      "version": "3.14.1",
+      "license": "BSD-3-Clause",
+      "repository": "https://aomedia.googlesource.com/aom/+/refs/tags/v3.14.1",
+      "material_paths": [
+        "materials/aom/LICENSE",
+        "materials/aom/PATENTS"
+      ],
+      "runtime_files": []
+    },
+    {
+      "name": "libyuv",
+      "version": "1924-644251f25",
+      "license": "BSD-3-Clause",
+      "repository": "https://chromium.googlesource.com/libyuv/libyuv/+/644251f25",
+      "material_paths": [
+        "materials/libyuv/LICENSE",
+        "materials/libyuv/PATENTS"
+      ],
+      "runtime_files": []
+    },
+    {
+      "name": "libpng",
+      "version": "1.6.58",
+      "license": "Libpng-2.0",
+      "repository": "https://github.com/pnggroup/libpng/tree/v1.6.58",
+      "material_paths": [
+        "materials/libpng/LICENSE"
+      ],
+      "runtime_files": []
+    },
+    {
+      "name": "zlib",
+      "version": "1.3.2",
+      "license": "Zlib",
+      "repository": "https://github.com/madler/zlib/tree/v1.3.2",
+      "material_paths": [
+        "materials/zlib/LICENSE"
+      ],
+      "runtime_files": []
+    },
+    {
+      "name": "libjpeg-turbo",
+      "version": "3.1.4.1",
+      "license": "IJG AND BSD-3-Clause",
+      "repository": "https://github.com/libjpeg-turbo/libjpeg-turbo/tree/3.1.4.1",
+      "material_paths": [
+        "materials/DISTRIBUTION-NOTICES.txt",
+        "materials/libjpeg-turbo/LICENSE.md",
+        "materials/libjpeg-turbo/README.ijg"
+      ],
+      "runtime_files": []
+    },
+    {
+      "name": "vcruntime",
+      "version": "14.44.35112",
+      "license": "Microsoft Visual C++ Runtime 2015-2022 license",
+      "repository": "https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution",
+      "material_paths": [
+        "materials/vcruntime/LICENSE.txt",
+        "materials/vcruntime/Redist.txt",
+        "materials/vcruntime/Visual-C-Runtime-2015-2022-License.docx",
+        "materials/vcruntime/determining-dlls.html",
+        "materials/vcruntime/redistribution-2022.html"
+      ],
+      "runtime_files": [
+        "vcruntime140.dll"
+      ]
+    }
+  ]
+}

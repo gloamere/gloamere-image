@@ -1,0 +1,220 @@
+0000004d	!This program cannot be run in DOS mode.$
+00000180	.text
+000001a7	`.rdata
+000001cf	@.data
+000001f8	.pdata
+0000021f	@.rsrc
+00000247	@.reloc
+00000420	UVWSH
+00000513	8[_^]
+00000525	UVWSH
+00000545	([_^]
+00000570	VWUSH
+00000880	AVVWSH
+000008e9	L$@H1
+000008fe	H[_^A^
+00000907	L$@H1
+00000920	VWUSH
+00000b50	UVWSH
+00000b72	8[_^]
+00000be5	UVWSH
+00000c05	([_^]
+00000e70	AWAVAUATVWUS
+000012c8	[]_^A\A]A^A_
+0000130b	~D$Qf
+00001330	IFFWuU
+00001337	|$YEuN
+0000133e	|$ZBuG
+00001345	|$[Pu@L
+00001358	|$QPu-
+0000135f	|$RNu&
+00001366	|$SGu
+00001379	|$QMu
+0000138c	|$Tftypu$
+00001439	|$QBu;
+00001440	|$RPu4
+00001447	|$SSu-L
+0000145a	|$QMu
+00001468	|$S*u
+00001485	FUJIFILMH3D$PH
+00001494	MCCD-RAWH3L$WH
+000016cb	L$8H1
+000016e7	L$8H1
+00001700	AWAVATVWSH
+00001c88	[_^A\A^A_
+00001f08	@SVWH
+0000215c	|$ AVH
+0000234e	VWAVH
+0000245e	@A^_^
+00002a98	t$ WH
+00003704	OK out=%ux%u
+00003711	decode result=%d w=%u h=%u
+0000372c	GetThumbnail cx=%u tmp=%s
+00003746	LoadLibrary ghde.dll FAILED err=%lu path=%s
+00003772	ghde_decode_thumbnail
+00003788	Initialize ext=%s tmp_ok
+000037a1	ghde_thumbnail_free
+000037b5	Initialize called
+000037c7	ghde.dll loaded OK
+000037da	GetProcAddress ghde_decode_thumbnail/thumbnail_free FAILED
+00003815	GetModuleFileNameW(g_hInst) FAILED
+00003ae0	Unknown exception
+00003af8	bad allocation
+00003b08	bad array new length
+00003bc0	guohe-view-thumb.dll
+00003bfd	DllCanUnloadNow
+00003c0d	DllGetClassObject
+00003c1f	DllRegisterServer
+00003c31	DllUnregisterServer
+000041ca	CoTaskMemFree
+000041da	RegCloseKey
+000041e8	RegCreateKeyExW
+000041fa	RegDeleteKeyW
+0000420a	RegSetValueExW
+0000421c	CloseHandle
+0000422a	CreateFileW
+00004238	DeleteFileW
+00004246	DisableThreadLibraryCalls
+00004262	FreeLibrary
+00004270	GetCurrentProcess
+00004284	GetCurrentProcessId
+0000429a	GetCurrentThreadId
+000042b0	GetLastError
+000042c0	GetLocalTime
+000042d0	GetModuleFileNameW
+000042e6	GetProcAddress
+000042f8	GetSystemTimeAsFileTime
+00004312	GetTempPathW
+00004322	InitializeSListHead
+00004338	IsDebuggerPresent
+0000434c	IsProcessorFeaturePresent
+00004368	LoadLibraryW
+00004378	MultiByteToWideChar
+0000438e	OutputDebugStringW
+000043a4	QueryPerformanceCounter
+000043be	RtlCaptureContext
+000043d2	RtlLookupFunctionEntry
+000043ec	RtlVirtualUnwind
+00004400	SetDllDirectoryW
+00004414	SetUnhandledExceptionFilter
+00004432	TerminateProcess
+00004446	UnhandledExceptionFilter
+00004462	WideCharToMultiByte
+00004478	WriteFile
+00004484	CreateDIBSection
+00004498	DeleteObject
+000044a8	_CxxThrowException
+000044be	__C_specific_handler
+000044d6	__CxxFrameHandler3
+000044ec	__std_exception_copy
+00004504	__std_exception_destroy
+0000451e	__std_terminate
+00004530	__std_type_info_destroy_list
+00004550	memcpy
+0000455a	memset
+00004564	wcsrchr
+0000456e	__CxxFrameHandler4
+00004584	__stdio_common_vsprintf
+0000459e	__stdio_common_vswprintf
+000045ba	wcscmp
+000045c4	wcslen
+000045ce	wcsncpy_s
+000045da	_callnewh
+000045ee	malloc
+000045f8	_cexit
+00004602	_configure_narrow_argv
+0000461c	_execute_onexit_table
+00004634	_initialize_narrow_environment
+00004656	_initialize_onexit_table
+00004672	_initterm
+0000467e	_initterm_e
+0000468c	_seh_filter_dll
+0000469c	ole32.dll
+000046a6	ADVAPI32.dll
+000046b3	KERNEL32.dll
+000046c0	GDI32.dll
+000046ca	VCRUNTIME140.dll
+000046db	VCRUNTIME140_1.dll
+000046ee	api-ms-win-crt-stdio-l1-1-0.dll
+0000470e	api-ms-win-crt-string-l1-1-0.dll
+0000472f	api-ms-win-crt-heap-l1-1-0.dll
+0000474e	api-ms-win-crt-runtime-l1-1-0.dll
+00004e10	.?AVClassFactory@@
+00004e40	.?AUIClassFactory@@
+00004e70	.?AUIUnknown@@
+00004e90	.?AVGuoheThumbProvider@@
+00004ec0	.?AUIInitializeWithStream@@
+00004ef0	.?AUIThumbnailProvider@@
+00004fc8	.?AVbad_alloc@std@@
+00004ff0	.?AVexception@std@@
+00005018	.?AVbad_array_new_length@std@@
+00005048	.?AVtype_info@@
+00005978	<?xml version="1.0" standalone="yes"?>
+0000599f	<assembly xmlns="urn:schemas-microsoft-com:asm.v1"
+000059d2	          manifestVersion="1.0">
+000059f3	  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+00005a2a	    <security>
+00005a39	      <requestedPrivileges>
+00005a55	         <requestedExecutionLevel level='asInvoker' uiAccess='false'/>
+00005a9c	      </requestedPrivileges>
+00005ab9	    </security>
+00005ac9	  </trustInfo>
+00005ad8	</assembly>
+00005ec3	0R1"0 
+00005ed6	guoheboke@gmail.com1
+00005f1b	260316030858Z
+00005f2a	360316031858Z0R1"0 
+00005f4a	guoheboke@gmail.com1
+000060e7	guoheboke@gmail.com0
+00006275	DigiCert Inc1
+0000628c	www.digicert.com1$0"
+000062a7	DigiCert Assured ID Root CA0
+000062c6	220801000000Z
+000062d5	311109235959Z0b1
+000062fc	DigiCert Inc1
+00006313	www.digicert.com1!0
+0000632e	DigiCert Trusted Root G40
+0000636f	]J<0"0i3
+00006491	v=Y]Bv
+00006535	|Lu?c
+000065e2	m0k0$
+000065f3	http://ocsp.digicert.com0C
+00006618	7http://cacerts.digicert.com/DigiCertAssuredIDRootCA.crt0E
+00006658	>0<0:
+00006662	4http://crl3.digicert.com/DigiCertAssuredIDRootCA.crl0
+0000674a	5FjiT
+00006795	~qj#k"
+00006806	DigiCert Inc1
+0000681d	www.digicert.com1!0
+00006838	DigiCert Trusted Root G40
+00006854	250507000000Z
+00006863	380114235959Z0i1
+0000688a	DigiCert, Inc.1A0?
+000068a2	8DigiCert Trusted G4 TimeStamping RSA4096 SHA256 2025 CA10
+00006998	"9<x:
+00006b8f	k0i0$
+00006ba0	http://ocsp.digicert.com0A
+00006bc5	5http://cacerts.digicert.com/DigiCertTrustedRootG4.crt0C
+00006c03	<0:08
+00006c0d	2http://crl3.digicert.com/DigiCertTrustedRootG4.crl0 
+00006da1	:U|r*C
+00006dd0	o84s[
+00006de3	a:m1&
+00006ebe	DigiCert, Inc.1A0?
+00006ed6	8DigiCert Trusted G4 TimeStamping RSA4096 SHA256 2025 CA10
+00006f13	250604000000Z
+00006f22	360903235959Z0c1
+00006f49	DigiCert, Inc.1;09
+00006f61	2DigiCert SHA256 RSA4096 Timestamp Responder 2025 10
+00007044	p%w+q4
+00007259	http://ocsp.digicert.com0]
+0000727e	Qhttp://cacerts.digicert.com/DigiCertTrustedG4TimeStampingRSA4096SHA2562025CA1.crt0_
+000072d8	X0V0T
+000072e2	Nhttp://crl3.digicert.com/DigiCertTrustedG4TimeStampingRSA4096SHA2562025CA1.crl0 
+000073c7	r&fR{a|
+00007572	0f0R1"0 
+00007587	guoheboke@gmail.com1
+000077a1	0}0i1
+000077bd	DigiCert, Inc.1A0?
+000077d5	8DigiCert Trusted G4 TimeStamping RSA4096 SHA256 2025 CA1
+0000785c	260609114450Z0/

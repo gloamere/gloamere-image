@@ -1,6 +1,8 @@
 //! Demand-driven animation. No decoder, queue or cache collects an entire animation.
 //! Limits cover application buffers and conservative codec admission, not allocator/driver RSS.
+mod apng;
 use crate::{Cancellation, Result, ToolError, memory, pipeline};
+pub(crate) use apng::first_frame_preview;
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage, metadata::Orientation};
 use moxcms::{ColorProfile, DataColorSpace, Layout, Transform8BitExecutor, TransformOptions};
 use std::{
@@ -338,45 +340,55 @@ fn webp_decoder(
 struct Normalizer {
     orientation: Orientation,
     transform: Option<Arc<Transform8BitExecutor>>,
+    gray: bool,
 }
 impl Normalizer {
     fn new(
         orientation: Orientation,
         icc: Option<&[u8]>,
         warnings: &mut Vec<String>,
+        gray_encoded: bool,
     ) -> (Self, String, bool) {
         let had_error = warnings.iter().any(|w| w.starts_with("ICC"));
         let prepared = icc.map(|bytes| {
             let profile = pipeline::parse_icc(bytes)?;
-            // GIF/WebP are decoded RGB. Applying a gray profile to synthesized luma would
-            // misrepresent its source encoding; make the unsupported metadata explicit.
-            if profile.color_space != DataColorSpace::Rgb {
+            // Gray APNGs retain equal source channels through blending. GIF/WebP have no
+            // source gray samples, so accepting a gray profile there would mislabel RGB data.
+            if profile.color_space != DataColorSpace::Rgb
+                && !(gray_encoded && profile.color_space == DataColorSpace::Gray)
+            {
                 return Err(ToolError::Invalid(
-                    "ICC 灰度配置与 GIF/WebP RGB 像素不匹配".into(),
+                    "ICC 灰度配置与动画 RGB 像素不匹配".into(),
                 ));
             }
             profile
                 .create_transform_8bit(
-                    Layout::Rgba,
+                    if profile.color_space == DataColorSpace::Gray {
+                        Layout::GrayAlpha
+                    } else {
+                        Layout::Rgba
+                    },
                     &ColorProfile::new_srgb(),
                     Layout::Rgba,
                     TransformOptions::default(),
                 )
+                .map(|transform| (transform, profile.color_space == DataColorSpace::Gray))
                 .map_err(|e| ToolError::Invalid(format!("ICC 转换不可用：{e}")))
         });
-        let (transform, status, managed) = match prepared {
-            Some(Ok(transform)) => (Some(transform), "ICC 已转换为 sRGB", true),
+        let (transform, gray, status, managed) = match prepared {
+            Some(Ok((transform, gray))) => (Some(transform), gray, "ICC 已转换为 sRGB", true),
             Some(Err(error)) => {
                 warnings.push(error.to_string());
-                (None, "ICC 未完整处理；颜色可能不准确", false)
+                (None, false, "ICC 未完整处理；颜色可能不准确", false)
             }
-            None if had_error => (None, "ICC 核验不完整", false),
-            None => (None, "无 ICC，按 sRGB 显示", true),
+            None if had_error => (None, false, "ICC 核验不完整", false),
+            None => (None, false, "无 ICC，按 sRGB 显示", true),
         };
         (
             Self {
                 orientation,
                 transform,
+                gray,
             },
             status.into(),
             managed,
@@ -390,6 +402,11 @@ impl Normalizer {
         if let Some(transform) = &self.transform {
             let mut converted = RgbaImage::new(pixels.width(), pixels.height());
             let stride = pixels.width() as usize * 4;
+            let mut gray_row = if self.gray {
+                vec![0; pixels.width() as usize * 2]
+            } else {
+                Vec::new()
+            };
             for (src, dst) in pixels.as_raw().chunks_exact(stride).zip(
                 converted
                     .as_flat_samples_mut()
@@ -397,8 +414,21 @@ impl Normalizer {
                     .chunks_exact_mut(stride),
             ) {
                 cancel.check()?;
+                let input = if self.gray {
+                    for (source, destination) in src
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(gray_row.as_chunks_mut::<2>().0)
+                    {
+                        destination.copy_from_slice(&[source[0], source[3]]);
+                    }
+                    gray_row.as_slice()
+                } else {
+                    src
+                };
                 transform
-                    .transform(src, dst)
+                    .transform(input, dst)
                     .map_err(|e| ToolError::Invalid(format!("ICC 转换失败，动画已暂停：{e}")))?;
                 // Preserve unassociated alpha exactly, independent of the CMS implementation.
                 for (s, d) in src
@@ -425,6 +455,7 @@ pub struct AnimationSource {
     pub format: ImageFormat,
     pub dimensions: (u32, u32),
     pub loops: LoopPolicy,
+    pub frame_count: Option<u32>,
     pub first_delay: Duration,
     pub color_status: String,
     pub color_managed: bool,
@@ -480,6 +511,11 @@ impl AnimationSource {
                 canvas: RgbaImage::new(self.dimensions.0, self.dimensions.1),
                 dispose: None,
             }),
+            ImageFormat::Png => Ok(Decoder::Apng(Box::new(apng::Decoder::new(
+                apng::reader(SharedReader::new(self.bytes.clone(), cancel), false)?,
+                self.dimensions,
+                self.frame_count.expect("APNG has declared frame count"),
+            )))),
             _ => Err(ToolError::Invalid("不支持的动画格式".into())),
         }
     }
@@ -513,9 +549,20 @@ pub(crate) fn try_load(
     cancel: &Cancellation,
     started: Instant,
 ) -> Result<Option<pipeline::LoadedImage>> {
-    if !matches!(format, ImageFormat::Gif | ImageFormat::WebP) {
+    if !matches!(
+        format,
+        ImageFormat::Gif | ImageFormat::WebP | ImageFormat::Png
+    ) {
         return Ok(None);
     }
+    let apng_info = if format == ImageFormat::Png {
+        let Some(info) = apng::preflight(&bytes, cancel)? else {
+            return Ok(None);
+        };
+        Some(info)
+    } else {
+        None
+    };
     let webp_info = if format == ImageFormat::WebP {
         webp_preflight(&bytes, cancel)?
     } else {
@@ -528,6 +575,31 @@ pub(crate) fn try_load(
     let mut metadata_global = memory::reserve(METADATA_ALLOWANCE * 2)?;
     let mut warnings = Vec::new();
     let (dimensions, loops, orientation, icc) = match format {
+        ImageFormat::Png => {
+            let header = apng_info.as_ref().unwrap();
+            let reader = apng::reader(SharedReader::new(bytes.clone(), cancel), true)?;
+            let info = reader.info();
+            if info.bit_depth == png::BitDepth::Sixteen {
+                warnings.push("显示与导出副本为 8 位；原始高位深文件保持不变".into());
+            }
+            if header.icc_present && info.icc_profile.is_none() {
+                warnings.push("ICC 无法读取或超过解压安全预算；颜色未核验".into());
+            }
+            let orientation = info
+                .exif_metadata
+                .as_deref()
+                .and_then(Orientation::from_exif_chunk)
+                .unwrap_or(Orientation::NoTransforms);
+            let icc = info.icc_profile.as_deref().and_then(|icc| {
+                if icc.len() > pipeline::MAX_ICC_BYTES {
+                    warnings.push("ICC 超过 4 MiB 安全限制".into());
+                    None
+                } else {
+                    Some(icc.to_vec())
+                }
+            });
+            (header.dimensions, header.loops, orientation, icc)
+        }
         ImageFormat::Gif => {
             let mut decoder = gif_decoder(bytes.clone(), cancel, true)?;
             let dimensions = (u32::from(decoder.width()), u32::from(decoder.height()));
@@ -591,10 +663,18 @@ pub(crate) fn try_load(
     validate_animation_dimensions(dimensions.0, dimensions.1)?;
     let budget = memory::Budget::new(MAX_ANIMATION_BUFFER_BYTES);
     let metadata_local = budget.reserve(METADATA_ALLOWANCE)?;
-    let (normalizer, color_status, color_managed) =
-        Normalizer::new(orientation, icc.as_deref(), &mut warnings);
+    let (normalizer, color_status, color_managed) = Normalizer::new(
+        orientation,
+        icc.as_deref(),
+        &mut warnings,
+        apng_info.as_ref().is_some_and(|info| info.gray),
+    );
     drop(icc);
     metadata_global.shrink(METADATA_ALLOWANCE)?;
+    let frame_count = apng_info
+        .as_ref()
+        .map(|info| info.frames)
+        .or_else(|| (format == ImageFormat::WebP).then_some(webp_info.frames.len() as u32));
     let mut source = Arc::new(AnimationSource {
         bytes: bytes.clone(),
         compressed_scratch,
@@ -602,6 +682,7 @@ pub(crate) fn try_load(
         format,
         dimensions,
         loops,
+        frame_count,
         first_delay: MIN_FRAME_DELAY,
         normalizer,
         color_status,
@@ -631,7 +712,7 @@ pub(crate) fn try_load(
         path: path.to_path_buf(),
         has_alpha: first.pixels.pixels().any(|p| p[3] < 255),
         pixels: first.pixels,
-        format,
+        format: format.into(),
         file_bytes: bytes.len() as u64,
         orientation: orientation.to_exif(),
         color_status: source.color_status.clone(),
@@ -641,10 +722,13 @@ pub(crate) fn try_load(
         load_ms: started.elapsed().as_millis(),
         animation: Some(source),
         icon: None,
+        tiff: None,
+        raw: None,
     }))
 }
 
 enum Decoder {
+    Apng(Box<apng::Decoder<SharedReader>>),
     Gif {
         decoder: Box<gif::Decoder<SharedReader>>,
         canvas: RgbaImage,
@@ -664,6 +748,7 @@ impl Decoder {
         cancel: &Cancellation,
     ) -> Result<Option<(RgbaImage, Duration)>> {
         match self {
+            Self::Apng(decoder) => decoder.next(allow_frame, cancel),
             Self::Gif { decoder, canvas } => {
                 let Some(info) = decoder.next_frame_info().map_err(codec_error)? else {
                     return Ok(None);
@@ -850,19 +935,24 @@ impl FrameStream {
         if self.ended {
             return Ok(None);
         }
-        let result = self.next_inner();
+        // Admission cannot advance codec state. Let callers release held frames and retry;
+        // errors after decoding starts remain terminal to avoid skipping a partial frame.
+        let output_local = self.source.output_reservation()?;
+        self.global.resize(self.working_bytes)?;
+        let result = self.next_inner(output_local);
         if result.is_err() {
             self.ended = true;
         }
         result
     }
-    fn next_inner(&mut self) -> Result<Option<AnimationFrame>> {
-        let output_local = self.source.output_reservation()?;
-        self.global.resize(self.working_bytes)?;
+    fn next_inner(&mut self, output_local: memory::Reservation) -> Result<Option<AnimationFrame>> {
         // WebP knows its frame count. Check EOF before the traversal limit so exactly 2000
         // frames is accepted and can finish/repeat without decoding an illicit 2001st frame.
-        let eof =
-            matches!(&self.decoder, Decoder::WebP { next, frames, .. } if *next == frames.len());
+        let eof = match &self.decoder {
+            Decoder::WebP { next, frames, .. } => *next == frames.len(),
+            Decoder::Apng(decoder) => decoder.ended(),
+            _ => false,
+        };
         let mut raw = if eof {
             None
         } else {

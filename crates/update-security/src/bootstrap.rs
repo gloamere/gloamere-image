@@ -13,7 +13,7 @@ use std::fmt;
 //       include_bytes!("../bootstrap/root.json")));
 // No environment, feature flag, runtime file or remote setting selects this.
 const COMPILED_PUBLIC_BUNDLE: Option<(&[u8], &[u8])> = None;
-const COMPILED_ORIGIN: &str = "https://175.24.190.175";
+const COMPILED_ORIGIN: &str = "https://image.gloamere.cn";
 const COMPILED_PLATFORM: &str = "windows-x64";
 const COMPILED_CHANNEL: &str = "stable";
 const MANIFEST_LIMIT: usize = 4096;
@@ -22,7 +22,7 @@ pub(crate) fn bundled() -> Result<ProductionConfig> {
     match COMPILED_PUBLIC_BUNDLE {
         Some((manifest, root)) => from_compiled_public_anchor(manifest, root),
         None => Err(Error::NotConfigured(
-            "a reviewed embedded TUF root and verified IP HTTPS service are not provisioned",
+            "a reviewed embedded TUF root and verified HTTPS update service are not provisioned",
         )),
     }
 }

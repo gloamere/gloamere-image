@@ -58,11 +58,57 @@ class PackagingFixture(unittest.TestCase):
         (self.licenses / "dependency-1.0.0/LICENSE").write_text("MIT fixture", "utf-8")
         self.inventory = {"packages": [{"name": "dependency", "version": "1.0.0", "license": "MIT",
                                         "repository": "https://example.invalid/source", "notices": ["dependency-1.0.0/LICENSE"]}]}
+        for module in (build, stage.packaging):
+            patch = mock.patch.object(module, "PROJECT", self.project)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.codecs = self.root / "codec-distribution"
+        PackagingFixture.make_codec_fixture(self)
+        codec_records, copies = build.codec_inventory(self.codecs, self.project)
+        for original, relative in copies:
+            destination = self.licenses / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(original.read_bytes())
+        self.inventory["packages"].extend(codec_records)
         self.write_inventory()
         self.payload = self.project / "dist/internal/payload"
 
     def write_inventory(self):
         (self.licenses / "inventory.json").write_text(json.dumps(self.inventory), "utf-8")
+
+    def make_codec_fixture(self):
+        pins, materials, packages = {}, {}, []
+        for name in sorted(build.CODEC_CORE_FILES | {"vcruntime140.dll"}):
+            original = self.codecs / "runtime" / name
+            original.parent.mkdir(parents=True, exist_ok=True)
+            original.write_bytes(b"MZ synthetic codec " + name.encode())
+            pins[name] = build.sha256(original)
+        runtime_owners = {"libavif": ["avifdec.exe"], "libheif": ["heif-decoder.exe", "heif.dll"],
+                          "libde265": ["libde265.dll"], "vcruntime": ["vcruntime140.dll"]}
+        for name in sorted(build.CODEC_REQUIRED_PACKAGES | {"vcruntime"}):
+            paths = []
+            roles = ["license"]
+            if name in ("libheif", "libde265"):
+                roles += ["corresponding_source", "build_instructions"]
+            for role in roles:
+                relative = "materials/" + name + "/" + role + ".txt"
+                original = self.codecs / relative
+                original.parent.mkdir(parents=True, exist_ok=True)
+                original.write_text(name + " " + role + " fixture", "utf-8")
+                materials[relative] = {"sha256": build.sha256(original), "role": role,
+                                       "source_url": "https://example.invalid/" + name + "/v1.0.0/" + role}
+                paths.append(relative)
+            packages.append({"name": name, "version": "1.0.0", "license": "LGPL-3.0-or-later" if name in ("libheif", "libde265") else "MIT",
+                             "repository": "https://example.invalid/" + name, "material_paths": paths,
+                             "runtime_files": runtime_owners.get(name, [])})
+        lock_path = self.project / "src/modern_formats/codecs-lock.json"
+        lock_path.parent.mkdir(parents=True)
+        lock_path.write_text(json.dumps({"schema": 1, "files": pins}), "utf-8")
+        distribution = {"schema": 1, "materials": materials, "packages": packages}
+        distribution_path = self.project / "scripts/codec-distribution-lock.json"
+        distribution_path.parent.mkdir(parents=True)
+        distribution_path.write_text(json.dumps(distribution), "utf-8")
+        (self.codecs / "distribution.json").write_text(json.dumps(distribution), "utf-8")
 
     def make_payload(self):
         return stage.stage_payload(self.release, self.licenses, self.payload, "fixture-commit", self.report, self.project)
@@ -270,6 +316,157 @@ class PackagingFixture(unittest.TestCase):
         with self.assertRaises(ValueError):
             stage.stage_payload(self.release, self.licenses, self.root / "outside", "fixture", self.report, self.project)
 
+    def test_external_artifact_root_stages_and_validates_without_repo_dist(self):
+        anchor = self.root / "artifacts"
+        output = anchor / "release-candidate/internal/payload"
+        stage.stage_payload(self.release, self.licenses, output, "fixture", self.report,
+                            self.project, artifact_root=anchor)
+        self.assertEqual(build.ensure_under_artifact_root(output, self.project, anchor), output)
+        self.assertEqual(build.validate_payload(output)["version"], build.VERSION)
+        self.assertFalse((self.project / "dist").exists())
+
+    def test_artifact_root_rejects_escape_prefix_sibling_root_and_relative_anchor(self):
+        anchor = self.root / "artifacts"
+        cases = [(anchor, anchor), (anchor / "../escaped/payload", anchor),
+                 (self.root / "artifacts-other/payload", anchor),
+                 (self.project / "payload", self.project),
+                 (self.root / "payload", Path("relative-root"))]
+        for output, selected_anchor in cases:
+            with self.subTest(output=output, anchor=selected_anchor), self.assertRaises(ValueError):
+                build.ensure_under_artifact_root(output, self.project, selected_anchor)
+
+    def test_reparse_ancestor_and_codec_source_fail_before_staging(self):
+        anchor = self.root / "artifact-junction"
+        anchor.mkdir()
+        original_lstat = Path.lstat
+
+        def reparse_lstat(path, *args, **kwargs):
+            actual = original_lstat(path, *args, **kwargs)
+            if path in (anchor, self.codecs / "runtime/avifdec.exe"):
+                class Reparse:
+                    st_mode = actual.st_mode
+                    st_file_attributes = 0x400
+                return Reparse()
+            return actual
+
+        with mock.patch.object(Path, "lstat", reparse_lstat):
+            with self.assertRaisesRegex(ValueError, "Reparse/symlink"):
+                build.ensure_under_artifact_root(anchor / "payload", self.project, anchor)
+            with self.assertRaisesRegex(ValueError, "Reparse/symlink"):
+                build.codec_inventory(self.codecs, self.project)
+        self.assertFalse((anchor / "payload").exists())
+
+    def test_existing_installer_output_is_refused_before_compiler_or_validation(self):
+        output = self.project / "dist/release"
+        output.mkdir(parents=True)
+        sentinel = output / "previous-evidence.txt"
+        sentinel.write_text("preserve")
+        with mock.patch.object(build, "running_on_windows", return_value=True), \
+                mock.patch.object(build, "validate_payload") as validator, \
+                mock.patch.object(build.subprocess, "run") as runner:
+            with self.assertRaisesRegex(ValueError, "fresh output"):
+                build.compile_installer(self.root / "ISCC.exe", self.payload, output)
+        validator.assert_not_called()
+        runner.assert_not_called()
+        self.assertEqual(sentinel.read_text(), "preserve")
+
+    def test_all_pinned_runtimes_including_vcruntime_are_mandatory(self):
+        for name in build.codec_runtime_lock(self.project):
+            local = self.licenses / "codecs/runtime" / name
+            original = local.read_bytes()
+            local.unlink()
+            with self.subTest(name=name), self.assertRaises(OSError):
+                self.make_payload()
+            self.assertFalse(self.payload.exists())
+            local.write_bytes(original)
+
+    def test_test_runtime_staging_uses_explicit_build_root_and_reuses_only_exact_hashes(self):
+        build_root = self.root / "shared-build"
+        binary = build_root / "x86_64-pc-windows-msvc/debug"
+        first = build.stage_test_codecs(self.codecs, binary, build_root, self.project)
+        second = build.stage_test_codecs(self.codecs, binary, build_root, self.project)
+        self.assertEqual((first["copied"], first["reused"]), (5, 0))
+        self.assertEqual((second["copied"], second["reused"]), (0, 5))
+        sentinel = binary / build.CODEC_RUNTIME_PREFIX / "vcruntime140.dll"
+        sentinel.write_bytes(b"MZ existing foreign file")
+        with self.assertRaisesRegex(ValueError, "Conflicting test codec"):
+            build.stage_test_codecs(self.codecs, binary, build_root, self.project)
+        self.assertEqual(sentinel.read_bytes(), b"MZ existing foreign file")
+        with self.assertRaisesRegex(ValueError, "escapes"):
+            build.stage_test_codecs(self.codecs, self.root / "other/debug", build_root, self.project)
+
+    def test_test_runtime_staging_checks_full_materials_and_source_hash_before_creating_output(self):
+        output = self.root / "shared-build/debug"
+        local = self.codecs / "runtime/avifdec.exe"
+        original = local.read_bytes()
+        local.write_bytes(original + b" altered")
+        with self.assertRaisesRegex(ValueError, "runtime hash mismatch"):
+            build.stage_test_codecs(self.codecs, output, output.parent, self.project)
+        self.assertFalse(output.exists())
+        local.write_bytes(original)
+        relative = next(path for path, record in build.codec_distribution_lock(self.project)["materials"].items()
+                        if record["role"] == "corresponding_source")
+        (self.codecs / relative).unlink()
+        with self.assertRaises(OSError):
+            build.stage_test_codecs(self.codecs, output, output.parent, self.project)
+        self.assertFalse(output.exists())
+
+    def test_runtime_tamper_cannot_be_authorized_by_rehashed_payload_manifest(self):
+        self.make_payload()
+        relative = "third-party-notices/codecs/runtime/vcruntime140.dll"
+        local = self.payload / relative
+        local.write_bytes(b"MZ untrusted substituted runtime")
+        manifest = self.read_manifest()
+        entry = next(item for item in manifest["files"] if item["path"] == relative)
+        entry.update(size_bytes=local.stat().st_size, sha256=build.sha256(local))
+        self.write_manifest(manifest)
+        with self.assertRaisesRegex(ValueError, "Codec runtime hash mismatch"):
+            build.validate_payload(self.payload)
+
+    def test_codec_missing_or_wrong_source_and_license_fail_before_staging(self):
+        materials = build.codec_distribution_lock(self.project)["materials"]
+        paths = [next(path for path, item in materials.items() if item["role"] == role)
+                 for role in ("license", "corresponding_source", "build_instructions")]
+        for relative in paths:
+            local = self.licenses / "codecs" / relative
+            original = local.read_bytes()
+            local.unlink()
+            with self.subTest(path=relative, missing=True), self.assertRaises(OSError):
+                self.make_payload()
+            local.write_bytes(original + b" changed")
+            with self.subTest(path=relative, missing=False), self.assertRaisesRegex(ValueError, "material hash mismatch"):
+                self.make_payload()
+            local.write_bytes(original)
+            self.assertFalse(self.payload.exists())
+
+    def test_codec_metadata_and_inventory_cannot_omit_static_dependencies(self):
+        distribution = self.licenses / "codecs/distribution.json"
+        original = distribution.read_text()
+        changed = json.loads(original)
+        changed["packages"] = [item for item in changed["packages"] if item["name"] != "libjpeg-turbo"]
+        distribution.write_text(json.dumps(changed))
+        with self.assertRaisesRegex(ValueError, "fixed source/license lock"):
+            self.make_payload()
+        distribution.write_text(original)
+        self.inventory["packages"] = [item for item in self.inventory["packages"] if item["name"] != "libjpeg-turbo"]
+        self.write_inventory()
+        with self.assertRaisesRegex(ValueError, "external codec"):
+            self.make_payload()
+        self.assertFalse(self.payload.exists())
+
+    def test_lgpl_lock_requires_corresponding_source_and_rebuild_instructions(self):
+        path = self.project / "scripts/codec-distribution-lock.json"
+        original = json.loads(path.read_text())
+        for role in ("corresponding_source", "build_instructions"):
+            changed = copy.deepcopy(original)
+            package = next(item for item in changed["packages"] if item["name"] == "libheif")
+            package["material_paths"] = [relative for relative in package["material_paths"]
+                                         if changed["materials"][relative]["role"] != role]
+            path.write_text(json.dumps(changed))
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, "LGPL corresponding source"):
+                build.codec_distribution_lock(self.project)
+        path.write_text(json.dumps(original))
+
     def test_generated_includes_are_bounded_and_escape_pascal_quotes(self):
         names = ["gloamere-image.exe", "gloamere-image-worker.exe", "assets/gloamere-image.ico", "MANIFEST.json", "apostrophe's.txt"]
         files, recovery = build.generate_includes(names, self.root)
@@ -293,9 +490,11 @@ class PackagingFixture(unittest.TestCase):
 
     def test_validate_only_cli_does_not_invoke_compiler(self):
         self.make_payload()
-        result = subprocess.run([os.sys.executable, str(ROOT / "scripts/build-installer.py"), "--payload", str(self.payload), "--validate-only"], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["inno_compile"], "not_run")
+        output = io.StringIO()
+        with mock.patch("sys.stdout", output), mock.patch.object(build.subprocess, "run") as runner:
+            self.assertEqual(build.main(["--payload", str(self.payload), "--validate-only"]), 0)
+        runner.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue())["inno_compile"], "not_run")
 
     @unittest.skipIf(os.name == "nt", "Windows supports compilation")
     def test_compile_on_linux_is_explicitly_blocked(self):
@@ -631,6 +830,19 @@ class CompilerIdentityTests(unittest.TestCase):
 class LicenseCollectionTests(unittest.TestCase):
     setUp = PackagingFixture.setUp
     write_inventory = PackagingFixture.write_inventory
+    def test_collection_requires_full_fixed_codec_distribution_before_creating_output(self):
+        output = self.root / "collected"
+        tree = self.root / "tree.txt"
+        tree.write_text("dependency v1.0.0")
+        with self.assertRaisesRegex(ValueError, "CodecsRoot is required"):
+            collect.collect(tree, self.root / "registry", output, None)
+        self.assertFalse(output.exists())
+        (self.codecs / "runtime/vcruntime140.dll").write_bytes(b"MZ wrong VC runtime")
+        with self.assertRaisesRegex(ValueError, "runtime hash mismatch"):
+            collect.collect(tree, self.root / "registry", output, None,
+                            codecs_root=self.codecs, codec_project=self.project)
+        self.assertFalse(output.exists())
+
     def test_collection_excludes_only_current_workspace_packages(self):
         registry = self.root / "registry/index/dependency-1.0.0"
         registry.mkdir(parents=True)
@@ -645,9 +857,10 @@ class LicenseCollectionTests(unittest.TestCase):
             workspace_packages.append(package["name"] + " v" + package["version"])
         self.assertTrue(any(entry.startswith("safeupdate-core v") for entry in workspace_packages))
         tree.write_text("\n".join(workspace_packages + ["dependency v1.0.0"]))
-        result = collect.collect(tree, self.root / "registry", self.root / "collected", None)
-        self.assertEqual(result["packages"], 1)
-        self.assertEqual(result["notices"], 1)
+        result = collect.collect(tree, self.root / "registry", self.root / "collected", None,
+                                 codecs_root=self.codecs, codec_project=self.project)
+        self.assertEqual(result["rust_packages"], 1)
+        self.assertEqual(result["codec_packages"], len(build.codec_distribution_lock(self.project)["packages"]))
 
     def test_workspace_discovery_includes_new_member_and_exact_versions(self):
         project = self.root / "future-workspace"
@@ -662,8 +875,9 @@ class LicenseCollectionTests(unittest.TestCase):
         tree = self.root / "tree.txt"
         tree.write_text("root v1.0.0\nnew-member v2.0.0\nnew-member v1.0.0\n")
         with mock.patch.object(collect, "PROJECT", project):
-            result = collect.collect(tree, self.root / "registry", self.root / "collected", None)
-        self.assertEqual(result["packages"], 1)
+            result = collect.collect(tree, self.root / "registry", self.root / "collected", None,
+                                     codecs_root=self.codecs, codec_project=self.project)
+        self.assertEqual(result["rust_packages"], 1)
 
     def test_workspace_member_paths_fail_closed(self):
         project = self.root / "unsafe-workspace"
@@ -678,7 +892,8 @@ class LicenseCollectionTests(unittest.TestCase):
         package = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]
         tree.write_text(f'{package["name"]} v{package["version"]}\n└── dependency v1.0.0\n', "utf-8")
         with self.assertRaisesRegex(ValueError, "No external dependencies parsed"):
-            collect.collect(tree, self.root / "registry", self.root / "collected", None)
+            collect.collect(tree, self.root / "registry", self.root / "collected", None,
+                            codecs_root=self.codecs, codec_project=self.project)
         self.assertFalse((self.root / "collected").exists())
 
     def test_new_license_gap_fails_with_inventory_evidence(self):
@@ -688,11 +903,52 @@ class LicenseCollectionTests(unittest.TestCase):
         tree = self.root / "tree.txt"
         tree.write_text("dependency v1.0.0")
         with self.assertRaisesRegex(ValueError, "Unresolved license notices"):
-            collect.collect(tree, self.root / "registry", self.root / "collected", None)
+            collect.collect(tree, self.root / "registry", self.root / "collected", None,
+                            codecs_root=self.codecs, codec_project=self.project)
         self.assertTrue((self.root / "collected/inventory.json").is_file())
 
 
 class ReleaseCommandContracts(unittest.TestCase):
+    def test_runtime_staging_runs_after_each_build_before_its_tests(self):
+        script = (ROOT / "scripts/build-release.ps1").read_text()
+        for mode in ("debug", "release"):
+            build_position = script.index("Invoke-Gate '" + mode + "_build'")
+            stage_position = script.index("Invoke-Gate '" + mode + "_codecs'")
+            test_position = script.index("Invoke-Gate '" + mode + "_tests'")
+            self.assertLess(build_position, stage_position)
+            self.assertLess(stage_position, test_position)
+        self.assertIn("'--stage-test-codecs', '--codecs-root', $CodecsRoot", script)
+        self.assertIn("'--artifact-root', $targetRoot", script)
+        self.assertIn("[Parameter(Mandatory=$true)][string]$ArtifactRoot", script)
+        self.assertIn("[Parameter(Mandatory=$true)][string]$CodecsRoot", script)
+        self.assertIn("'Use a fresh output directory; previous evidence is never replaced.'", script)
+
+    def test_release_does_not_inherit_manual_ai_artifact_paths_and_routes_test_evidence(self):
+        script = (ROOT / "scripts/build-release.ps1").read_text()
+        for name in ("GLOAMERE_AI_RENDER_DIR", "GLOAMERE_AI_QA_RECORDS"):
+            self.assertIn("$env:" + name + " = $null", script)
+        self.assertIn("ai_ui_render_qa = 'not_requested'", script)
+        self.assertIn("$env:GLOAMERE_TEST_OUTPUT = Join-Path $internal 'test-output'", script)
+        for mode in ("debug", "release"):
+            self.assertIn("$env:GLOAMERE_TEST_OUTPUT = Join-Path (Join-Path $internal 'test-output') '" + mode + "'", script)
+        fixture = (ROOT / "tests/worker_faults.rs").read_text()
+        self.assertNotIn('env!("CARGO_MANIFEST_DIR")', fixture)
+        self.assertIn('std::env::var_os("GLOAMERE_TEST_OUTPUT")', fixture)
+        self.assertIn('output_root.is_absolute()', fixture)
+        self.assertIn('unwrap_or_else(|| dir.path().to_path_buf())', fixture)
+
+    def test_release_passes_exact_toolchain_directory_without_assuming_its_basename(self):
+        script = (ROOT / "scripts/build-release.ps1").read_text()
+        self.assertIn("-WorkspaceRoot $environmentRoot -ToolchainRoot $selectedToolchain", script)
+        environment = (ROOT / "scripts/init-build-environment.ps1").read_text()
+        self.assertIn("[string]$ToolchainRoot", environment)
+        self.assertIn("Join-Path ([IO.Path]::GetFullPath($ToolchainRoot)) 'msvc'", environment)
+        for name in ("cmake.exe", "ninja.exe", "nasm.exe"):
+            self.assertIn("Name = '" + name + "'", environment)
+            self.assertIn("'" + name + "'", script)
+        self.assertIn("nasm-3.02\\package\\nasm-3.02\\nasm.exe", environment)
+        self.assertIn("$report['native_build_tools'] = $nativeBuildTools", script)
+
     def test_one_command_contains_all_gates_and_no_download(self):
         script = (ROOT / "scripts/build-release.ps1").read_text()
         gates = ["'packaging_contracts'", "'installer_contracts'", "'migration_contracts'", "'resource_contracts'", "'format'", "'clippy'", "'debug_build'", "'debug_tests'", "'release_build'", "'release_tests'", "'pe_resources'", "'stage_payload'", "'validate_payload'", "'compile_setup'"]

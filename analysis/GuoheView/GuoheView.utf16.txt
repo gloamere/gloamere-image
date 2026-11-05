@@ -1,0 +1,336 @@
+0000135c	.icc
+0000db93	View
+0001b628	View
+00028a10	.ini
+0002c5c3	.svg
+0002c647	.svg
+00032219	.svg
+0003224c	.svg
+00035adb	.gif
+00035aee	.png
+00035b1f	.web
+00035b32	.avi
+00035b45	.apn
+00035b6c	.avi
+00037c3d	svgz
+00038d6b	.svg
+00038da8	.svg
+0003a2e3	othe
+0003a5a2	mode
+0003fdb5	*.*
+00040126	jpeg
+00040137	webp
+000403aa	*.jp
+00040540	*.pn
+000406da	*.we
+00040d2f	.png
+00040d43	.jpg
+00040e53	.png
+00040e6a	.jpg
+00040ea9	.web
+00040ebc	.jpe
+000410b2	.web
+000410cf	.jpe
+000417f1	 (*.
+000542c8	 bit
+00057dd3	\log
+000597c3	.jso
+000629bd	Ctrl
+000629ca	l + 
+00062a7a	Alt 
+00067107	" "%
+000676e1	.ico
+000679ef	mand
+00067d37	Icon
+000b6ec8	 (GuoheView)
+000b6ee2	3.0.4
+000b6ef0	https://pic.ghxi.com
+000b6f20	https://github.com/ghboke/core-ui
+000c5f40	standard
+000c6a50	????????""""""""||||||||////////\\\\\\\\        
+000c6ac0	********
+000c6ae0	<<<<<<<<
+000cd763	8@8
+000cdf63	8 8@8`8
+000cf1d1	 $(,048<@DHLPTX\`dhlptx|||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||
+000d1218	a_]
+000d1fc8	 / 
+000d1ff0	GuoheView 
+000d202c	GPS 
+000d2040	GPS 
+000d204e	35mm 
+000d2088	ISO
+000d212c	 / 
+000d213a	user choice set via windows user experience {d18b6dd5-6124-4341-9318-804003bafa0b}
+000d21e0	{e357fccd-a995-4576-b01f-234630154e96}
+000d222e	{9179448A-9F98-4C7F-9BA7-71A44338EEE4}
+000d227c	{0}
+000d2284	*.svg;*.svgz
+000d229e	ImageQuality
+000d22b8	No copyright, use freely
+000d22ea	.ptx
+000d22f4	%016llx
+000d2304	%.2fx
+000d2310	Software\Classes\SystemFileAssociations\%ls\ShellEx
+000d2378	Software\Classes\%ls\ShellEx
+000d23b2	.srw
+000d23bc	.nrw
+000d23c6	.mrw
+000d23d0	.crw
+000d23da	.arw
+000d23e4	window
+000d23f2	.mfw
+000d23fc	 - GuoheView
+000d2416	.raw
+000d2420	%d / %zu
+000d2432	%u 
+000d243a	 %u
+000d2442	Insert
+000d2450	delete_no_prompt
+000d2472	print
+000d247e	Apartment
+000d2492	default
+000d24a2	 bit
+000d24ac	Right
+000d24b8	Left
+000d24c2	Format
+000d24d0	thumbnail_exts
+000d24ee	shortcuts
+000d2502	.eps
+000d250c	.mos
+000d2516	actions
+000d2526	Dimensions
+000d253c	Lens
+000d2546	Software\Classes\SystemFileAssociations\%ls\ShellEx\%ls
+000d25b6	SOFTWARE\Classes\SystemFileAssociations\%ls\ShellEx\%ls
+000d2626	Software\Classes\%ls\ShellEx\%ls
+000d2668	SOFTWARE\Classes\%ls\ShellEx\%ls
+000d26aa	%ls\%ls
+000d26ba	%ls\spool\drivers\color\%ls
+000d26f2	SOFTWARE\Classes\CLSID\%ls
+000d2728	\logs
+000d2734	.avifs
+000d2742	\OpenWithProgids
+000d2764	canvas
+000d2772	antialias
+000d2786	Exposure bias
+000d27a2	.jxr
+000d27ac	use_monitor
+000d27c4	.3fr
+000d27ce	Enter
+000d27da	GuoheView Thumbnail Provider
+000d2814	.dcr
+000d281e	.iiq
+000d2828	always_on_top
+000d2844	%lsGuoheView_print_%lu.bmp
+000d287a	.wdp
+000d2884	.hdp
+000d288e	.webp
+000d289a	PageUp
+000d28a8	--auto
+000d28b6	.ico
+000d28c0	PageDown
+000d28d2	Return
+000d28e0	modern
+000d28ee	Orientation
+000d2906	\DefaultIcon
+000d2920	Lab identity built-in
+000d294c	XYZ identity built-in
+000d2978	sRGB built-in
+000d2994	open
+000d299e	Digital zoom
+000d29b8	 mm
+000d29c0	USWebCoatedSWOP.icm
+000d29e8	RSWOP.icm
+000d29fc	Exposure program
+000d2a1e	.jxl
+000d2a28	.rwl
+000d2a32	.jsonl
+000d2a40	shell
+000d2a4c	\guohe-view-thumb.dll
+000d2a78	wheel
+000d2a84	Camera model
+000d2a9e	ThreadingModel
+000d2abc	Del
+000d2ac4	--manual
+000d2ad6	general
+000d2ae6	raw_show_original
+000d2b0a	use_bundled_cmyk
+000d2b2c	config.ini
+000d2b42	portable.ini
+000d2b5c	.ai
+000d2b64	Bit depth
+000d2b78	Focal length
+000d2b92	Flash
+000d2b9e	Hash
+000d2ba8	.svg
+000d2bb2	.jpg
+000d2bbc	.apng
+000d2bc8	.png
+000d2bd2	Metering
+000d2be4	.dng
+000d2bee	lang
+000d2bf8	.jpeg
+000d2c0a	.srf
+000d2c14	.orf
+000d2c1e	.erf
+000d2c28	.avif
+000d2c34	.tif
+000d2c3e	.gif
+000d2c48	.jfif
+000d2c54	.heif
+000d2c60	.tiff
+000d2c6c	.fff
+000d2c76	.pef
+000d2c80	.nef
+000d2c8a	.mef
+000d2c94	.raf
+000d2c9e	.x3f
+000d2ca8	File size
+000d2cbc	GuoheView-Updater.exe
+000d2ce8	explorer.exe
+000d2d02	Delete
+000d2d10	Capture date
+000d2d2a	GPS date
+000d2d3c	Max aperture
+000d2d56	Aperture
+000d2d68	.jpe
+000d2d72	Escape
+000d2d80	Home
+000d2d8a	theme
+000d2d96	File name
+000d2daa	FriendlyTypeName
+000d2dcc	Camera make
+000d2de4	GuoheView\cache
+000d2e04	use_image
+000d2e18	Altitude
+000d2e2a	Exposure mode
+000d2e46	White balance
+000d2e62	SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\FileExts\%ls\UserChoice
+000d2ef8	Backspace
+000d2f0c	Color space
+000d2f24	Space
+000d2f30	SOFTWARE\Classes\GuoheView_HklmProbe
+000d2f7a	.psd
+000d2f84	standard
+000d2f96	\shell\open\command
+000d2fbe	End
+000d2fc6	%04d%02d%02d_%02d%02d%02d_%03lld
+000d3008	maximized
+000d301c	SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved
+000d30a4	Modified
+000d30b6	Shutter speed
+000d30d2	ProgId
+000d30e0	%04d-%02d-%02d %02d:%02d:%02d
+000d3122	Esc
+000d312a	--unregister-file-assoc
+000d315a	--register-file-assoc
+000d3186	.heic
+000d3192	Lens spec
+000d31a6	.kdc
+000d31b0	\resources\icc\JapanColor2001Coated.icc
+000d3200	USWebCoatedSWOP.icc
+000d3228	\resources\icc\sRGB2014.icc
+000d3260	.psb
+000d326a	limit_gb
+000d327c	Tab
+000d3284	.tga
+000d329a	\resources\icons\
+000d32be	Software\Classes\
+000d32e6	DpiY
+000d32f0	DpiX
+000d32fa	CRW
+000d3302	ARW
+000d330a	RAW
+000d3312	GPS
+000d331a	Ctrl+S
+000d3328	JXR
+000d3330	JPEG XR
+000d3340	Ctrl+R
+000d334e	WebP
+000d3358	BMP
+000d3360	WDP
+000d3368	HDP
+000d3370	WEBP
+000d337a	Ctrl+P
+000d3388	ISO
+000d3390	ICO
+000d3398	Ctrl+O
+000d33a6	Microsoft YaHei UI
+000d33cc	Segoe UI
+000d33de	SVG
+000d33e6	APNG
+000d33f0	JPEG
+000d33fa	SRF
+000d3402	AVIF
+000d340c	TIF
+000d3414	GIF
+000d341c	HEIF
+000d3426	TIFF
+000d3430	NEF
+000d3438	HEIC
+000d3442	Ctrl+Shift+C
+000d345c	Ctrl+C
+000d346c	 MB
+000d3474	%.2f MB
+000d3484	%.1f MB
+000d3494	%.1f KB
+000d34a4	%.0f KB
+000d34b4	%.2f GB
+000d34c4	%llu B
+000d34f8	MD5
+000d3506	.cr3
+000d3510	CR3
+000d351e	.rw2
+000d3528	.sr2
+000d3532	.cr2
+000d353c	SR2
+000d3544	CR2
+000d3552	SOFTWARE\Classes\CLSID\%ls\InprocServer32
+000d35a6	F12
+000d35b4	F11
+000d35bc	1075284401
+000d35d2	Ctrl+1
+000d35e0	F10
+000d35e8	Ctrl+0
+000d35fa	GuoheView.
+000d3610	35mm equiv.
+000d3628	 (*.
+000d3632	Ctrl+-
+000d3640	Ctrl+,
+000d364e	Ctrl++
+000d365c	*.*
+000d3684	: %.0f MB (%u)
+000d36ae	: %.0f KB (%u)
+000d36d8	: %.2f GB (%u)
+000d36f6	%u 
+000d36fe	 %u (SVG)
+000d371e	: 0 MB (0)
+000d3742	" "%1"
+000d3750	/select,"
+000d3764	GuoheView 
+000d3786	 / 
+000d378e	Alt + 
+000d379c	Shift + 
+000d37d8	!x-sys-default-locale
+000fb6ce	VS_VERSION_INFO
+000fb72a	StringFileInfo
+000fb74e	080404B0
+000fb766	CompanyName
+000fb780	guohe
+000fb792	FileDescription
+000fb7b4	GuoheView
+000fb7ce	FileVersion
+000fb7e8	3.0.4.57
+000fb802	InternalName
+000fb81c	GuoheView
+000fb836	LegalCopyright
+000fb854	guohe
+000fb866	OriginalFilename
+000fb888	GuoheView.exe
+000fb8aa	ProductName
+000fb8c4	GuoheView
+000fb8de	ProductVersion
+000fb8fc	3.0.4.57
+000fb916	VarFileInfo
+000fb936	Translation

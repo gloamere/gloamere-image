@@ -28,11 +28,12 @@ Windows 优先的本地看图与轻编辑工具，Rust + egui/eframe + wgpu。�
 
 ## 查看与阅读
 
-- 支持 JPEG、PNG、GIF、WebP、BMP、ICO 六种查看格式；格式以内容探测为准，APNG 暂不支持
-- GIF/WebP 动画按需、有界解码；播放/暂停、下一帧、从头播放和帧/时间状态
+- 支持 JPEG、PNG、GIF、WebP、BMP、ICO、APNG、TIFF；格式以内容探测为准，`.png` 中的 APNG 也可播放
+- GIF/WebP/APNG 动画按需、有界解码；播放/暂停、下一帧、从头播放和帧/时间状态
 - ICO 默认打开面积最大、同面积位深更高的内部图像；可在信息面板选择内部尺寸，有未导出修改时先确认，F5 保留当前选择。复制、贴图与 PNG/JPEG 副本导出针对当前选中的图像
+- TIFF 支持 Classic TIFF/BigTIFF，默认打开第一页，可在信息面板翻页或选择页码；只解码当前页，F5 保留页码。支持常见黑白、灰度和 RGB/RGBA 编码，16 位内容转为 8 位查看与导出副本，原文件保持不变；具体编码边界见[格式兼容说明](docs/format-support.md)
 - Ctrl+V 显式从剪贴板打开图像或单个本地图片文件；Ctrl+C 复制完整图像，动画复制当前静态帧
-- 左右键切图；默认按文件名自然排序（image2 在 image10 前）；每次启动默认隐藏列表，左上角分栏按钮一键显示/隐藏；列表支持文件名搜索，“筛选与排序”中可按修改时间/文件大小排序、按 JPEG/PNG/GIF/WebP/BMP/ICO 扩展名及 AI 状态筛选
+- 左右键切图；默认按文件名自然排序（image2 在 image10 前）；每次启动默认隐藏列表，左上角分栏按钮一键显示/隐藏；列表支持文件名搜索，“筛选与排序”中可按修改时间/文件大小排序、按 JPEG/PNG/GIF/WebP/BMP/ICO/APNG/TIFF 扩展名及 AI 状态筛选
 - F 适应窗口，1 实际像素，普通模式滚轮缩放，拖动平移
 - 主画布与 A/B 的 B 画布支持右键菜单，可贴图、复制、导出、适应窗口、查看 1:1，以及进入编辑、文件操作和按需 AI 检测；空画布右键提供打开与粘贴。按住右键拖动仍可平移，裁剪模式保留此操作
 - “更多 → 查看 → 长图适应宽度”显式进入阅读模式：滚轮纵滚、Ctrl+滚轮缩放，PageUp/PageDown 翻屏，Ctrl+Home/End 到顶/底；Home/End 仍跳目录首尾
@@ -89,23 +90,27 @@ F5 会清除静态浏览缓存并重新读取当前文件，未导出修改仍�
 
 沿用相同 AppId、ProgID、Programs/LightImageTool 安装目录和 LocalAppData/LightImageTool 设置目录。v0.7 引导将真正 UI 与 worker 放入 runtime，快捷方式和 --open 保留稳定根入口。精确登记和默认关联保护继续有效，不写 UserChoice。
 
-本轮 BMP/ICO 可从程序打开、拖入、目录列表及剪贴板文件路径使用；安装器的默认应用候选和 Explorer 菜单注册仍为 `.jpg`、`.jpeg`、`.png`、`.gif`、`.webp`，新增注册随下一次实际安装包发布一并验收。
+安装器的默认应用候选和可选 Explorer 菜单已扩展为 17 个后缀，包含 BMP/ICO/APNG/TIFF、AVIF、HEIC/HEIF 和 DNG/NEF/ARW/CR2。保留旧五后缀 profile，先原子更新恢复入口，再扩展登记；回滚先降回历史快照，最后恢复旧入口。不写 UserChoice。实现和原生验收边界见 [安装恢复兼容](docs/format-installer-completion.md)。
 
 settings.json 仍为 schema 1；未知/损坏/未来版本文件保留且拒绝覆盖。图片和人工标记不在应用安装目录，不参与更新替换。正式上线仍需要同一候选的 Windows EXE/Setup、升级、断电恢复和系统保护验收。
 
 ## 来源与范围
 
-来源检查独立、按需、离线执行；普通查看和编辑不抢首图启动核验。官方 C2PA worker 不启用 HTTP 传输或远程获取；Windows JobObject 约束只覆盖来源 worker，不能当作主图 decoder 已被沙箱化。
+来源检查独立、按需、离线执行；普通查看和编辑不抢首图启动核验。官方 C2PA worker 不启用 HTTP 传输或远程获取。来源 worker 和 AVIF/HEIC 外部解码进程各自受 Windows JobObject 约束；其他进程内图片解码仍依靠既有输入、像素和预算边界，不能据此声称所有解码器均已沙箱化。
 
 凭据存在、签名、资产绑定、信任及离线缺失分别陈述。签名有效不等于画面真实，无凭据不代表非 AI；编辑/复制/提取的像素不继承原有效签名。
 
-后续第二阶段计划 APNG/TIFF，第三阶段评估 AVIF/HEIC；RAW 先规划内嵌预览快览，本轮没有 RAW 代码。本版不包含 RAW/HEIC/AVIF/APNG/TIFF/SVG/压缩包、OCR、云端 AI、批量编辑、自动图像对齐/差异计算、动画编码、后台系统服务或 macOS 正式分发。
+第三阶段已接入 AVIF、HEIC/HEIF 静态 SDR 查看，固定版本解码器随安装包分发，并由有界子进程运行；动画序列及 PQ/HLG HDR 明确拒绝。DNG/NEF/ARW/CR2 支持读取容器明确登记的内嵌 JPEG 预览，界面区分原片与预览尺寸，导出明确为预览副本；无兼容预览时提示不支持，不进行完整 RAW 冲印。详细范围见 [图片格式兼容](docs/format-support.md)。像素 AI 检测仍仅接受符合既有条件的静态 8 位不透明 JPEG/PNG，不因新增查看格式而自动扩大输入范围。本版不包含完整 RAW 解码、CR3/RAF/SVG/压缩包、OCR、云端 AI、批量编辑、自动图像对齐/差异计算、动画编码、TIFF 编码或 macOS 正式分发。
+
+生产更新地址预留为 `https://image.gloamere.cn`。当前客户端尚未嵌入正式公开信任根，自动更新保持关闭；服务器仅部署独立回环文件服务。DNS、备案、公开 TLS、用户本地签名密钥与正式发布分别验收，见 [更新站点部署](docs/update-site-deployment.md) 和 [离线签名工具](tools/release-key-provisioner/README.md)。
 
 ## 开发与验证
 
 沿用官方 Rust stable（MSRV 1.96）、Visual Studio C++ Build Tools、Windows SDK 和官方 Inno Setup 6.7.3。Windows 图标资源编译必须成功。统一原生入口：
 
-    powershell -NoProfile -File scripts/build-release.ps1 -Compiler "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+    powershell -NoProfile -File scripts/build-release.ps1 -Compiler "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" -ArtifactRoot "F:\CodexData\gloamere-image\release-task\artifacts" -BuildTarget "F:\CodexData\gloamere-image\shared\build\target" -CodecsRoot "F:\CodexData\gloamere-image\release-task\artifacts\codec-distribution"
+
+先按 `src/modern_formats/REBUILD.md` 准备并核验固定解码器及分发材料；缺失、哈希不符或目录经链接逃逸时停止打包。`BuildTarget` 应指向既有共享缓存，运行前依照资源守卫要求核对目标卷并持有重型构建互斥锁。
 
 质量门禁：fmt、workspace/all-targets 严格 clippy、Debug/Release 配对构建/测试、当前 profile worker 集成、实际 PE 资源检查和安装 payload/manifest 验证。`GLOAMERE_WINDOWS_RESOURCE_CHECK_ONLY=1` 只用于非 Windows debug 目标源码检查，刻意不产生可链接的 Windows EXE，不能作为原生通过。
 

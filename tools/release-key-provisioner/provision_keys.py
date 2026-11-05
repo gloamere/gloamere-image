@@ -64,7 +64,7 @@ def json_bytes(value: object) -> bytes:
 
 def public_bundle(root_bytes: bytes) -> dict:
     return {"schema": 1, "product": "gloamere-image", "platform": "windows-x64", "channel": "stable",
-            "repository_origin": "https://175.24.190.175", "publisher_policy": "tuf-authenticated-unsigned",
+            "repository_origin": "https://image.gloamere.cn", "publisher_policy": "tuf-authenticated-unsigned",
             "key_profile": "root-2-of-3-six-keys", "root_version": 1,
             "root_length": len(root_bytes), "root_sha256": hashlib.sha256(root_bytes).hexdigest()}
 
@@ -122,6 +122,9 @@ def windows_private_directory(path: Path) -> None:
         allowed = {acl["user"], "S-1-5-18", "S-1-5-32-544"}
         if acl["owner"] != acl["user"] or not acl["rules"]:
             raise Refused("vault parent must be owned by the current Windows user with a readable DACL")
+        # OWNER RIGHTS denotes this object's owner, already verified as the current
+        # user above. CPython's Windows mkdir(0o700) uses this SID, not a broad group.
+        allowed.add("S-1-3-4")
         for rule in acl["rules"]:
             # InheritOnly does not grant access to this directory itself.
             # Do not ignore it: an unexpected grant can expose new child files.

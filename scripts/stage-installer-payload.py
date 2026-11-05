@@ -22,7 +22,10 @@ def notice_sources(record: dict, licenses: Path) -> list[tuple[Path, str]]:
     """Read new inventories and historical paired-notice inventories explicitly."""
     result = []
     if record.get("bundled_notices"):
-        for notice in record["bundled_notices"]:
+        notices = list(record["bundled_notices"])
+        if record.get("external_codec"):
+            notices.extend(record.get("bundled_runtime", []))
+        for notice in notices:
             relative = notice.get("payload_path", notice.get("portable_path"))
             packaging.safe_relative_path(relative)
             if not relative.startswith("third-party-notices/"):
@@ -49,8 +52,9 @@ def notice_sources(record: dict, licenses: Path) -> list[tuple[Path, str]]:
 
 
 def stage_payload(release: Path, licenses: Path, output: Path, commit: str,
-                  report: Path, project: Path = PROJECT, provenance: dict | None = None) -> dict:
-    output = packaging.ensure_under_dist(output, project)
+                  report: Path, project: Path = PROJECT, provenance: dict | None = None,
+                  artifact_root: Path | None = None) -> dict:
+    output = packaging.ensure_under_artifact_root(output, project, artifact_root)
     if output.exists():
         raise ValueError("Use a fresh staging directory; no existing files are replaced")
     if not commit or any(ord(char) < 32 for char in commit):
@@ -58,18 +62,29 @@ def stage_payload(release: Path, licenses: Path, output: Path, commit: str,
     inventory = copy.deepcopy(packaging.load_json(licenses / "inventory.json"))
     if not isinstance(inventory.get("packages"), list) or not inventory["packages"]:
         raise ValueError("License inventory must contain dependency packages")
+    expected_codecs, _ = packaging.codec_inventory(licenses / "codecs", project)
+    if [record for record in inventory["packages"] if record.get("external_codec")] != expected_codecs:
+        raise ValueError("Required external codec licenses and runtime inventory are missing or changed")
     copies = [(release / "gloamere-image.exe", "gloamere-image.exe"),
               (release / "gloamere-image-ui.exe", "runtime/gloamere-image-ui.exe"),
               (release / "gloamere-image-worker.exe", "runtime/gloamere-image-worker.exe")]
     copies.extend((project / name, name) for name in ("README.md", "LICENSE-MIT", "LICENSE-APACHE", "assets/gloamere-image.ico"))
     copies.append((report, "VALIDATION.md"))
     package_ids = set()
+    copied_codecs = set()
     for record in inventory["packages"]:
         package_id = f'{record["name"]}-{record["version"]}'
         packaging.safe_relative_path(package_id)
         if "/" in package_id or package_id.casefold() in package_ids:
             raise ValueError("Invalid or duplicated license package")
         package_ids.add(package_id.casefold())
+        if record.get("external_codec"):
+            for source, _ in notice_sources(record, licenses):
+                relative = source.relative_to(licenses).as_posix()
+                if relative not in copied_codecs:
+                    copies.append((source, "third-party-notices/" + relative))
+                    copied_codecs.add(relative)
+            continue
         bundled = []
         for index, (source, original) in enumerate(notice_sources(record, licenses)):
             destination = f"third-party-notices/{package_id}/{index:02d}-{source.name}"
@@ -108,7 +123,7 @@ def stage_payload(release: Path, licenses: Path, output: Path, commit: str,
         if provenance is not None:
             manifest["provenance"] = provenance
         (output / "MANIFEST.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", "utf-8")
-        packaging.validate_payload(output)
+        packaging.validate_payload(output, project)
     except BaseException:
         shutil.rmtree(output)
         raise
@@ -122,13 +137,14 @@ def main(argv=None) -> int:
     parser.add_argument("--release", type=Path, required=True)
     parser.add_argument("--licenses", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--artifact-root", type=Path)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--provenance", type=Path)
     args = parser.parse_args(argv)
     provenance = packaging.load_json(args.provenance) if args.provenance else None
     print(json.dumps(stage_payload(args.release, args.licenses, args.output, args.commit, args.report,
-                                   provenance=provenance), ensure_ascii=False, indent=2))
+                                   provenance=provenance, artifact_root=args.artifact_root), ensure_ascii=False, indent=2))
     return 0
 
 

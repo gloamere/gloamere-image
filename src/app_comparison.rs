@@ -281,9 +281,10 @@ impl ImageApp {
         }
         let top = area.center() + pan - base * zoom / 2.0;
         for tile in &pinned.tiles {
+            let step = zoom * tile.scale / ppp;
             let dest = Rect::from_min_size(
-                top + Vec2::new(tile.x as f32, tile.y as f32) * zoom / ppp,
-                Vec2::new(tile.w as f32, tile.h as f32) * zoom / ppp,
+                top + Vec2::new(tile.x as f32, tile.y as f32) * step,
+                Vec2::new(tile.w as f32, tile.h as f32) * step,
             );
             if dest.intersects(area) {
                 painter.image(

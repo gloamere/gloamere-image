@@ -1,0 +1,771 @@
+<window title="设置 - GuoheView"
+        width="900" height="640"
+        min-width="640" min-height="400"
+        resizable="true"
+        frameless="true"/>
+
+<script>
+/* 跟 lib demo (ui_demo.uix) 同款反应式 sidebar. C++ 端不挂 click handler.
+ * 注意: 所有 label 文本都通过 computed 反应式插值, 不要混"部分静态部分
+ * 插值"; 否则静态 label 走初始 markup measure 路径, 插值 label 走 reactive
+ * SetText 路径, 两条路径 measure 结果有像素差异, 首次切换时整个 body 微调
+ * 一下视觉抖动. demo 也是这样, 所有 label 都 {{ $t(...) }}. */
+export default {
+  data() {
+    return {
+      page: "general",   /* "general" / "imgproc" / "actions" / "assoc" / "thumb" / "shortcuts" */
+
+      /* 常规设置 UI 占位 — 后续接 Settings INI */
+      lang: 0,
+      dark: false,
+      /* canvasBg: 0=棋盘, 1=纯色. SettingsWindow::mount_general_inputs_ 灌初值
+       * 跟 Config.canvas_bg 一致, change handler 走 commit_config. */
+      canvasBg: 0,
+      /* antialias: 图片抗锯齿 (移到"图片处理"panel). Config.antialias, change
+       * handler 走 commit_config → gh_img_view 采样模式. 默认 true (放大平滑). */
+      antialias: true,
+      /* wheelAction: 鼠标滚轮行为 ("动作"panel). 0=缩放图片(默认) / 1=切换图片.
+       * Config.wheel_action, combobox onChange 走 commit_config. */
+      wheelAction: 0,
+      /* deleteNoPrompt: 删除文件不提示 ("动作"panel). 默认 false (弹确认).
+       * Config.delete_no_prompt, toggle onChange 走 commit_config. */
+      deleteNoPrompt: false,
+
+      /* 关于页 — C++ SettingsWindow::open 从 app/version.h 灌入 (单一来源). */
+      aboutName: '果核看图 (GuoheView)',
+      aboutVersion: '—',
+      aboutBuild: '—',
+      showMinimap: true,
+      useImageIcc: true,
+      useMonitorIcc: false,
+      useBundledCmykIcc: true,
+      /* cacheLimit: select option index. 0/1/2/3 → 2/5/10/20 GB. C++ 端 SettingsWindow
+       * 装 onChange handler 拿这个 index → Config.cache_limit_gb (2/5/10/20) → 调
+       * ghde_set_cache_caps(N*GB, 0). 启动时 SettingsWindow 也根据 Config 反向
+       * 算 index 推进来. */
+      cacheLimit: 0,
+      /* cacheSizeText: "当前缓存大小: X MB (Y)" 反应式. SettingsWindow 打开时
+       * + 清空按钮按完时 调 ghde_get_cache_stats 算 + ui_page_set_string 灌入. */
+      cacheSizeText: '当前缓存大小: 0 MB (0)',
+
+      /* 文件关联 — C++ 端 SettingsWindow::mount_file_assoc_inputs_ 从
+       * ghde_supported_extensions × metadata 算出来推进来. 4 个数组 (标准
+       * /现代/RAW/其他) 每项 = {ext, id_suffix, checked}. .uix 用 v-for
+       * 渲染. id_suffix 当 widget id (HTML id 不能有点 — ".jpg" → "jpg"),
+       * C++ 通过 ui_page_on_widget_mount 装 onChange handler 收用户操作.
+       * 全选/反选/应用 三按钮也由 C++ 装 click handler. */
+      assoc_standard: [],
+      assoc_modern:   [],
+      assoc_raw:      [],
+      assoc_other:    [],
+
+      /* 文件缩略图 — Windows WIC 原生支持的 (jpg/png/bmp/gif/tif/ico) 在
+       * 上面 UIX panel 注释里已说明不展示, 这里也对应剔除. 加 psd/psb/eps
+       * (设计/矢量类, ghde 端 A1 实现完整) — 共 18 个 ext. */
+      thumb_psd: false, thumb_psb: false, thumb_eps: false, thumb_ai: false,
+      thumb_webp: false, thumb_avif: false, thumb_avifs: false,
+      thumb_heic: false, thumb_heif: false,
+      thumb_cr2: false, thumb_cr3: false, thumb_nef: false, thumb_arw: false,
+      thumb_dng: false, thumb_raf: false, thumb_rw2: false, thumb_orf: false,
+      thumb_pef: false, thumb_srw: false
+    };
+  },
+  methods: {
+    nav(p) { this.page = p; }
+  }
+};
+</script>
+
+<style>
+  /* 跟 app.uix 同款别名 — settings.uix 是独立 page, 不继承 app.uix 的 :root.
+   * lib 实际定义在 page/compiler.cpp::RebuildThemeVars: --bg, --bg-2, --bg-3,
+   * --btn-hover, --btn-press, --card-bg, --sidebar-hover 等. 我们这里只做
+   * 别名映射方便 .panel 跟 app.uix 共享同款命名. */
+  :root {
+    --fg-secondary:  var(--fg-2);
+    --fg-tertiary:   var(--fg-3);
+    --fill-subtle:   var(--bg-2);    /* row hover 浅底色 — 比 --btn-hover 还淡 */
+    --fill-hover:    var(--btn-hover);
+    --fill-pressed:  var(--btn-press);
+  }
+
+  /* sidebar / nav 风格抄自 lib demo ui_demo.uix (经过验证不抖动). 关键点:
+   *   - .nav-item.active 用 var(--bg-3) (明显的 sustained 高亮色),
+   *     不是 --btn-press (太淡, 像 hover 一闪)
+   *   - 加 .nav-bar 左侧 3px 强调条, active 时变 accent 色, 视觉 cue 更
+   *     clear (不依赖 bg 对比度) */
+  /* gap: 0 显式声明 — lib VBox/HBox 默认 gap_ = 4.0, 不指定的话 shell 跟
+   * body 都会在 children 之间塞 4px 间隔: TitleBar 跟 body 之间 4px,
+   * sidebar 跟 content 之间 4px. demo (ui_demo.uix) 显式写了 gap: 0. */
+  .shell {
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    gap: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-size: 13px;
+  }
+  .body {
+    flex: 1;
+    min-height: 0;
+    flex-direction: row;
+    gap: 0;
+  }
+
+  .sidebar {
+    width: 220px;
+    flex: none;
+    flex-direction: column;
+    padding: 4px;
+    background: var(--sidebar-bg);
+    gap: 1px;
+  }
+  .nav-item {
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+    padding: 0 12px;
+    height: 36px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .nav-item:hover         { background: var(--sidebar-hover); }
+  .nav-item.active        { background: var(--bg-3); }
+  .nav-bar {
+    width: 3px;
+    height: 18px;
+    border-radius: 2px;
+    background: transparent;
+  }
+  .nav-item.active .nav-bar { background: var(--accent); }
+  .nav-ico {
+    width: 18px;
+    height: 18px;
+    color: var(--sidebar-text);
+  }
+  .nav-item.active .nav-ico { color: var(--fg); }
+  .nav-label {
+    font-size: 13px;
+    color: var(--sidebar-text);
+  }
+  .nav-item.active .nav-label { color: var(--fg); font-weight: 600; }
+
+  /* ---------------- content ---------------- */
+  /* <ScrollView class="content"> — lib core-ui build 109+ 修了 ScrollView 内
+   * 混 v-if/v-for sibling 时 mount 错位 bug 后, 这里直接用 ScrollView 包所有
+   * panel. lib 自处理 overflow + 滚动条按需显示, 我们不再写 overflow:hidden. */
+  .content {
+    flex: 1;
+    flex-direction: column;
+    padding: 24px 28px;
+    gap: 0;
+    background: var(--bg-elevated);
+  }
+  .panel {
+    flex-direction: column;
+    gap: 12px;
+  }
+  .panel-title {
+    font-size: 20px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .panel-hint {
+    font-size: 12px;
+    color: var(--fg-3);
+    margin-bottom: 4px;
+  }
+  .panel-sep {
+    height: 1px;
+    background: var(--border-subtle);
+    margin: 6px 0;
+  }
+  .row {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+  }
+  .row-label {
+    flex: 1;
+    font-size: 13px;
+    color: var(--fg);
+  }
+  .group-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--fg-2);
+    margin-top: 4px;
+    margin-bottom: 6px;
+  }
+
+  /* ---------------- 关于 ---------------- */
+  .about-name {
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--fg);
+    margin-bottom: 2px;
+  }
+  .about-desc {
+    font-size: 13px;
+    color: var(--fg-2);
+    margin-top: 4px;
+  }
+  /* 可点击链接 — accent 色 + 手型. C++ 装 click → ShellExecuteW 开浏览器. */
+  .link {
+    font-size: 13px;
+    color: var(--accent);
+    cursor: pointer;
+  }
+
+  /* ---------------- 文件关联 / 缩略图 ---------------- */
+  .assoc-toolbar {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    margin: 6px 0;
+  }
+  /* 手动 HBox 单行 — 不用 flex-wrap. lib 的 flex-wrap SizeHint 第一次
+   * layout 没 rect, 高度估算不准导致行重叠. */
+  .assoc-row {
+    flex-direction: row;
+    flex-wrap: wrap;
+    width: 100%;       /* 显式宽度让 wrap 算 line break (lib SizeHint 不预测) */
+    align-items: center;
+    gap: 8px 12px;     /* row-gap col-gap — 多行间距 8px, 同行 cell 间距 12px */
+  }
+  .assoc-cell {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    width: 130px;
+    height: 24px;
+  }
+  .assoc-cell .lbl {
+    font-size: 12px;
+    color: var(--fg);
+  }
+
+  /* ---------------- 快捷键 panel ---------------- */
+  /* 包一层 sc-list 让 row 间用更小 gap, 避开 .panel 自身 12px gap. */
+  .sc-list {
+    flex-direction: column;
+    gap: 2px;
+  }
+  .sc-row {
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+    height: 32px;
+    padding: 0 8px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .sc-row:hover { background: var(--fill-subtle); }
+  .sc-action {
+    flex: 1;
+    font-size: 13px;
+    color: var(--fg);
+  }
+  .shortcut-box {
+    width: 200px;
+    height: 28px;
+    cursor: pointer;
+  }
+  .sc-reset-btn {
+    width: 28px;
+    height: 28px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    border-radius: 4px;
+    color: var(--fg-secondary);
+    background: var(--card-bg);
+    border: 1px solid var(--border-subtle);
+  }
+  .sc-reset-btn:hover  { background: var(--fill-hover); color: var(--fg); }
+  .sc-reset-btn:active { background: var(--fill-pressed); }
+  .sc-reset-ico {
+    width: 14px;
+    height: 14px;
+  }
+</style>
+
+<template>
+  <div class="shell">
+
+    <TitleBar id="titlebar" title="设置 - GuoheView"
+              show-min="false" show-max="false" show-close="true"/>
+
+    <div class="body">
+
+      <div id="sidebar" class="sidebar">
+        <div id="nav_general" class="nav-item" :class="page=='general' ? 'active' : ''" @click="nav('general')">
+          <div class="nav-bar"/>
+          <svg viewBox="0 0 16 16" class="nav-ico">
+            <circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+            <path fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"
+                  d="M8 1.2 L8 3.2 M8 12.8 L8 14.8 M1.2 8 L3.2 8 M12.8 8 L14.8 8 M3.05 3.05 L4.5 4.5 M11.5 11.5 L12.95 12.95 M3.05 12.95 L4.5 11.5 M11.5 4.5 L12.95 3.05"/>
+          </svg>
+          <label class="nav-label">@settings.sec.general</label>
+        </div>
+        <div id="nav_imgproc" class="nav-item" :class="page=='imgproc' ? 'active' : ''" @click="nav('imgproc')">
+          <div class="nav-bar"/>
+          <svg viewBox="0 0 16 16" class="nav-ico">
+            <rect x="2" y="2.5" width="12" height="11" rx="1"
+                  fill="none" stroke="currentColor" stroke-width="1.2"/>
+            <circle cx="5.5" cy="6" r="1.3" fill="currentColor"/>
+            <path fill="none" stroke="currentColor" stroke-width="1.2"
+                  stroke-linecap="round" stroke-linejoin="round"
+                  d="M2.5 12 L6 8.5 L8.5 11 L11 8 L13.5 10.5"/>
+          </svg>
+          <label class="nav-label">@settings.sec.imgproc</label>
+        </div>
+        <div id="nav_actions" class="nav-item" :class="page=='actions' ? 'active' : ''" @click="nav('actions')">
+          <div class="nav-bar"/>
+          <svg viewBox="0 0 16 16" class="nav-ico">
+            <path fill="none" stroke="currentColor" stroke-width="1.2"
+                  stroke-linecap="round" stroke-linejoin="round"
+                  d="M8 1.5 C5.8 1.5 4.5 3 4.5 5 L4.5 11 C4.5 13 5.8 14.5 8 14.5 C10.2 14.5 11.5 13 11.5 11 L11.5 5 C11.5 3 10.2 1.5 8 1.5 Z"/>
+            <path fill="none" stroke="currentColor" stroke-width="1.2"
+                  stroke-linecap="round" d="M8 4 L8 7"/>
+          </svg>
+          <label class="nav-label">@settings.sec.actions</label>
+        </div>
+        <div id="nav_assoc" class="nav-item" :class="page=='assoc' ? 'active' : ''" @click="nav('assoc')">
+          <div class="nav-bar"/>
+          <svg viewBox="0 0 16 16" class="nav-ico">
+            <rect x="2" y="3" width="8.5" height="10" rx="1"
+                  fill="none" stroke="currentColor" stroke-width="1.2"/>
+            <path fill="none" stroke="currentColor" stroke-width="1.2"
+                  stroke-linecap="round" stroke-linejoin="round"
+                  d="M10.5 6 L14 6 L14 14 L5.5 14"/>
+          </svg>
+          <label class="nav-label">@settings.sec.assoc</label>
+        </div>
+        <div id="nav_thumb" class="nav-item" :class="page=='thumb' ? 'active' : ''" @click="nav('thumb')">
+          <div class="nav-bar"/>
+          <svg viewBox="0 0 16 16" class="nav-ico">
+            <rect x="2" y="2.5" width="12" height="11" rx="1"
+                  fill="none" stroke="currentColor" stroke-width="1.2"/>
+            <circle cx="6" cy="6.2" r="1.2" fill="currentColor"/>
+            <path fill="none" stroke="currentColor" stroke-width="1.2"
+                  stroke-linecap="round" stroke-linejoin="round"
+                  d="M2.5 11.5 L6 8 L9 11 L11.5 8.5 L13.5 10.5"/>
+          </svg>
+          <label class="nav-label">@settings.sec.thumb</label>
+        </div>
+        <div id="nav_shortcuts" class="nav-item" :class="page=='shortcuts' ? 'active' : ''" @click="nav('shortcuts')">
+          <div class="nav-bar"/>
+          <svg viewBox="0 0 16 16" class="nav-ico">
+            <rect x="1.5" y="4.5" width="13" height="7" rx="1.2"
+                  fill="none" stroke="currentColor" stroke-width="1.2"/>
+            <path fill="none" stroke="currentColor" stroke-width="1.0" stroke-linecap="round"
+                  d="M3.5 7 L3.5 7 M5.5 7 L5.5 7 M7.5 7 L7.5 7 M9.5 7 L9.5 7 M11.5 7 L11.5 7 M4.5 9 L11 9"/>
+          </svg>
+          <label class="nav-label">@settings.sec.shortcuts</label>
+        </div>
+        <div id="nav_about" class="nav-item" :class="page=='about' ? 'active' : ''" @click="nav('about')">
+          <div class="nav-bar"/>
+          <svg viewBox="0 0 16 16" class="nav-ico">
+            <circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.2"/>
+            <circle cx="8" cy="5" r="0.9" fill="currentColor"/>
+            <path fill="none" stroke="currentColor" stroke-width="1.3"
+                  stroke-linecap="round" d="M8 7.5 L8 11.5"/>
+          </svg>
+          <label class="nav-label">@settings.sec.about</label>
+        </div>
+      </div>
+
+      <!-- content 用 ScrollView 包: 窗口缩到比内容小时按需出滚动条, 不再
+           CSS overflow:hidden 切掉超出内容. lib core-ui build 109+ 修了
+           ScrollView 内混 v-if/v-for sibling 时 mount 错位 bug (compiler
+           ScrollView post-process 总是包 wrapper VBox + patch conditional
+           parentWidget = wrapper). -->
+      <ScrollView id="content" class="content">
+
+        <!-- ============== 常规设置 ============== -->
+        <!-- L94: 用 :visible 而非 v-if — 本 panel 有 C++ 挂的回调 (canvas_bg /
+             语言 combo onChange), v-if 切走/切回会销毁重建 widget, 回调绑在旧
+             widget 上丢失 + <option>@key 翻译丢 (显示成 key 字面量). 跟其它带
+             回调的 panel (imgproc/shortcuts/about 已用 :visible) 一致, 常驻树
+             只切显隐. ScrollView 混 v-if/:visible 的 mount bug 已在 core-ui
+             build 109+ 修. -->
+        <div :visible="page=='general'" class="panel">
+          <label class="panel-title">@settings.sec.general</label>
+          <div class="panel-sep"/>
+
+          <div class="row">
+            <label class="row-label">@settings.lang</label>
+            <select id="opt_lang" v-model="lang">
+              <option>中文</option>
+              <option>English</option>
+            </select>
+          </div>
+
+          <div class="row">
+            <label class="row-label">@settings.dark</label>
+            <toggle id="opt_dark" v-model="dark"/>
+          </div>
+
+          <div class="row">
+            <label class="row-label">@settings.canvas_bg</label>
+            <!-- L83: core-ui build 134+ <option> 支持 @key 翻译. -->
+            <select id="opt_canvas_bg" v-model="canvasBg">
+              <option>@settings.opt.canvas_checker</option>
+              <option>@settings.opt.canvas_solid</option>
+            </select>
+          </div>
+
+          <div class="row">
+            <label class="row-label">@settings.minimap</label>
+            <toggle v-model="showMinimap"/>
+          </div>
+
+          <label class="group-title">@settings.group.cache</label>
+          <div class="row">
+            <label class="row-label">@settings.cache_limit</label>
+            <select id="cacheLimit" v-model="cacheLimit">
+              <option value="0">2 GB</option>
+              <option value="1">5 GB</option>
+              <option value="2">10 GB</option>
+              <option value="3">20 GB</option>
+            </select>
+          </div>
+          <div class="row">
+            <label class="row-label">{{cacheSizeText}}</label>
+            <button id="cache_clear">@settings.btn.clear</button>
+          </div>
+        </div>
+
+        <!-- ============== 图片处理 ============== -->
+        <!-- :visible (非 v-if) — C++ mount 在 open 时 find_by_id 拿 toggle/combo
+             挂回调, 默认页是 general, v-if 会让本 panel 初始不在 widget tree,
+             find_by_id 返 0. :visible 保持常驻树里只切显隐 (同快捷键 panel). -->
+        <div :visible="page=='imgproc'" class="panel">
+          <label class="panel-title">@settings.sec.imgproc</label>
+          <div class="panel-sep"/>
+
+          <div class="row">
+            <label class="row-label">@settings.antialias</label>
+            <toggle id="opt_antialias" v-model="antialias"/>
+          </div>
+
+          <label class="group-title">@settings.group.icc</label>
+          <div class="row">
+            <label class="row-label">@settings.icc_image</label>
+            <toggle id="opt_use_image_icc" v-model="useImageIcc"/>
+          </div>
+          <div class="row">
+            <label class="row-label">@settings.icc_monitor</label>
+            <toggle id="opt_use_monitor_icc" v-model="useMonitorIcc"/>
+          </div>
+          <div class="row">
+            <label class="row-label">@settings.icc_bundled</label>
+            <toggle id="opt_use_bundled_cmyk_icc" v-model="useBundledCmykIcc"/>
+          </div>
+        </div>
+
+        <!-- ============== 动作 ============== -->
+        <div :visible="page=='actions'" class="panel">
+          <label class="panel-title">@settings.sec.actions</label>
+          <div class="panel-sep"/>
+
+          <div class="row">
+            <label class="row-label">@settings.wheel</label>
+            <!-- L83: core-ui build 134+ <option> 支持 @key 翻译. -->
+            <select id="opt_wheel_action" v-model="wheelAction">
+              <option value="0">@settings.opt.wheel_zoom</option>
+              <option value="1">@settings.opt.wheel_switch</option>
+            </select>
+          </div>
+          <!-- L77: 仅"切换图片"模式提示隐藏手势. 显隐由 C++ settings_window 据
+               wheel_action 命令式控制 (静态 visible 是 no-op; combobox v-model
+               反写类型不定, 不走反应式 :visible). -->
+          <label id="wheel_ctrl_hint" class="panel-hint">@settings.wheel_ctrl_hint</label>
+
+          <div class="row">
+            <label class="row-label">@settings.delete_no_prompt</label>
+            <toggle id="opt_delete_no_prompt" v-model="deleteNoPrompt"/>
+          </div>
+        </div>
+
+        <!-- ============== 文件关联 (ghde_supported_extensions 动态填充) ============== -->
+        <div v-if="page=='assoc'" class="panel">
+          <label class="panel-title">@settings.sec.assoc</label>
+          <label class="panel-hint">@settings.assoc_hint</label>
+
+          <div class="assoc-toolbar">
+            <button id="assoc_select_all">@settings.btn.select_all</button>
+            <button id="assoc_invert">@settings.btn.invert</button>
+            <button id="assoc_apply">@settings.btn.apply</button>
+          </div>
+
+          <label class="group-title">@settings.group.std</label>
+          <div class="assoc-row">
+            <div class="assoc-cell" v-for="item in assoc_standard">
+              <input type="checkbox" :id="`cb_${item.id_suffix}`" :checked="item.checked"/>
+              <label class="lbl">{{ item.ext }}</label>
+            </div>
+          </div>
+
+          <label class="group-title">@settings.group.modern</label>
+          <div class="assoc-row">
+            <div class="assoc-cell" v-for="item in assoc_modern">
+              <input type="checkbox" :id="`cb_${item.id_suffix}`" :checked="item.checked"/>
+              <label class="lbl">{{ item.ext }}</label>
+            </div>
+          </div>
+
+          <label class="group-title">@settings.group.raw</label>
+          <div class="assoc-row">
+            <div class="assoc-cell" v-for="item in assoc_raw">
+              <input type="checkbox" :id="`cb_${item.id_suffix}`" :checked="item.checked"/>
+              <label class="lbl">{{ item.ext }}</label>
+            </div>
+          </div>
+
+          <!-- L39-followup: lib 实测两个相邻 v-if (label + row) 渲染顺序会
+               倒过来 — label 跑到 row 之后. 包一层 div 把两者绑成一个
+               v-if 块, 内部顺序就稳了. -->
+          <div v-if="assoc_other.length > 0">
+            <label class="group-title">@settings.group.other</label>
+            <div class="assoc-row">
+              <div class="assoc-cell" v-for="item in assoc_other">
+                <input type="checkbox" :id="`cb_${item.id_suffix}`" :checked="item.checked"/>
+                <label class="lbl">{{ item.ext }}</label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ============== 文件缩略图 (同 ghde 26 个扩展名) ============== -->
+        <div v-if="page=='thumb'" class="panel">
+          <label class="panel-title">@settings.sec.thumb</label>
+
+          <div class="assoc-toolbar">
+            <button id="thumb_select_all">@settings.btn.select_all</button>
+            <button id="thumb_invert">@settings.btn.invert</button>
+            <button id="thumb_apply">@settings.btn.apply</button>
+          </div>
+
+          <!-- L40-8: Windows WIC 原生支持的 (.jpg/.jpeg/.jpe/.jfif/.png/.bmp/.gif/
+                       .tif/.tiff/.ico) 这里不展示 — 系统自己渲染缩略图, 我们勾选
+                       也不注册 (避免误导). .apng 当前 ghde 没 A1 实现, 一并不列. -->
+
+          <label class="group-title">@settings.group.design</label>
+          <div class="assoc-row">
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_psd" v-model="thumb_psd"/><label class="lbl">.psd</label></div>
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_psb" v-model="thumb_psb"/><label class="lbl">.psb</label></div>
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_eps" v-model="thumb_eps"/><label class="lbl">.eps</label></div>
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_ai"  v-model="thumb_ai"/><label class="lbl">.ai</label></div>
+          </div>
+
+          <label class="group-title">@settings.group.modern</label>
+          <div class="assoc-row">
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_webp" v-model="thumb_webp"/><label class="lbl">.webp</label></div>
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_avif" v-model="thumb_avif"/><label class="lbl">.avif</label></div>
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_avifs" v-model="thumb_avifs"/><label class="lbl">.avifs</label></div>
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_heic" v-model="thumb_heic"/><label class="lbl">.heic</label></div>
+          </div>
+          <div class="assoc-row">
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_heif" v-model="thumb_heif"/><label class="lbl">.heif</label></div>
+          </div>
+
+          <label class="group-title">@settings.group.raw</label>
+          <div class="assoc-row">
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_cr2" v-model="thumb_cr2"/><label class="lbl">.cr2</label></div>
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_cr3" v-model="thumb_cr3"/><label class="lbl">.cr3</label></div>
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_nef" v-model="thumb_nef"/><label class="lbl">.nef</label></div>
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_arw" v-model="thumb_arw"/><label class="lbl">.arw</label></div>
+          </div>
+          <div class="assoc-row">
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_dng" v-model="thumb_dng"/><label class="lbl">.dng</label></div>
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_raf" v-model="thumb_raf"/><label class="lbl">.raf</label></div>
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_rw2" v-model="thumb_rw2"/><label class="lbl">.rw2</label></div>
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_orf" v-model="thumb_orf"/><label class="lbl">.orf</label></div>
+          </div>
+          <div class="assoc-row">
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_pef" v-model="thumb_pef"/><label class="lbl">.pef</label></div>
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_srw" v-model="thumb_srw"/><label class="lbl">.srw</label></div>
+          </div>
+
+          <label class="group-title">@settings.group.other</label>
+          <div class="assoc-row">
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_tga" v-model="thumb_tga"/><label class="lbl">.tga</label></div>
+            <div class="assoc-cell"><input type="checkbox" id="cb_thumb_jxl" v-model="thumb_jxl"/><label class="lbl">.jxl</label></div>
+          </div>
+        </div>
+
+        <!-- ============== 快捷键 ============== -->
+        <!-- 注意: 用 :visible 而不是 v-if. C++ 端 mount_shortcut_inputs_ 要在
+                            open 时 find_by_id 拿 <custom> handle 挂回调, v-if 让 panel 初
+                            始不挂载到 widget tree, find_by_id 会返 0. :visible 保持 widget
+                            一直在树里, 只切显隐. -->
+        <div :visible="page=='shortcuts'" class="panel">
+          <label class="panel-title">@settings.sec.shortcuts</label>
+          <div class="panel-sep"/>
+
+          <div class="sc-list">
+          <div class="sc-row">
+            <label class="sc-action">@sc.open</label>
+            <custom id="sc_open" class="shortcut-box"/>
+            <div id="sc_open_reset" class="sc-reset-btn">
+              <svg viewBox="0 0 16 16" class="sc-reset-ico">
+                <path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"
+                      d="M3.5 8 A4.5 4.5 0 1 1 5.4 11.6 M3.5 5 L3.5 8 L6.5 8"/>
+              </svg>
+            </div>
+          </div>
+          <div class="sc-row">
+            <label class="sc-action">@sc.prev</label>
+            <custom id="sc_prev" class="shortcut-box"/>
+            <div id="sc_prev_reset" class="sc-reset-btn">
+              <svg viewBox="0 0 16 16" class="sc-reset-ico">
+                <path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"
+                      d="M3.5 8 A4.5 4.5 0 1 1 5.4 11.6 M3.5 5 L3.5 8 L6.5 8"/>
+              </svg>
+            </div>
+          </div>
+          <div class="sc-row">
+            <label class="sc-action">@sc.next</label>
+            <custom id="sc_next" class="shortcut-box"/>
+            <div id="sc_next_reset" class="sc-reset-btn">
+              <svg viewBox="0 0 16 16" class="sc-reset-ico">
+                <path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"
+                      d="M3.5 8 A4.5 4.5 0 1 1 5.4 11.6 M3.5 5 L3.5 8 L6.5 8"/>
+              </svg>
+            </div>
+          </div>
+          <div class="sc-row">
+            <label class="sc-action">@sc.zoom_in</label>
+            <custom id="sc_zoom_in" class="shortcut-box"/>
+            <div id="sc_zoom_in_reset" class="sc-reset-btn">
+              <svg viewBox="0 0 16 16" class="sc-reset-ico">
+                <path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"
+                      d="M3.5 8 A4.5 4.5 0 1 1 5.4 11.6 M3.5 5 L3.5 8 L6.5 8"/>
+              </svg>
+            </div>
+          </div>
+          <div class="sc-row">
+            <label class="sc-action">@sc.zoom_out</label>
+            <custom id="sc_zoom_out" class="shortcut-box"/>
+            <div id="sc_zoom_out_reset" class="sc-reset-btn">
+              <svg viewBox="0 0 16 16" class="sc-reset-ico">
+                <path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"
+                      d="M3.5 8 A4.5 4.5 0 1 1 5.4 11.6 M3.5 5 L3.5 8 L6.5 8"/>
+              </svg>
+            </div>
+          </div>
+          <div class="sc-row">
+            <label class="sc-action">@sc.fit</label>
+            <custom id="sc_zoom_fit" class="shortcut-box"/>
+            <div id="sc_zoom_fit_reset" class="sc-reset-btn">
+              <svg viewBox="0 0 16 16" class="sc-reset-ico">
+                <path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"
+                      d="M3.5 8 A4.5 4.5 0 1 1 5.4 11.6 M3.5 5 L3.5 8 L6.5 8"/>
+              </svg>
+            </div>
+          </div>
+          <div class="sc-row">
+            <label class="sc-action">@sc.actual</label>
+            <custom id="sc_zoom_actual" class="shortcut-box"/>
+            <div id="sc_zoom_actual_reset" class="sc-reset-btn">
+              <svg viewBox="0 0 16 16" class="sc-reset-ico">
+                <path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"
+                      d="M3.5 8 A4.5 4.5 0 1 1 5.4 11.6 M3.5 5 L3.5 8 L6.5 8"/>
+              </svg>
+            </div>
+          </div>
+          <div class="sc-row">
+            <label class="sc-action">@sc.rotate</label>
+            <custom id="sc_rotate" class="shortcut-box"/>
+            <div id="sc_rotate_reset" class="sc-reset-btn">
+              <svg viewBox="0 0 16 16" class="sc-reset-ico">
+                <path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"
+                      d="M3.5 8 A4.5 4.5 0 1 1 5.4 11.6 M3.5 5 L3.5 8 L6.5 8"/>
+              </svg>
+            </div>
+          </div>
+          <div class="sc-row">
+            <label class="sc-action">@sc.delete</label>
+            <custom id="sc_delete" class="shortcut-box"/>
+            <div id="sc_delete_reset" class="sc-reset-btn">
+              <svg viewBox="0 0 16 16" class="sc-reset-ico">
+                <path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"
+                      d="M3.5 8 A4.5 4.5 0 1 1 5.4 11.6 M3.5 5 L3.5 8 L6.5 8"/>
+              </svg>
+            </div>
+          </div>
+          <div class="sc-row">
+            <label class="sc-action">@sc.settings</label>
+            <custom id="sc_settings" class="shortcut-box"/>
+            <div id="sc_settings_reset" class="sc-reset-btn">
+              <svg viewBox="0 0 16 16" class="sc-reset-ico">
+                <path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"
+                      d="M3.5 8 A4.5 4.5 0 1 1 5.4 11.6 M3.5 5 L3.5 8 L6.5 8"/>
+              </svg>
+            </div>
+          </div>
+          <div class="sc-row">
+            <label class="sc-action">@sc.exit</label>
+            <custom id="sc_exit" class="shortcut-box"/>
+            <div id="sc_exit_reset" class="sc-reset-btn">
+              <svg viewBox="0 0 16 16" class="sc-reset-ico">
+                <path fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"
+                      d="M3.5 8 A4.5 4.5 0 1 1 5.4 11.6 M3.5 5 L3.5 8 L6.5 8"/>
+              </svg>
+            </div>
+          </div>
+          </div>
+        </div>
+
+        <!-- ============== 关于 ============== -->
+        <!-- :visible (非 v-if) — C++ open 时 find_by_id 拿链接 label 挂 click +
+             灌版本号. -->
+        <div :visible="page=='about'" class="panel">
+          <label class="panel-title">@settings.sec.about</label>
+          <div class="panel-sep"/>
+
+          <label class="about-name">{{aboutName}}</label>
+
+          <div class="row">
+            <label class="row-label">@settings.about.version</label>
+            <label>{{aboutVersion}}</label>
+          </div>
+          <div class="row">
+            <label class="row-label">@settings.about.build</label>
+            <label>{{aboutBuild}}</label>
+          </div>
+          <!-- 检查更新 — C++ open 时 find_by_id 挂 click → Application::launch_updater
+               (拉起同目录 GuoheView-Updater.exe --manual). -->
+          <div class="row">
+            <button id="about_check_update" type="primary">@settings.about.check_update</button>
+          </div>
+          <div class="row">
+            <label class="row-label">@settings.about.website</label>
+            <label id="about_website" class="link">pic.ghxi.com</label>
+          </div>
+          <!-- QQ 群 — C++ open 时 find_by_id 挂 click → 复制群号到剪贴板 + toast.
+               .link 自带 cursor:pointer (hover 手型)。 -->
+          <div class="row">
+            <label class="row-label">@settings.about.qq_group</label>
+            <label id="about_qq" class="link">1075284401</label>
+          </div>
+
+          <div class="panel-sep"/>
+
+          <label class="about-desc">@settings.about.builton</label>
+          <div class="row">
+            <label class="row-label">@settings.about.github</label>
+            <label id="about_github" class="link">https://github.com/ghboke/core-ui</label>
+          </div>
+        </div>
+      </ScrollView>
+
+    </div>
+
+  </div>
+</template>
+         

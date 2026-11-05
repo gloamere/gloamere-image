@@ -1,0 +1,38 @@
+[Unit]
+Description=Gloamere Image read-only update origin (loopback)
+After=network.target
+
+[Service]
+Type=simple
+User=gloamere-image-updates
+Group=gloamere-image-updates
+WorkingDirectory=/opt/gloamere-image-updates
+ExecStart=/usr/bin/python3 -B -u /opt/gloamere-image-updates/server.py --root /srv/gloamere-image/public --listen 127.0.0.1 --port 18741
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/srv/gloamere-image/public /opt/gloamere-image-updates
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+TasksMax=32
+MemoryMax=128M
+LimitNOFILE=128
+
+[Install]
+WantedBy=multi-user.target

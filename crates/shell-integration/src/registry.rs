@@ -1,0 +1,347 @@
+//! The Win32 side of shell integration: `HKCU\Software\Classes` only.
+//!
+//! Everything here runs as the current user. Writing associations under
+//! `HKEY_CURRENT_USER` instead of `HKEY_CLASSES_ROOT` is what keeps this feature
+//! free of elevation prompts, and it is also what makes it reversible: deleting the
+//! key we created restores whatever the machine-level default was.
+//!
+//! The planner in [`crate::assoc`] decides *what* to change; this module only knows
+//! how to read one extension's current owner and how to apply a [`Plan`].
+
+use crate::assoc::{self, ExtensionState, Owner, PROGID_PREFIX, Plan};
+use std::ffi::c_void;
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ, RegCloseKey, RegCreateKeyW, RegDeleteTreeW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+
+const CLASSES_ROOT: &str = r"Software\Classes";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryError {
+    pub code: u32,
+    pub context: &'static str,
+}
+
+impl std::fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}失败（Win32 错误 {}）", self.context, self.code)
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApplyReport {
+    pub claimed: Vec<String>,
+    pub released: Vec<String>,
+    /// Windows refuses some writes while Explorer holds the key open; partial success
+    /// is reported instead of failing the whole batch.
+    pub failures: Vec<(String, RegistryError)>,
+}
+
+impl ApplyReport {
+    pub fn fully_succeeded(&self) -> bool {
+        self.failures.is_empty()
+    }
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Read the state of one extension, normalizing the name first.
+pub fn read_state(extension: &str) -> Option<ExtensionState> {
+    let extension = assoc::normalize(extension)?;
+    Some(ExtensionState {
+        open_with: read_owner(&extension),
+        extension,
+    })
+}
+
+/// Read the default value of `Software\Classes\.ext`.
+pub fn read_owner(extension: &str) -> Owner {
+    let path = wide(&format!(r"{CLASSES_ROOT}\{extension}"));
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: `path` is NUL-terminated and outlives the call; `key` is a valid out
+    // pointer. A non-success result leaves `key` unwritten, which we never use.
+    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) };
+    if status != ERROR_SUCCESS {
+        // A missing key and an unreadable key mean the same thing to the planner:
+        // we do not own this extension.
+        return Owner::Unset;
+    }
+    let mut buffer = [0u16; 512];
+    let mut length = (buffer.len() * 2) as u32;
+    let mut kind = 0u32;
+    // SAFETY: the buffer is owned and its byte length is passed explicitly; the
+    // registry writes at most `length` bytes.
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            std::ptr::null(),
+            std::ptr::null(),
+            &mut kind,
+            buffer.as_mut_ptr().cast::<u8>(),
+            &mut length,
+        )
+    };
+    // SAFETY: the key came from a successful open and is closed exactly once.
+    unsafe { RegCloseKey(key) };
+    if status != ERROR_SUCCESS || kind != REG_SZ || length < 2 {
+        return Owner::Unset;
+    }
+    let chars = (length as usize / 2).saturating_sub(1).min(buffer.len());
+    let value = String::from_utf16_lossy(&buffer[..chars]);
+    if value.starts_with(PROGID_PREFIX) {
+        Owner::Us
+    } else if value.is_empty() {
+        Owner::Unset
+    } else {
+        Owner::Other(value)
+    }
+}
+
+/// Write a string into the default value of `Software\Classes\<subkey>`.
+fn write_default(subkey: &str, value: &str) -> Result<(), RegistryError> {
+    let path = wide(&format!(r"{CLASSES_ROOT}\{subkey}"));
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: `path` is NUL-terminated; `key` is a valid out pointer. A non-success
+    // result leaves `key` unwritten, which is never used.
+    let status = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, path.as_ptr(), &mut key) };
+    if status != ERROR_SUCCESS {
+        return Err(RegistryError {
+            code: status,
+            context: "创建注册表项",
+        });
+    }
+    let data = wide(value);
+    // SAFETY: `data` is a NUL-terminated UTF-16 buffer whose byte length is passed.
+    let status = unsafe {
+        RegSetValueExW(
+            key,
+            std::ptr::null(),
+            0,
+            REG_SZ,
+            data.as_ptr().cast::<u8>(),
+            (data.len() * 2) as u32,
+        )
+    };
+    // SAFETY: the key came from a successful create and is closed exactly once.
+    unsafe { RegCloseKey(key) };
+    if status != ERROR_SUCCESS {
+        return Err(RegistryError {
+            code: status,
+            context: "写入注册表值",
+        });
+    }
+    Ok(())
+}
+
+fn delete_tree(subkey: &str) -> Result<(), RegistryError> {
+    let path = wide(&format!(r"{CLASSES_ROOT}\{subkey}"));
+    // SAFETY: `path` is NUL-terminated; deleting a missing key reports "not found",
+    // which is treated as success by the caller.
+    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, path.as_ptr()) };
+    if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(RegistryError {
+            code: status,
+            context: "删除注册表项",
+        })
+    }
+}
+
+/// Bind `extension` to this application: the ProgID default value plus the ProgID's
+/// own open command, so double-click works immediately.
+pub fn claim(extension: &str, executable: &str) -> Result<(), RegistryError> {
+    let normalized = assoc::normalize(extension).ok_or(RegistryError {
+        code: 0,
+        context: "扩展名不合法",
+    })?;
+    let prog_id = assoc::prog_id(&normalized).expect("normalized extension yields a ProgID");
+    write_default(&normalized, &prog_id)?;
+    write_default(&format!(r"{prog_id}\DefaultIcon"), executable)?;
+    write_default(
+        &format!(r"{prog_id}\shell\open\command"),
+        &format!("\"{executable}\" \"%1\""),
+    )
+}
+
+/// Remove our binding for `extension`, leaving a foreign owner untouched.
+pub fn release(extension: &str) -> Result<(), RegistryError> {
+    let normalized = assoc::normalize(extension).ok_or(RegistryError {
+        code: 0,
+        context: "扩展名不合法",
+    })?;
+    if read_owner(&normalized) != Owner::Us {
+        return Ok(());
+    }
+    let prog_id = assoc::prog_id(&normalized).expect("normalized extension yields a ProgID");
+    delete_tree(&normalized)?;
+    delete_tree(&prog_id)?;
+    Ok(())
+}
+
+/// Apply a plan. Per-extension failures are collected rather than aborting, because
+/// one locked key must not leave the rest of the selection unapplied.
+pub fn apply(plan: &Plan, executable: &str) -> ApplyReport {
+    let mut report = ApplyReport::default();
+    for (extension, _displaced) in &plan.claim {
+        match claim(extension, executable) {
+            Ok(()) => report.claimed.push(extension.clone()),
+            Err(error) => report.failures.push((extension.clone(), error)),
+        }
+    }
+    for extension in &plan.release {
+        match release(extension) {
+            Ok(()) => report.released.push(extension.clone()),
+            Err(error) => report.failures.push((extension.clone(), error)),
+        }
+    }
+    if !report.claimed.is_empty() || !report.released.is_empty() {
+        notify_shell();
+    }
+    report
+}
+
+/// Explorer's thumbnail-handler value name under `ShellEx`.
+const THUMBNAIL_HANDLER: &str = "{E357FCCD-A995-4576-B01F-234630154E96}";
+
+fn write_named(subkey: &str, name: &str, value: &str) -> Result<(), RegistryError> {
+    write_default(subkey, value)?;
+    if name.is_empty() {
+        return Ok(());
+    }
+    let path = wide(&format!(r"{CLASSES_ROOT}\{subkey}"));
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: `path` is NUL-terminated; `key` is a valid out pointer.
+    let status = unsafe { RegCreateKeyW(HKEY_CURRENT_USER, path.as_ptr(), &mut key) };
+    if status != ERROR_SUCCESS {
+        return Err(RegistryError {
+            code: status,
+            context: "创建注册表项",
+        });
+    }
+    let name = wide(name);
+    let data = wide(value);
+    // SAFETY: both buffers are NUL-terminated and their lengths are passed in bytes.
+    let status = unsafe {
+        RegSetValueExW(
+            key,
+            name.as_ptr(),
+            0,
+            REG_SZ,
+            data.as_ptr().cast::<u8>(),
+            (data.len() * 2) as u32,
+        )
+    };
+    // SAFETY: the key came from a successful create and is closed exactly once.
+    unsafe { RegCloseKey(key) };
+    if status != ERROR_SUCCESS {
+        return Err(RegistryError {
+            code: status,
+            context: "写入注册表值",
+        });
+    }
+    Ok(())
+}
+
+/// CLSID currently handling thumbnails for `extension`, if any.
+pub fn thumbnail_owner(extension: &str) -> Owner {
+    let Some(normalized) = assoc::normalize(extension) else {
+        return Owner::Unset;
+    };
+    let path = wide(&format!(
+        r"{CLASSES_ROOT}\{normalized}\ShellEx\{THUMBNAIL_HANDLER}"
+    ));
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: `path` is NUL-terminated; `key` is a valid out pointer.
+    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) };
+    if status != ERROR_SUCCESS {
+        return Owner::Unset;
+    }
+    let mut buffer = [0u16; 128];
+    let mut length = (buffer.len() * 2) as u32;
+    let mut kind = 0u32;
+    // SAFETY: the buffer is owned and its byte length is passed explicitly.
+    let status = unsafe {
+        RegQueryValueExW(
+            key,
+            std::ptr::null(),
+            std::ptr::null(),
+            &mut kind,
+            buffer.as_mut_ptr().cast::<u8>(),
+            &mut length,
+        )
+    };
+    // SAFETY: the key came from a successful open and is closed exactly once.
+    unsafe { RegCloseKey(key) };
+    if status != ERROR_SUCCESS || kind != REG_SZ || length < 2 {
+        return Owner::Unset;
+    }
+    let chars = (length as usize / 2).saturating_sub(1).min(buffer.len());
+    let value = String::from_utf16_lossy(&buffer[..chars]);
+    if value.eq_ignore_ascii_case(assoc::THUMBNAIL_CLSID) {
+        Owner::Us
+    } else if value.is_empty() {
+        Owner::Unset
+    } else {
+        Owner::Other(value)
+    }
+}
+
+/// Point Explorer's thumbnail handler for `extension` at our in-proc server.
+pub fn register_thumbnail(extension: &str, dll: &str) -> Result<(), RegistryError> {
+    let normalized = assoc::normalize(extension).ok_or(RegistryError {
+        code: 0,
+        context: "扩展名不合法",
+    })?;
+    write_default(
+        &format!(r"{normalized}\ShellEx\{THUMBNAIL_HANDLER}"),
+        assoc::THUMBNAIL_CLSID,
+    )?;
+    write_named(
+        &format!(r"CLSID\{}", assoc::THUMBNAIL_CLSID),
+        "",
+        "gloamere-image thumbnail provider",
+    )?;
+    write_named(
+        &format!(r"CLSID\{}\InprocServer32", assoc::THUMBNAIL_CLSID),
+        "",
+        dll,
+    )?;
+    write_named(
+        &format!(r"CLSID\{}\InprocServer32", assoc::THUMBNAIL_CLSID),
+        "ThreadingModel",
+        "Apartment",
+    )
+}
+
+/// Remove our thumbnail handler for `extension`, leaving a foreign one alone.
+pub fn unregister_thumbnail(extension: &str) -> Result<(), RegistryError> {
+    let Some(normalized) = assoc::normalize(extension) else {
+        return Ok(());
+    };
+    if thumbnail_owner(&normalized) != Owner::Us {
+        return Ok(());
+    }
+    delete_tree(&format!(r"{normalized}\ShellEx\{THUMBNAIL_HANDLER}"))
+}
+
+/// Tell Explorer that associations changed without forcing a restart.
+pub fn notify_shell() {
+    use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+    // SAFETY: the association-changed notification takes no item list; the null
+    // pointers are the documented form for this event.
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED as i32,
+            SHCNF_IDLIST,
+            std::ptr::null::<c_void>(),
+            std::ptr::null::<c_void>(),
+        );
+    }
+}

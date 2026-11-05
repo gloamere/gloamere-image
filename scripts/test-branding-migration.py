@@ -262,7 +262,7 @@ class BrandingMigrationContracts(unittest.TestCase):
     def test_existing_install_and_old_profiles_require_exact_string_ownership(self):
         for name in ('PrepareToInstall', 'InitializeUninstall', 'LegacyInstallationOwned'):
             self.assertIn("MatchesValue(UninstallKey, 'InstallLocation'", routine(MAIN, name))
-        self.assertIn('if (Profile <> dapV05) and not LegacyInstallationOwned then Exit;', routine(DEFAULTS, 'DefaultAppProfileMatches'))
+        self.assertIn('if (Profile <> dapV05) and (Profile <> dapV07) and not LegacyInstallationOwned then Exit;', routine(DEFAULTS, 'DefaultAppProfileMatches'))
         self.assertIn('if Legacy and not LegacyInstallationOwned then Exit;', routine(MENUS, 'MenuProfileMatches'))
 
     def test_complete_profiles_refuse_partial_mixed_or_duplicate_discovery(self):

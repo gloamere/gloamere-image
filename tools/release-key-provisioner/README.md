@@ -23,7 +23,7 @@ Before launch, agree on independent offline custody for the root signers, ideall
 
 ## Optional operator environment
 
-The main application has no Python/cryptography dependency. This helper is an optional operator-side Python 3.11+ tool. It uses maintained `cryptography` Ed25519 and PKCS#8 serialization rather than custom cryptography. The pin in `requirements-operator.txt` is the exact version tested here, not a claim of perpetual currency or an independent dependency security audit. Review the official package's current release/security information before first production use.
+The main application has no Python/cryptography dependency. This helper is an optional operator-side Python 3.11+ tool. It uses maintained `cryptography` Ed25519 and PKCS#8 serialization rather than custom cryptography. The 50.0.0 pin in `requirements-operator.txt` records the historical Linux test environment; the current native Windows check used 46.0.5, as detailed in `VERIFICATION.md`. The pin is not a claim of perpetual currency or an independent dependency security audit. Review the official package's current release/security information and qualify the pinned operator environment before first production use.
 
 On the operator's own machine, prepare a separate virtual environment and install from official PyPI before taking the signing machine offline. These are operator instructions, not authorization for an agent to install software:
 
@@ -35,7 +35,7 @@ py -3.11 -m venv .venv
 
 The final command is a read-only dry run: no key generation or file creation. Review/install dependencies before disconnecting; key creation and recovery contain no network calls.
 
-The user must first create the `%USERPROFILE%\GloamereReleaseKeys` parent as an ordinary local, user-owned private directory. Do not use synced Desktop, Documents, OneDrive, Dropbox, shared folders, a repo, or a network drive. The script checks the parent and each created directory. Windows checks ownership and DACL grants read-only through built-in PowerShell, permitting only the current user, SYSTEM, Administrators, and an inherit-only Creator Owner grant. Unfamiliar grants cause refusal, including broad group grants. No ACL is silently repaired. POSIX requires user ownership and no group/other bits.
+The user must first create the `%USERPROFILE%\GloamereReleaseKeys` parent as an ordinary local, user-owned private directory. Do not use synced Desktop, Documents, OneDrive, Dropbox, shared folders, a repo, or a network drive. The script checks the parent and each created directory. Windows checks ownership and DACL grants read-only through built-in PowerShell, permitting only the current user, SYSTEM, Administrators, and an inherit-only Creator Owner grant. After verifying that the object's owner is the current user, it also recognizes Windows OWNER RIGHTS (`S-1-3-4`) as that same owner; this is the ACE used by CPython's private `mkdir(0o700)`, not another user or a broad group. Unfamiliar grants still cause refusal. No ACL is silently repaired. POSIX requires user ownership and no group/other bits.
 
 After explicit approval, on the user's own local terminal:
 
@@ -65,11 +65,33 @@ The user must type the displayed creation sentence and enter the passphrase twic
 
 Private files are encrypted before any disk write. Each file is written to an exclusive `.pending` file and flushed. On Windows, same-directory `MoveFileExW` without replacement and with `MOVEFILE_WRITE_THROUGH` publishes its absent final name; on POSIX, a no-clobber hardlink followed by unlink and directory fsync does so. An existing entry is never replaced. All six encrypted files must be persisted and successfully decrypted/read back against their public keys before any public root is emitted. A completion marker is written last. The root is standard TUF 1.0 metadata with consistent snapshots, all three initial root signatures, and signed `issued`/`expires` fields, valid for 365 days. Six key IDs are SHA-256 of the restricted ASCII canonical public key objects. Canonicalization deliberately rejects arbitrary strings, Unicode, floats, and escapes; this is not a general-purpose metadata editor.
 
-The helper refuses a pre-existing destination, even if empty; traversal, network/device paths, links/junctions/reparse points, an unreviewed parent, or an unsupported no-clobber filesystem also fail closed. Failures can leave an encrypted partial vault or `.pending` file. **Do not use it, delete it automatically, rerun into it, or silently make a new root.** Inspect locally and decide recovery with the user. No public output is eligible without `COMPLETE.json` and the recovery checks. Initial provision is not transactional across a power loss. Windows directory durability and filesystem/ACL behavior have not yet been verified on the target machine; the Win32 write-through call is not a claim of tested power-loss safety. Run disposable Windows filesystem and ACL checks, then verify an independent decryptable backup before any production integration. PowerShell is resolved through `GetSystemDirectoryW`, never PATH or the current directory.
+The helper refuses a pre-existing destination, even if empty; traversal, network/device paths, links/junctions/reparse points, an unreviewed parent, or an unsupported no-clobber filesystem also fail closed. Failures can leave an encrypted partial vault or `.pending` file. **Do not use it, delete it automatically, rerun into it, or silently make a new root.** Inspect locally and decide recovery with the user. No public output is eligible without `COMPLETE.json` and the recovery checks. Initial provision is not transactional across a power loss. Disposable native Windows encrypted readback, no-clobber publication, partial-write protection, and read-only ACL checks passed on 2026-10-22; see `VERIFICATION.md` for the actual runtime and coverage. Removable-media behavior, power-loss durability, and the pinned Windows operator environment remain unverified. The Win32 write-through call is not a claim of tested power-loss safety. Verify the chosen operator environment and an independent decryptable backup before any production integration. PowerShell is resolved through `GetSystemDirectoryW`, never PATH or the current directory.
 
 The tool assumes a trusted user-owned parent not concurrently modified by another process. It does not claim to defeat a same-user attacker racing filesystem operations or an administrator. Do not run it in an actively hostile account.
 
-The public bundle binds product, Windows x64 stable channel, the exact origin `https://175.24.190.175`, approved TUF-authenticated unsigned package policy, six-key profile, root version, exact length, and SHA-256. It does not prove that server's HTTPS is working. App activation still requires reviewed compile-time public trust embedding and normally trusted HTTPS with the IP address in the certificate SAN.
+The public bundle binds product, Windows x64 stable channel, the exact origin `https://image.gloamere.cn`, approved TUF-authenticated unsigned package policy, six-key profile, root version, exact length, and SHA-256. It does not prove that server's HTTPS is working. App activation still requires reviewed compile-time public trust embedding and normally trusted HTTPS with `image.gloamere.cn` in the certificate SAN. DNS, ICP approval, certificate provisioning, signed publication, and native installation acceptance remain separate gates; do not substitute a bare IP, self-signed certificate, or disabled certificate validation.
+
+## Current Windows handoff
+
+On 2026-10-22 the native Windows suite ran with Python **3.14.3** and cryptography **46.0.5**. The first run had 16 passed and 4 skipped, with the Rust bridge unconfigured. After building the debug bridge and setting `TUF_ROOT_PROBE`, the follow-up had **17 passed, 3 skipped**, including all eleven Rust bridge acceptance/rejection scenarios. The remaining skips are existing POSIX/symlink conditions. These versions differ from the optional operator requirement pin, cryptography 50.0.0; neither run establishes that the pinned dependency was verified on Windows. Native encryption/readback, wrong-password rejection, `MoveFileExW` no-clobber publication, partial-write protection, and read-only ACL audits passed. Existing ACLs and `%USERPROFILE%\GloamereReleaseKeys` were not changed or inspected by these tests. Details and remaining limitations are in `VERIFICATION.md`.
+
+The next operator steps are review and a local handoff, not an instruction for an agent to generate production keys:
+
+1. Review the six-key / root-2-of-3 profile and independent custody plan above. Confirm there is no existing root to preserve. Review the exact public origin `https://image.gloamere.cn` and verify the operator environment separately, including the pinned dependency before production use.
+2. On the user's own local terminal in this directory, use the prepared operator interpreter for a read-only review:
+
+   ```powershell
+   .\.venv\Scripts\python.exe -B provision_keys.py
+   ```
+
+3. Only after explicit creation approval and local review of the private parent directory, the user runs:
+
+   ```powershell
+   .\.venv\Scripts\python.exe -B provision_keys.py --create
+   ```
+
+   The user types the displayed confirmation and both hidden passphrase prompts locally. Do not pass the password through chat, command arguments, stdin, environment variables, logs, or an agent. If the parent ACL check fails, stop for local review; the helper does not change the parent ACL.
+4. Perform the independent offline backup recovery drill below. Only the resulting `public/root.json` and `public/public-bundle.json`, plus their public SHA-256 fingerprints, may be handed back for application trust review. Do not copy `private/`, the whole vault, or the passphrase into the repository, update server, build artifacts, or this chat.
 
 ## Offline backup and recovery drill
 

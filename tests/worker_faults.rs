@@ -51,6 +51,7 @@ fn actual_worker_faults_are_errors_cancel_timeout_and_recover() {
         let payload_bytes = bytes.len();
         let mut peer_ready = None;
         let mut cancellation_response_ms = None;
+        let mut memory_probe = None;
         let start = Instant::now();
         let result = inspect_snapshot(bytes, &helper, &cancel);
         let elapsed = start.elapsed();
@@ -72,6 +73,48 @@ fn actual_worker_faults_are_errors_cancel_timeout_and_recover() {
         } else {
             assert!(elapsed < Duration::from_secs(5), "{mode} {elapsed:?}");
         }
+        if mode == "memory" {
+            let marker = helper.with_extension("memory.json");
+            let metadata = std::fs::symlink_metadata(&marker)
+                .expect("memory fault must report the actual job and allocation result");
+            assert!(metadata.file_type().is_file() && metadata.len() <= 4096);
+            let proof: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+                assert_eq!(proof["platform"], "windows");
+                assert_eq!(proof["probe_supported"], true);
+                assert_eq!(proof["job_query_succeeded"], true, "{proof}");
+                assert!(proof["job_query_error"].is_null(), "{proof}");
+                assert_ne!(
+                    proof["job_limit_flags"].as_u64().unwrap()
+                        & u64::from(JOB_OBJECT_LIMIT_PROCESS_MEMORY),
+                    0,
+                    "{proof}"
+                );
+                assert_eq!(proof["process_memory_limit_enabled"], true);
+                let limit = proof["process_memory_limit_bytes"].as_u64().unwrap();
+                assert_eq!(limit, 512 * 1024 * 1024, "{proof}");
+                assert_eq!(proof["allocation_attempted"], true, "{proof}");
+                assert_eq!(
+                    proof["requested_commit_bytes"].as_u64().unwrap(),
+                    limit + 64 * 1024,
+                    "{proof}"
+                );
+                assert_eq!(proof["allocation_denied"], true, "{proof}");
+                assert_ne!(proof["allocation_error"].as_u64().unwrap(), 0, "{proof}");
+                assert!(proof["unexpected_allocation_released"].is_null());
+                assert_eq!(proof["physical_pages_touched"], false);
+            }
+            #[cfg(not(windows))]
+            {
+                assert_eq!(proof["probe_supported"], false);
+                assert_eq!(proof["allocation_attempted"], false);
+                assert!(proof["boundary"].is_string());
+            }
+            memory_probe = Some(proof);
+        }
         let release_start = Instant::now();
         while light_image_tool::memory::in_use() != baseline
             && release_start.elapsed() < Duration::from_secs(2)
@@ -83,7 +126,7 @@ fn actual_worker_faults_are_errors_cancel_timeout_and_recover() {
             baseline,
             "IPC snapshot retained after {mode}"
         );
-        results.push(serde_json::json!({"mode":mode,"payload_bytes":payload_bytes,"peer_ready":peer_ready,"cancellation_response_ms":cancellation_response_ms,"elapsed_ms":elapsed.as_millis(),"error":error.to_string(),"snapshot_budget_released":true}));
+        results.push(serde_json::json!({"mode":mode,"payload_bytes":payload_bytes,"peer_ready":peer_ready,"cancellation_response_ms":cancellation_response_ms,"memory_probe":memory_probe,"elapsed_ms":elapsed.as_millis(),"error":error.to_string(),"snapshot_budget_released":true}));
     }
     let report = inspect_snapshot(
         fixture.to_vec(),
@@ -96,8 +139,14 @@ fn actual_worker_faults_are_errors_cancel_timeout_and_recover() {
         light_image_tool::provenance::CheckState::Passed
     );
     let report = serde_json::json!({"faults":results,"real_sdk_recovered":true});
-    let output = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("test-output/checkpoint-2/worker-fault-results.json");
+    let output_root = std::env::var_os("GLOAMERE_TEST_OUTPUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.path().to_path_buf());
+    assert!(
+        output_root.is_absolute(),
+        "GLOAMERE_TEST_OUTPUT must be an absolute artifact directory"
+    );
+    let output = output_root.join("checkpoint-2/worker-fault-results.json");
     std::fs::create_dir_all(output.parent().unwrap()).unwrap();
     std::fs::write(output, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     println!("{report}");

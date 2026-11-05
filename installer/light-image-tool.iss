@@ -73,8 +73,8 @@ Name: "explorer"; Description: "{cm:ExplorerTask}"; Flags: unchecked
 [CustomMessages]
 english.ExplorerTask=Add 'Open with gloamere-image' to image right-click menus (current user)
 chinesesimp.ExplorerTask=添加“Open with gloamere-image”图片右键菜单（仅当前用户，不改变默认打开方式）
-english.OpenDefaultApps=Open Windows Default Apps settings (choose JPEG / PNG / GIF / WebP defaults yourself)
-chinesesimp.OpenDefaultApps=打开 Windows 默认应用设置（由您自行选择 JPEG / PNG / GIF / WebP 默认应用）
+english.OpenDefaultApps=Open Windows Default Apps settings (choose image defaults yourself)
+chinesesimp.OpenDefaultApps=打开 Windows 默认应用设置（由您自行选择图片默认应用）
 
 [Run]
 ; Opening Settings is a one-time, opt-in action, never a remembered installer task.
@@ -230,7 +230,11 @@ begin
   end;
   // Refuse changed old menus even when unchecked: never strand a broken handler.
   if not MenuSafe('.jpg') or not MenuSafe('.jpeg') or not MenuSafe('.png') or
-     not MenuSafe('.gif') or not MenuSafe('.webp') then begin
+     not MenuSafe('.gif') or not MenuSafe('.webp') or
+     not MenuSafe('.bmp') or not MenuSafe('.ico') or not MenuSafe('.apng') or
+     not MenuSafe('.tif') or not MenuSafe('.tiff') or not MenuSafe('.avif') or
+     not MenuSafe('.heic') or not MenuSafe('.heif') or not MenuSafe('.dng') or
+     not MenuSafe('.nef') or not MenuSafe('.arw') or not MenuSafe('.cr2') then begin
     Result := 'A LightImageTool menu key contains foreign or changed values. Nothing was overwritten. Preserve and review the product-specific key before installing.'; Exit;
   end;
   if not DefaultAppsSafe then begin
@@ -247,7 +251,11 @@ begin
     try
       RecoveryStart;
       if not MenuSafe('.jpg') or not MenuSafe('.jpeg') or not MenuSafe('.png') or
-         not MenuSafe('.gif') or not MenuSafe('.webp') then
+         not MenuSafe('.gif') or not MenuSafe('.webp') or
+         not MenuSafe('.bmp') or not MenuSafe('.ico') or not MenuSafe('.apng') or
+         not MenuSafe('.tif') or not MenuSafe('.tiff') or not MenuSafe('.avif') or
+         not MenuSafe('.heic') or not MenuSafe('.heif') or not MenuSafe('.dng') or
+         not MenuSafe('.nef') or not MenuSafe('.arw') or not MenuSafe('.cr2') then
         RaiseException('Image menu registration changed after preflight.');
       if not DefaultAppsSafe then RaiseException('Candidate registration changed after preflight.');
       // Native begin durably publishes bootstrap launcher and removes only the
@@ -309,6 +317,10 @@ begin
     RemoveOwnedCurrentShortcut;
     RemoveOwnedMenu('.jpg'); RemoveOwnedMenu('.jpeg'); RemoveOwnedMenu('.png');
     RemoveOwnedMenu('.gif'); RemoveOwnedMenu('.webp');
+    RemoveOwnedMenu('.bmp'); RemoveOwnedMenu('.ico'); RemoveOwnedMenu('.apng');
+    RemoveOwnedMenu('.tif'); RemoveOwnedMenu('.tiff'); RemoveOwnedMenu('.avif');
+    RemoveOwnedMenu('.heic'); RemoveOwnedMenu('.heif'); RemoveOwnedMenu('.dng');
+    RemoveOwnedMenu('.nef'); RemoveOwnedMenu('.arw'); RemoveOwnedMenu('.cr2');
     RemoveOwnedDefaultApps;
   end;
 end;

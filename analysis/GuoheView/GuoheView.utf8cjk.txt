@@ -1,0 +1,535 @@
+0000381a	 [_^鍉
+0000c217	L$(葮
+0000c326	M(胭
+00015ddc	M@荓
+000179d7	U`蒯
+00018d73	t$8蕡
+0001c1ec	N'轮
+000282dd	(齐
+0002bcf8	L$(谳
+0002e4f6	)贋
+00036c86	u苝
+0003afcb	[_^A\A]A^A_]餐
+0004b203	)觾
+000559b3	Mp覱
+00055ac3	MP薰
+00055cc3	MP薮
+00055dc3	Mp薭
+000560d3	Mp膪
+000561bb	Mp螩
+0005b120	M(艿
+0005c023	)臰
+0005e51e	N(苋
+0005e8fe	)謇
+000759c8	O(豺
+00075cba	|$ 莣
+000762ea	K(菱
+0007995b	K(讠
+00079d47	T$`豙
+0007b5cf	23fs訅
+000818c1	L$ 觊
+00093d9f	te躴
+000945e5	K8蔪
+000946d8	9袮
+000997f4	([_^A^顙
+000aae9e	@?<window title="图片信息 - GuoheView"
+000aaf47	<!-- 注: lib width/height 单位是 DIP, 实际像素 = DIP 
+000aaf92	     用户系统 1.5x scale → 283 DIP ≈ 425 物理 px, 500 DIP ≈ 750 物理 px. -->
+000aaff8	/* rows 是 C++ 端 ui_page_set_json 推过来的反应式数组. 形状:
+000ab042	 *   [{label: "图片名称", value: "test.ARW"}, ...]
+000ab079	 * .uix 这边只做 v-for 渲染, 不做任何业务/格式化. */
+000ab116	  /* 跟 settings.uix 同款别名 — image_info.uix 是独立 page, :root 不继承. */
+000ab263	  /* ScrollView 子 — 里层放 .body, scrollview 自身 flex:1 充满
+000ab2ac	   * 标题栏下方空间. 子内容总高大于视口时, lib 渲染右侧滚动条 +
+000ab304	   * 滚轮事件. */
+000ab3a6	  /* 直方图区: 顶部固定高度区域, C++ 端 ui_custom_on_draw 自绘 D2D —
+000ab3fc	   * RGB 三通道半透明柱 + Luma 白色描线 + Y=X 对角参考线 (PS 风格). */
+000ab532	  /* 一行 = 左标签 (固定宽度) + 右值 (flex-1). 用户要求 "顺着排", 行间
+000ab58d	   * 不加 padding / margin / gap, 完全堆叠靠字体行高自然撑开. */
+000ab62e	  /* lib build 92+ LabelWidget 默认 line-height: 1.3 
+000ab667	 font-size, 密集列表
+000ab680	   * 不需要再显式 height workaround. 13 font → 17 px 行, 跟 Win11 文件属性
+000ab6d9	   * 列表 / Material 紧凑模式视觉对齐. */
+000ab7bd	    cursor: pointer;            /* 点击复制该值 (C++ mount 时绑 on_click) */
+000ab812	    /* 长字段 (镜头型号 / 镜头规格 / 软件 / GPS 处理方式 等) 超容器宽
+000ab86e	     * 时单行 + ellipsis "abc...", 不换行撑高. 需 lib build 93+ 支持. */
+000ab8db	    /* lib 的 label 默认不换行, 长值 (如 lens_model "E 28-200mm F2.8-5.6 A071")
+000ab934	     * 自动 ellipsis 截断给 toolip; 这里不强制 wrap, 跟 Win11 文件属性面板
+000ab990	     * 行为一致. */
+000ab9ac	  /* hover 提示该值可点 (点击复制) — 轻微底色高亮, 不改字色 (accent 太抢眼). */
+000aba94	    <TitleBar id="titlebar" title="图片信息"
+000abf10	<window title="设置 - GuoheView"
+000abfbb	/* 跟 lib demo (ui_demo.uix) 同款反应式 sidebar. C++ 端不挂 click handler.
+000ac00f	 * 注意: 所有 label 文本都通过 computed 反应式插值, 不要混"部分静态部分
+000ac06e	 * 插值"; 否则静态 label 走初始 markup measure 路径, 插值 label 走 reactive
+000ac0c8	 * SetText 路径, 两条路径 measure 结果有像素差异, 首次切换时整个 body 微调
+000ac129	 * 一下视觉抖动. demo 也是这样, 所有 label 都 {{ $t(...) }}. */
+000ac203	      /* 常规设置 UI 占位 — 后续接 Settings INI */
+000ac263	      /* canvasBg: 0=棋盘, 1=纯色. SettingsWindow::mount_general_inputs_ 灌初值
+000ac2ba	       * 跟 Config.canvas_bg 一致, change handler 走 commit_config. */
+000ac318	      /* antialias: 图片抗锯齿 (移到"图片处理"panel). Config.antialias, change
+000ac372	       * handler 走 commit_config → gh_img_view 采样模式. 默认 true (放大平滑). */
+000ac3e9	      /* wheelAction: 鼠标滚轮行为 ("动作"panel). 0=缩放图片(默认) / 1=切换图片.
+000ac44c	       * Config.wheel_action, combobox onChange 走 commit_config. */
+000ac4a8	      /* deleteNoPrompt: 删除文件不提示 ("动作"panel). 默认 false (弹确认).
+000ac502	       * Config.delete_no_prompt, toggle onChange 走 commit_config. */
+000ac568	      /* 关于页 — C++ SettingsWindow::open 从 app/version.h 灌入 (单一来源). */
+000ac5c4	      aboutName: '果核看图 (GuoheView)',
+000ac692	      /* cacheLimit: select option index. 0/1/2/3 → 2/5/10/20 GB. C++ 端 SettingsWindow
+000ac6ed	       * 装 onChange handler 拿这个 index → Config.cache_limit_gb (2/5/10/20) → 调
+000ac749	       * ghde_set_cache_caps(N*GB, 0). 启动时 SettingsWindow 也根据 Config 反向
+000ac7a1	       * 算 index 推进来. */
+000ac7d7	      /* cacheSizeText: "当前缓存大小: X MB (Y)" 反应式. SettingsWindow 打开时
+000ac832	       * + 清空按钮按完时 调 ghde_get_cache_stats 算 + ui_page_set_string 灌入. */
+000ac890	      cacheSizeText: '当前缓存大小: 0 MB (0)',
+000ac8c6	      /* 文件关联 — C++ 端 SettingsWindow::mount_file_assoc_inputs_ 从
+000ac93a	 metadata 算出来推进来. 4 个数组 (标准
+000ac96c	       * /现代/RAW/其他) 每项 = {ext, id_suffix, checked}. .uix 用 v-for
+000ac9bc	       * 渲染. id_suffix 当 widget id (HTML id 不能有点 — ".jpg" → "jpg"),
+000aca12	       * C++ 通过 ui_page_on_widget_mount 装 onChange handler 收用户操作.
+000aca64	       * 全选/反选/应用 三按钮也由 C++ 装 click handler. */
+000acb15	      /* 文件缩略图 — Windows WIC 原生支持的 (jpg/png/bmp/gif/tif/ico) 在
+000acb6c	       * 上面 UIX panel 注释里已说明不展示, 这里也对应剔除. 加 psd/psb/eps
+000acbca	       * (设计/矢量类, ghde 端 A1 实现完整) — 共 18 个 ext. */
+000acde6	  /* 跟 app.uix 同款别名 — settings.uix 是独立 page, 不继承 app.uix 的 :root.
+000ace42	   * lib 实际定义在 page/compiler.cpp::RebuildThemeVars: --bg, --bg-2, --bg-3,
+000ace96	   * --btn-hover, --btn-press, --card-bg, --sidebar-hover 等. 我们这里只做
+000acee8	   * 别名映射方便 .panel 跟 app.uix 共享同款命名. */
+000acf78	    --fill-subtle:   var(--bg-2);    /* row hover 浅底色 — 比 --btn-hover 还淡 */
+000ad025	  /* sidebar / nav 风格抄自 lib demo ui_demo.uix (经过验证不抖动). 关键点:
+000ad07e	   *   - .nav-item.active 用 var(--bg-3) (明显的 sustained 高亮色),
+000ad0c9	   *     不是 --btn-press (太淡, 像 hover 一闪)
+000ad100	   *   - 加 .nav-bar 左侧 3px 强调条, active 时变 accent 色, 视觉 cue 更
+000ad155	   *     clear (不依赖 bg 对比度) */
+000ad180	  /* gap: 0 显式声明 — lib VBox/HBox 默认 gap_ = 4.0, 不指定的话 shell 跟
+000ad1d8	   * body 都会在 children 之间塞 4px 间隔: TitleBar 跟 body 之间 4px,
+000ad229	   * sidebar 跟 content 之间 4px. demo (ui_demo.uix) 显式写了 gap: 0. */
+000ad707	  /* <ScrollView class="content"> — lib core-ui build 109+ 修了 ScrollView 内
+000ad75a	   * 混 v-if/v-for sibling 时 mount 错位 bug 后, 这里直接用 ScrollView 包所有
+000ad7b5	   * panel. lib 自处理 overflow + 滚动条按需显示, 我们不再写 overflow:hidden. */
+000adafb	  /* ---------------- 关于 ---------------- */
+000adbef	  /* 可点击链接 — accent 色 + 手型. C++ 装 click → ShellExecuteW 开浏览器. */
+000adca1	  /* ---------------- 文件关联 / 缩略图 ---------------- */
+000add4e	  /* 手动 HBox 单行 — 不用 flex-wrap. lib 的 flex-wrap SizeHint 第一次
+000adda1	   * layout 没 rect, 高度估算不准导致行重叠. */
+000ade1a	    width: 100%;       /* 显式宽度让 wrap 算 line break (lib SizeHint 不预测) */
+000ade8d	    gap: 8px 12px;     /* row-gap col-gap — 多行间距 8px, 同行 cell 间距 12px */
+000adfa9	  /* ---------------- 快捷键 panel ---------------- */
+000adfe3	  /* 包一层 sc-list 让 row 间用更小 gap, 避开 .panel 自身 12px gap. */
+000ae3f1	    <TitleBar id="titlebar" title="设置 - GuoheView"
+000af6a2	      <!-- content 用 ScrollView 包: 窗口缩到比内容小时按需出滚动条, 不再
+000af6ff	           CSS overflow:hidden 切掉超出内容. lib core-ui build 109+ 修了
+000af750	           ScrollView 内混 v-if/v-for sibling 时 mount 错位 bug (compiler
+000af79f	           ScrollView post-process 总是包 wrapper VBox + patch conditional
+000af846	        <!-- ============== 常规设置 ============== -->
+000af882	        <!-- L94: 用 :visible 而非 v-if — 本 panel 有 C++ 挂的回调 (canvas_bg /
+000af8dd	             语言 combo onChange), v-if 切走/切回会销毁重建 widget, 回调绑在旧
+000af93c	             widget 上丢失 + <option>@key 翻译丢 (显示成 key 字面量). 跟其它带
+000af99b	             回调的 panel (imgproc/shortcuts/about 已用 :visible) 一致, 常驻树
+000af9f4	             只切显隐. ScrollView 混 v-if/:visible 的 mount bug 已在 core-ui
+000afa49	             build 109+ 修. -->
+000afb92	              <option>中文</option>
+000afd01	            <!-- L83: core-ui build 134+ <option> 支持 @key 翻译. -->
+000b0138	        <!-- ============== 图片处理 ============== -->
+000b0174	        <!-- :visible (非 v-if) — C++ mount 在 open 时 find_by_id 拿 toggle/combo
+000b01cc	             挂回调, 默认页是 general, v-if 会让本 panel 初始不在 widget tree,
+000b0229	             find_by_id 返 0. :visible 保持常驻树里只切显隐 (同快捷键 panel). -->
+000b064d	        <!-- ============== 动作 ============== -->
+000b077a	            <!-- L83: core-ui build 134+ <option> 支持 @key 翻译. -->
+000b08b2	          <!-- L77: 仅"切换图片"模式提示隐藏手势. 显隐由 C++ settings_window 据
+000b0913	               wheel_action 命令式控制 (静态 visible 是 no-op; combobox v-model
+000b096b	               反写类型不定, 不走反应式 :visible). -->
+000b0ad7	        <!-- ============== 文件关联 (ghde_supported_extensions 动态填充) ============== -->
+000b1116	          <!-- L39-followup: lib 实测两个相邻 v-if (label + row) 渲染顺序会
+000b116d	               倒过来 — label 跑到 row 之后. 包一层 div 把两者绑成一个
+000b11c7	               v-if 块, 内部顺序就稳了. -->
+000b13b6	        <!-- ============== 文件缩略图 (同 ghde 26 个扩展名) ============== -->
+000b158d	          <!-- L40-8: Windows WIC 原生支持的 (.jpg/.jpeg/.jpe/.jfif/.png/.bmp/.gif/
+000b15e6	                       .tif/.tiff/.ico) 这里不展示 — 系统自己渲染缩略图, 我们勾选
+000b164c	                       也不注册 (避免误导). .apng 当前 ghde 没 A1 实现, 一并不列. -->
+000b2470	        <!-- ============== 快捷键 ============== -->
+000b24a9	        <!-- 注意: 用 :visible 而不是 v-if. C++ 端 mount_shortcut_inputs_ 要在
+000b2501	                            open 时 find_by_id 拿 <custom> handle 挂回调, v-if 让 panel 初
+000b2563	                            始不挂载到 widget tree, find_by_id 会返 0. :visible 保持 widget
+000b25c8	                            一直在树里, 只切显隐. -->
+000b3d7b	        <!-- ============== 关于 ============== -->
+000b3db1	        <!-- :visible (非 v-if) — C++ open 时 find_by_id 拿链接 label 挂 click +
+000b3e0a	             灌版本号. -->
+000b4036	          <!-- 检查更新 — C++ open 时 find_by_id 挂 click → Application::launch_updater
+000b4098	               (拉起同目录 GuoheView-Updater.exe --manual). -->
+000b4225	          <!-- QQ 群 — C++ open 时 find_by_id 挂 click → 复制群号到剪贴板 + toast.
+000b4287	               .link 自带 cursor:pointer (hover 手型)。 -->
+000b4500	# GuoheView 简体中文语言包 (zh-CN). 每行 key=value, UTF-8.
+000b4544	# Phase 1: 仅放验证切换的少量 key; Phase 2 全量外化 (.uix label @key + toast).
+000b45a1	# ---- 空状态 (app.uix empty_state) ----
+000b45cd	empty.title=拖入图片到这里
+000b45ef	empty.hint=支持 JPG / PNG / HEIC / AVIF / WebP / TIFF / RAW 等
+000b4631	empty.open=打开图片
+000b464a	# ---- 加载失败缺省 (app.uix error_state) ----
+000b467f	error.title=无法打开此图片
+000b46a1	error.hint=文件可能已损坏或为不受支持的格式
+000b46de	# ---- toast (C++ 端, app::i18n::tr) ----
+000b4709	toast.saved=已保存
+000b4720	# ==== 设置 (settings.uix) ====
+000b4742	# 导航 / 面板标题 (同文案复用)
+000b476c	settings.sec.general=常规设置
+000b478e	settings.sec.imgproc=图片处理
+000b47b0	settings.sec.actions=动作
+000b47cc	settings.sec.assoc=文件关联
+000b47ec	settings.sec.thumb=文件缩略图
+000b480f	settings.sec.shortcuts=快捷键
+000b4830	settings.sec.about=关于
+000b484a	# 常规
+000b4853	settings.lang=语言
+000b4868	settings.dark=深色模式
+000b4883	settings.canvas_bg=画布背景
+000b48a3	settings.opt.canvas_checker=棋盘
+000b48c6	settings.opt.canvas_solid=纯色
+000b48e7	settings.minimap=显示鸟瞰图
+000b4908	settings.group.cache=缓存
+000b4924	settings.cache_limit=缓存上限
+000b4946	settings.btn.clear=清空
+000b4960	# 图片处理
+000b496f	settings.antialias=图片抗锯齿
+000b4992	settings.group.icc=色彩管理 (ICC)
+000b49b8	settings.icc_image=使用图片 ICC profile
+000b49e4	settings.icc_monitor=使用监视器 ICC profile
+000b4a15	settings.icc_bundled=使用软件自带 ICC profile
+000b4a49	# 动作
+000b4a52	settings.wheel=鼠标滚轮
+000b4a6e	settings.opt.wheel_zoom=缩放图片
+000b4a93	settings.opt.wheel_switch=切换图片
+000b4aba	settings.wheel_ctrl_hint=按住 Ctrl 滚轮缩放
+000b4aec	settings.delete_no_prompt=删除文件不提示
+000b4b1c	# 文件关联 / 缩略图
+000b4b37	settings.assoc_hint=勾选的扩展名将关联到 GuoheView, 点"应用"写入系统
+000b4b8d	settings.btn.select_all=全选
+000b4bac	settings.btn.invert=反选
+000b4bc7	settings.btn.apply=应用
+000b4be1	settings.group.std=标准图片
+000b4c01	settings.group.modern=现代格式
+000b4c24	settings.group.raw=RAW 格式
+000b4c42	settings.group.other=其他
+000b4c5e	settings.group.design=设计 / 矢量
+000b4c84	# 快捷键动作
+000b4c96	sc.open=打开图片
+000b4cab	sc.prev=上一张
+000b4cbd	sc.next=下一张
+000b4ccf	sc.zoom_in=放大
+000b4ce1	sc.zoom_out=缩小
+000b4cf4	sc.fit=适应窗口
+000b4d08	sc.actual=实际大小
+000b4d1f	sc.rotate=向右旋转
+000b4d36	sc.delete=删除图片
+000b4d4d	sc.settings=设置
+000b4d60	sc.exit=退出软件
+000b4d75	# 关于
+000b4d7e	settings.about.version=版本号
+000b4d9f	settings.about.build=内部版本号
+000b4dc4	settings.about.check_update=检查更新
+000b4ded	settings.about.website=官网
+000b4e0b	settings.about.qq_group=QQ群
+000b4e29	settings.about.builton=基于 CORE UI 构建
+000b4e74	# ==== 主窗右键菜单 (app.uix) ====
+000b4e9d	menu.copy_image=复制图片
+000b4eba	menu.copy_file=复制文件
+000b4ed6	menu.save_as=另存为...
+000b4ef0	menu.print=打印...
+000b4f05	menu.open_location=打开图片位置
+000b4f2b	menu.image_info=图片信息
+000b4f48	menu.show_minimap=显示鸟瞰图
+000b4f6a	menu.settings=设置
+000b4f7f	menu.delete=删除
+000b4f92	menu.always_on_top=窗口置顶
+000b4fb2	menu.borderless=无边框模式
+000b4fd2	menu.exit_borderless=退出无边框
+000b4ff7	menu.open_with=打开方式
+000b5013	menu.open_with_other=选择其他应用...
+000b503e	menu.more=更多
+000b504f	menu.set_wallpaper=设为桌面背景
+000b5075	menu.exit=退出
+000b5086	menu.hide_minimap=隐藏鸟瞰图
+000b50a8	menu.reset_minimap=还原位置
+000b50ef	toast.window_pinned=窗口已置顶
+000b5113	toast.window_unpinned=已取消置顶
+000b5139	toast.nav_wrap_first=已经从第一张显示
+000b5167	toast.nav_wrap_last=已经从最后一张显示
+000b5197	toast.no_image=当前没有加载图片
+000b51bf	toast.no_image_copy=无图可复制
+000b51e3	toast.no_image_save=无图可保存
+000b5207	toast.image_info_open_failed=图片信息窗口打开失败 — 检查 image_info.uix 是否存在
+000b526a	toast.settings_open_failed=设置窗口打开失败 — 检查 settings.uix 是否存在
+000b52c3	toast.wallpaper_set=已设为桌面背景
+000b52ed	toast.wallpaper_set_failed=设置桌面背景失败
+000b5321	toast.file_copied=已复制文件
+000b5343	toast.file_copy_failed=复制文件失败 — 剪贴板被占?
+000b5382	toast.qq_copied=已复制群号
+000b53a2	toast.qq_copy_failed=复制失败 — 剪贴板被占?
+000b53d9	toast.preparing_image=正在准备图片...
+000b5405	toast.image_copy_decode_failed=复制图片失败 — 解码错误
+000b5448	toast.save_dialog_failed=保存对话框打开失败
+000b547d	toast.anim_webp_unsupported=动图暂不支持导出 WebP
+000b54b7	toast.file_assoc_applied=文件关联已应用
+000b54e6	toast.file_assoc_partial_failed=部分关联失败 — 检查权限
+000b552a	toast.thumb_provider_applied=缩略图设置已应用 — 重启资源管理器查看效果
+000b5586	toast.thumb_provider_cleared=已禁用资源管理器缩略图
+000b55c5	toast.borderless_not_impl=无边框模式暂未实现
+000b55fb	toast.print_not_impl=此图片暂不支持打印
+000b562c	toast.cache_cleared=缓存已清空
+000b5650	toast.raw_show_original=已显示原图
+000b5678	toast.raw_show_preview=已显示预览图
+000b56a2	toast.copied=已复制
+000b56b9	toast.image_copied=已复制图片
+000b56dc	toast.image_copy_failed=复制图片失败 — 剪贴板被占?
+000b571c	toast.export_failed=导出失败
+000b573d	toast.export_jpeg_failed=导出 JPEG 失败
+000b5769	toast.export_png_failed=导出 PNG 失败
+000b5793	toast.export_webp_failed=导出 WebP 失败
+000b57bf	toast.save_failed=保存失败
+000b57df	# ==== 对话框 (Win32 文件/删除对话框, C++ tr) ====
+000b581c	dialog.image_files=图片文件
+000b583c	dialog.all_files=所有文件 (*.*)
+000b5860	dialog.open_title=打开图片
+000b587f	dialog.file=文件
+000b5892	dialog.fmt_jpeg=JPEG 图片 (*.jpg)
+000b58b6	dialog.fmt_png=PNG 图片 (*.png)
+000b58d8	dialog.fmt_webp=WebP 图片 (*.webp)
+000b58fd	dialog.cancel=取消
+000b5912	dialog.delete_title=删除图片
+000b5933	dialog.delete_confirm=确定删除 "{0}" 吗？
+000b5963	dialog.delete_hint=（删除后无法恢复）
+000b5993	# ==== 窗口标题 (C++ ui_titlebar_set_title / ui_window_set_title) ====
+000b59de	window.image_info_title=图片信息
+000b71f7	<!-- width/height/x/y/centered/theme 由 C++ Application 从 Settings 喂入
+000b7244	     UiWindowConfig, .uix 不再硬编码 — 否则 lib page_api 里 .uix hints 会
+000b7299	     覆盖 C++ 的 override, 配置无法恢复. -->
+000b72d9	/* Reactive data — C++ via ui_page_set_bool sync; template :style/v-if 自动反应.
+000b73d2	 *   minimapHidden: 用户右键 "隐藏鸟瞰图" 主动隐藏 minimap. Application::do_hide/show_minimap
+000b743d	 *                  → ui_page_set_bool("minimapHidden", 0/1). canvas menu 的 "显示鸟瞰图"
+000b749f	 *                  v-if 看这个.
+000b74c6	 * 菜单 SVG 全部 inline 在模板里 — build 75 起 lib menuitem 是 widget slot,
+000b751e	 * <svg :style="..."/> 反应式跟普通 widget 一致, 不再需要 :icon 反应式 prop. */
+000b75fa	      /* borderless: 无边框模式 ON/OFF. C++ Application::enter/exit_borderless_
+000b764f	       * → ui_page_set_bool("borderless", 0/1). 控制菜单 id=17 label 文字 +
+000b76a3	       * 图标颜色 (ON 时蓝色高亮, 跟 pin 同款视觉). */
+000b7704	      /* isDark / canvasBg 都由 C++ Application::apply_full_/apply_diff_ 通过
+000b7756	       * ui_page_set_bool / ui_page_set_int 同步, 不是用户在 .uix 里直接改.
+000b77ad	       *   isDark   - 主题深浅状态 (跟随 ui_theme_set_mode). 控制 .image-host.dark
+000b780a	       *              CSS 切换, 让棋盘格在两个主题下都可见.
+000b7855	       *   canvasBg - 0=棋盘 / 1=纯色. 控制 .image-host.solid CSS 切换, 纯色
+000b78ac	       *              模式下 image_host 背景跟 .shell (var(--bg-mica)) 同色. */
+000b792e	      /* openWithApps: "打开方式"子菜单的应用列表. C++ load_path_ 按文件扩展名用
+000b7992	       * SHAssocEnumHandlers 枚举 + ui_page_set_json("openWithApps", json) 推入.
+000b79e7	       * 每项 {id:1000+i, name, icon}; icon = 已 ui_asset_register_blob 的 PNG 名. */
+000b7a5a	      /* rawIsOriginal: true = 当前显示全 demosaic 原图 (按钮 .active 高亮 + label
+000b7ab8	       *        "原图"); false = 显示相机嵌入预览 (label "预览"). C++ 据
+000b7b0e	       *        Config.raw_show_original 推 ui_page_set_bool, toggle 时翻转.
+000b7b5f	       *        (按钮显隐不走 v-if —— 见 toolbar 注释, 改 C++ ui_widget_set_visible.) */
+000b7bfb	    /* pinned ON -> Win11 accent blue; OFF -> 'currentColor' 让 svg path 走 menu
+000b7c4e	     * 默认主题色. lib build 75 :style="..." 没 reactive handler, 改用 path 级
+000b7ca6	     * :fill / :stroke 反应式 (走 shape[N].fill / shape[N].stroke). */
+000b7d36	    /* 无边框 ON 时跟 pin 同款蓝色高亮 + label 切到 "退出无边框" */
+000b7e4e	    /* 原图(active) accent 蓝, 预览走主题前景色 currentColor (自动跟亮/暗主题,
+000b7eaf	     * 跟其它工具栏图标同色). 依赖 core-ui build 128 修复 (反应式 :stroke/:fill 在
+000b7f14	     * hover/state 重渲染后保持); 该 build 前反应式色 hover 后会丢 → 图标消失 (L71). */
+000b7fd1	    /* 反应式 class 字符串. lib :class 跟静态 class 是叠加 (dynamicClasses +
+000b802a	     * classList), 这里只返附加的部分, 基础 .image-host 由模板静态 class 提供. */
+000b811e	      /* L60-B: borderless 模式让 image_host 背景透明 — 长图 / 极端 aspect 图
+000b817a	       * 在 widget 内 fit-contain 时 letterbox 区会显示棋盘格 + 浅灰 bg, 用户
+000b81d6	       * 看到 "两边背景" 不符 borderless 沉浸态. 让 letterbox 区透明显示底层
+000b82c7	  /* 所有 --* 都引用 lib 内置 token (--bg / --fg / --accent / --border /
+000b8317	   * --btn-hover / --card-bg 等), 这些 lib 在 ui_theme_set_mode 时自动
+000b8365	   * 重写 → 我们这层 alias 跟着切. --danger / --checker 不属主题, 用常量. */
+000b87ba	    flex: 1;                /* 不再用 height:100% (会变 fixedH 锁死高度,
+000b880c	                              * set_visible(0) 也不让位 — 改 flex:1 走
+000b885b	                              * 弹性, image_host / empty_state 互斥 share) */
+000b88f4	    /* 棋盘格 = 透明像素指示, 语义属图片本身, 不属外层 wrap. 放 image-host
+000b8954	     * 上, set_visible(0) 时棋盘格随之消失, empty_state 显示普通 app 背景.
+000b89ae	     * 默认 (light): 黑色 4% alpha 方格在 --bg-canvas 浅灰上, 主观感受 "经典棋盘". */
+000b8bb5	  /* dark 模式: 把方格色翻成白色 5% alpha — 黑色 4% 在深灰 --bg-canvas (≈#0F0F0F)
+000b8c1a	   * 上叠加几乎不可见 (用户实测反馈 "纯黑"), 白色 5% 才有正常棋盘感.
+000b8c78	   * isDark 反应式 C++ 端 (apply_full_/apply_diff_ 切主题时) 推过来. */
+000b8e97	  /* 纯色 — 用 .shell 同款 --bg-mica, 跟无图状态 (empty_state) 视觉一致.
+000b8ef0	   * 覆盖前两条 background (linear-gradient + 兜底 bg-canvas) — 这条 class
+000b8f46	   * 优先级跟 .image-host / .image-host.dark 同级 (单 class), 但写在后面靠
+000b8f9e	   * CSS source order 胜出. */
+000b8ff9	  /* L60-B: borderless 模式下 image_host 完全透明 — letterbox 区不显示棋盘格 /
+000b9058	   * 浅灰 bg, 直接露底层 D2D Clear. 写最后保证 CSS source order 覆盖
+000b9146	    flex-direction: column;        /* 垂直堆: image_host / empty_state 互斥, 取一个填满 */
+000b924c	  /* ---------------- nav overlay (左右切换按钮) ---------------- */
+000b9297	  /* 鼠标靠近 canvas 左/右边缘 80px 内才出现 (mouse_move 在 window.cpp
+000b92eb	   * 端做 edge detection, 用 ui_widget_set_visible 切换). 视觉风格统一
+000b933d	   * minimap (圆角 + 半透明黑底). top: calc(50% - 24px) 实现垂直居中
+000b938f	   * — 容器高度未知, 自身高 48 → 用 calc 偏 24px. */
+000b95a0	  /* ---------------- minimap (鸟瞰图) ---------------- */
+000b95de	  /* 右下角 overlay, toolbar 上方. auto show: zoom > fit_zoom 时 C++ set_visible.
+000b9636	   * 尺寸 / aspect / rotation 都由 C++ 在 update_minimap_layout_ 里动态写入,
+000b968d	   * 这里只声明骨架 + 视觉. 容器自己接 hover/cursor, 内部 image_view_plus
+000b96e7	   * 吃 mouse_down 路径推主视图 pan. viewport rect 是不参与 hit-test 的纯
+000b973e	   * 视觉 overlay. */
+000b9847	    /* flex-direction 必填 — 不写 child layout pass 不下推, ui_custom 子
+000b989a	     * widget rect 卡在 0
+000b98b7	0 (实测). */
+000b991f	  /* ---------------- 动图控制条 (悬浮胶囊, 仅动画显示) ---------------- */
+000b9979	  /* canvas_body 内绝对定位浮层, 底部居中浮在 toolbar 上方. 固定宽 + calc 居中
+000b99dc	   * (nav-overlay 的横向版); 半透明黑底白字, 跟 minimap / nav-overlay 同视觉语言.
+000b9a3f	   * 默认 visible="false", C++ start/stop_animation_ 时 set_visible 切换. */
+000b9d94	  /* ---------------- 加载浮层 (慢路径 >500ms 才显示) ---------------- */
+000b9de8	  /* canvas_body 内绝对定位居中卡片: 12 点 spinner + "加载中" 文字, 跟
+000b9e3f	   * nav-overlay / anim-bar 同视觉语言 (半透明黑底白字 + 圆角). 始终在 tree +
+000b9e9e	   * visible, 用 opacity 0/1 控显隐 (避开 lib set_visible 对 absolute 容器留
+000b9efd	0 rect + 需 relayout 的副作用, 跟 nav-overlay 一致); 初始 opacity=0 由
+000b9f4f	   * window.cpp init 设. 自旋: lib 无 CSS animation / 动态 rotate API, 改由
+000b9fa3	   * application.cpp 80ms timer 循环改 12 点 opacity 形成旋转错觉. */
+000ba132	  /* spinner 容器: 36
+000ba14b	36, 12 点 absolute 定位相对它 (widget.cpp absolute 相对
+000ba18b	   * 最近父容器). 固定尺寸给点一个稳定坐标系. */
+000ba2fd	  /* (历史规则 .canvas-body svg { width:100%; height:100% } 已删 — 当前
+000ba34f	   * .canvas-body 内 svg 仅 empty_state 的 .empty-icon, 它需要自己的
+000ba3a6	72 size, 不能被全局 100% 撑爆.) */
+000ba419	  /* 跟 image_host 同级 flex children, 互斥 set_visible 切换. 不用 absolute —
+000ba472	   * core-ui v1.5.0 的 absolute 元素不响应 width:100% / height:100% stretch
+000ba4c4	   * (实测 fit-content), 改用 flex:1 占满 canvas-body 然后内部 center. */
+000ba9a0	    justify-content: flex-end;   /* 缩放百分比靠右 */
+000ba9e1	  /* 缩放百分比 — C++ on_viewport_thunk_ 实时刷 "N%". 复用 meta-text 视觉. */
+000bae0c	  /* "打开方式"应用图标 (位图 <img>). 统一走 CSS 而非 <img width/height> 属性:
+000bae6c	   * 一处控 width/height + object-fit (保图标完整不裁) + flex-shrink:0 (防被
+000baec5	   * menuitem-row 挤扁), 比散在每个 <img> 标签整洁. (core-ui build 131 L74 起
+000baf1f	   * <img width/height> 属性也生效了, 但 object-fit/flex-shrink 仍只能 CSS.) */
+000bafc8	  /* 精确控菜单宽度 — content col 永远 100 DIP (撑满到 100, 不 fit-content).
+000bb024	   * lib build 83+ 用 CSS spec 严格语义: width 显式宽, max-width 上界 cap.
+000bb079	   * 想截短就 width 取小值; label 自带 ellipsis. */
+000bb538	          <!-- 加载失败缺省占位 — 跟 image_host / empty_state 同级三态互斥.
+000bb595	               切到打不开的图 (空文件 / 损坏 / 不支持格式) 时 window.cpp
+000bb5f0	               set_load_error 显示它 (隐 image_host), toolbar/badge/切换按钮保留,
+000bb64c	               用户可继续切到下一张. 静态 visible="false" 是 no-op, 实际由
+000bb6a7	               set_empty_state_visible 在 init + 每次成功加载时隐藏. -->
+000bbb14	          <!-- minimap: 右下角鸟瞰图. ui_custom 由 C++ 挂载在此 div 内,
+000bbb68	                            自绘缩略图 (rotation-aware) + viewport rect, 自处理
+000bbbc0	                            mouse_down/move/up 完整 drag-to-pan. -->
+000bbcea	          <!-- 左/右 edge nav overlay. window.cpp 在 on_mouse_move_thunk_ 里
+000bbd3b	                            根据 cursor x 距左/右边距是否 < 80px + 是否有图,
+000bbd95	                            动态 ui_widget_set_visible 切换. handlers.cpp 把 click
+000bbded	                            映射到 Command::Prev / Next. -->
+000bbe2d	          <!-- overlay 用 opacity 控显示 (而不是 visible). 原因:
+000bbe77	                 1. ui_widget_set_visible(0→1) 后 lib 不会自动 relayout, 容器 rect
+000bbed3	                    卡在 0
+000bbef1	0, 即使 visible=true 也画不出来; 调 relayout 又会带来其它
+000bbf39	                    副作用 (在 mouse_move 回调里 relayout 触发了一次 TrackMouseEvent
+000bbf9a	                    路径的 WM_MOUSELEAVE).
+000bbfc8	                 2. opacity=0 lib 同时关 hit-test, 等同 visible=false 的隐藏效果,
+000bc024	                    但 widget 一直保持 laid out, rect 稳定, 切换无 layout 抖动.
+000bc080	               初始 opacity=0 由 C++ 端 set_opacity 设, 不依赖 .uix 静态属性 (lib
+000bc0de	               的 .uix-attr-late-resolve timing bug 跟 visible="false" 同样存在). -->
+000bc41b	          <!-- 加载浮层: 慢路径加载 >500ms 才由 C++ set_opacity(1) 显示, 首帧落地
+000bc47e	               (preview / full / 失败) 隐藏. 12 个圆点固定摆一圈 (inline left/top,
+000bc4f5	14 半径 + 中心 18, 无 transform 依赖), application.cpp 80ms
+000bc538	               timer 循环改各点 opacity 形成旋转. 始终在 tree + visible, 初始
+000bc594	               opacity=0 由 window.cpp init 设 (跟 nav-overlay 同套路). -->
+000bca02	            <label class="loading-text">加载中</label>
+000bca4e	          <!-- 动图控制条: 悬浮胶囊, 仅动画加载时 C++ set_anim_bar_visible(true).
+000bcaaf	               上一帧 / 暂停-播放 / 下一帧 + 帧计数. 点击经 handlers.cpp 映射到
+000bccd6	              <!-- 暂停图标 (播放中显示) -->
+000bcdcc	              <!-- 播放图标 (暂停时显示) -->
+000bd1a0	        <!-- L108/L109 调试 dbg_vp 已停用 — toolbar 不再显示 viewport 坐标.
+000bd1f9	             window.cpp 的更新 + 点击复制逻辑随之失效 (find_by_id 返 null, 安全跳过),
+000bd261	             代码保留. 需要再调金字塔/缩放问题时, 取消下面两行注释即恢复:
+000bd3ac	            <!-- 老项目 oepn_img.svg, fill currentColor 主题化 -->
+000bd649	            <!-- static/icon/pr.svg (设计稿左箭头). 源 SVG 带 matrix 水平翻转, 而
+000bd6a8	                 core-ui SVG 只认 rotate, 故翻转已烤进坐标 (x'=44.15-x), 无 transform. -->
+000bdb35	            <!-- static/icon/next.svg (设计稿右箭头, 32
+000bdb74	32 框, 无 transform 直接内联). -->
+000be2a7	            <!-- 老项目 subtract.svg, 简洁 fill 横条 -->
+000be3c0	            <!-- 老项目 add.svg, 简洁 fill 加号 -->
+000be4e1	            <!-- 4 角 corner brackets — lib SVG 不支持 matrix transform, 不能直接用
+000be540	                 老项目 adaptive_window.svg, 保留简洁 brackets. -->
+000be736	            <!-- 老项目 1to1.svg ("1:1" 数字 + 圆角矩形外框), 外框 transform
+000be790	                 translate(2,4) 已 pre-bake 进 path 数据 (lib SVG 暂不支持
+000bebe5	            <!-- 老项目 顺时针旋转.svg (开口圆弧 + 末端箭头). -->
+000bf34c	        <!-- 原图/预览 切换 — 仅 RAW 相机原图 (有嵌入预览) 时显示. L-toolbar(乙): 从 center
+000bf3bf	             末尾移到 right 区 (缩放% 左侧固定槽), 避免 RAW 图显示它时撑宽 center → flex
+000bf42f	             居中后整组按钮左移 (实测 cmd_open x 387→361, 漂移 26px). 现 center 主操作组
+000bf49c	             宽度恒定、居中固定; 本按钮在 right 区随 zoom_text 靠右, 显隐 collapse 不影响
+000bf50c	             center 也不动 zoom_text (zoom_text 始终最右).
+000bf54e	             激活(原图)态走 .active accent 高亮; 点击翻转, 持久化到 Config.raw_show_original.
+000bf5bc	             显隐用 C++ ui_widget_set_visible (按钮始终在 tree, visible="false" 默认隐),
+000bf620	             不能用 v-if. id 给 divider + group 供 C++ find_by_id. -->
+000bf6e4	            <!-- static/icon/yuantu.svg (外框 + 原图 glyph). 原图(rawIsOriginal) 时 accent 蓝,
+000bf74b	                 预览时走主题色 — rect/path 级 :stroke/:fill 反应式 (同 pin 按钮). 不用 CSS color:
+000bf7c0	                 lib SVG currentColor 不跟 CSS color 的 class 切换走 (background 行, color 不行). -->
+000c13a4	    <!-- ============== 画布右键菜单 (build 73 / L17 全反应式) ==============
+000c13fc	         lib WireSubtreeMenus 看 trigger="#canvas_body" event="rclick" 自动
+000c144b	         挂在 canvas_body widget 的 rclick 路径上 (取代老的 imperative
+000c14e8	         跟 app::Command enum 一对一; lib 通过 ui_window_on_menu 回调把 id
+000c153c	         派回 Application::on_menu_item_, dispatcher.dispatch 不变.
+000c1585	         v-if="hasImage" 控制图片相关 item / separator 的可见性 — 有图时
+000c15dd	         显示完整菜单, 无图时只剩"设置 / 置顶 / 无边框 / 退出".
+000c1631	         :style="`color: ${pinColor}`" 让"窗口置顶" item ON 时蓝色高亮
+000c1682	         (text + icon + 箭头同时变蓝, lib 走 MenuItem.overrideColor 统一 textColor). -->
+000c16e4	    <!-- Canvas right-click menu (lib build 75 widget-slot; build 130 L73 字符串 id).
+000c173d	         lib WireSubtreeMenus 自动挂 #canvas_body rclick. menuitem id 用字符串 key
+000c1797	         (cmd_delete 等); on_menu_item_ 字符串 key→Command 显式映射, 不再 cast 枚举
+000c17f9	         整数值 (加/删命令不破菜单)。"打开方式"动态项保留数字串 id (1000+/999, atoi
+000c1865	         路由)。v-if="hasImage" 控制图片项可见性; 钉子 svg :style 反应式蓝/灰. -->
+000c313c	      <!-- 显示鸟瞰图 (ShowMinimap=21) — 仅当用户主动隐藏时才出现. 跟 minimap
+000c319e	           右键菜单的 "隐藏鸟瞰图" (id=20) 互为反向操作. -->
+000c3852	      <!-- AlwaysOnTop=16: 钉子 svg 两条 path 各自 :fill / :stroke 反应式取 pinColor.
+000c38b2	           pinned 时 #0078D4 (蓝), unpinned 时 'currentColor' 走 menu 默认主题色.
+000c390d	           label "窗口置顶" 文字永远默认色. -->
+000c3d96	      <!-- 打开方式: 镜像系统右键"打开方式". openWithApps 由 C++ 按文件扩展名
+000c3df9	           SHAssocEnumHandlers 枚举 + ui_page_set_json 推入. 用固定静态 id 槽
+000c3e51	           (id=1000+k) 而非 v-for —— core-ui 菜单只按静态 id 路由 click, v-for
+000c3eae	           动态项的 :id 不绑定. 静态 menuitem 的 {{}}/v-if 绑定可用.
+000c3f01	           各项 id=1000+k → on_menu_item_ 调 open_with::invoke. "选择其他应用"
+000c3f5b	           (id=999) → SHOpenWithDialog. 封顶 12 个 (推荐列表通常 ≤8).
+000c3fae	           各项 <img :src> 显示 app exe 真实图标: C++ update_open_with_ 提取
+000c4005	           HICON→PNG→ui_asset_register_blob, icon = asset 名 (ow_<ext>_<k>); 提取
+000c405e	           失败的项 Resolve 不到自动不显示. 图标尺寸走 CSS .ow-ico (统一控
+000c4f2b	    <!-- ============== 鸟瞰图右键菜单 ==============
+000c4f68	         挂在 #minimap widget rclick. 两项: 隐藏鸟瞰图 (HideMinimap=20)
+000c4fb9	         + 还原位置 (ResetMinimapPos=22, 把 minimap_offset_x/y 清零让
+000c5007	         minimap 跳回 CSS-default 右下角). "显示鸟瞰图" 反向操作放在
+000c505c	         canvas menu 里 v-if minimapHidden 控制. -->
+000c5309	        <!-- corner-arrow / home icon: 箭头指向右下角, 表示 "归位" -->
+000c7e32	x[鵩
+000c7feb	so趿
+000f27ca	覗<
+000f2a23	I獼
+000f2bf3	T蠆`
+000f2f6a	8螣
+000f4ed6	6爍
+000f5062	@筡
+000f5078	x巁
+000f51fe	嚎OK
+000f5bbe	瘚#
+000f5e94	齊C
+000f5e9d	朅ob
+000f64a3	(f_v龙
+000f666e	[豮
+000f6709	|羆b
+000f682c	.S佮
+000f7140	炗hs
+000f78cc	0B[胯
+000f7ba5	牻Ue
+000f7ddb	䘿訾
+000f8ac4	l殲
+000f8c5a	鈓7
+000f932b	抆V
+000f9470	]/吠
+000f9a08	縍gB
+000fa88d	*鿟
+000fab8e	怀A
+000fb402	b鶺
+000fb564	雍_ww
+000fc8f4	果核剥壳1
+000fc90b	果核剥壳0
+000fc968	果核剥壳1
+000fc97f	果核剥壳0
+000fcbe8	%╱c扛5
+000fce76	橠g
+000fcf9a	.g?纘
+000fd4e9	(它
+000fd553	.g?纘
+000fd9e7	H狦
+000fdfa5	果核剥壳1
+000fdfbc	果核剥壳

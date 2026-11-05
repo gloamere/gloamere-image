@@ -1,0 +1,30 @@
+External decoder distribution notices
+
+This software is based in part on the work of the Independent JPEG Group.
+
+The independently executed heif-decoder helper is dynamically linked with the
+unmodified LGPLv3 libheif 1.23.6 and libde265 1.1.3. Their original corresponding
+source archives and complete license texts are included under materials/sources
+and the respective component directories. Complete helper source, rebuild
+instructions and scripts are in materials/helper. The LGPL components can be
+rebuilt, modified, and replaced; reverse engineering for debugging modifications
+to these LGPL libraries is permitted under the applicable license terms. No
+additional restriction is imposed on the rights granted by these licenses.
+
+The viewer verifies fixed hashes before starting decoder executables. A source
+build can use modified components by changing src/modern_formats/codecs-lock.json
+before rebuilding the viewer. An independently rebuilt helper can also run from
+the command line without the viewer; see materials/helper/REBUILD.md. The runtime
+pins are ordinary source constants, with no hidden signing or activation key.
+
+The official libavif 1.4.2 avifdec Windows tool includes linked dav1d 1.5.3,
+libaom 3.14.1, libyuv commit 644251f25 (1924), libpng 1.6.58, zlib 1.3.2 and
+libjpeg-turbo 3.1.4.1. Tagged upstream dependency scripts and all these components'
+license notices are included. The Microsoft Visual C++ 2015-2022 runtime file
+vcruntime140.dll 14.44.35112 is supplied app-locally under the accompanying
+Microsoft license and redistributable-code list; no machine-wide runtime install
+is performed. The raw upstream binary archive is not part of the app payload.
+
+This inventory records source and notice provenance and is not legal advice or
+a patent clearance opinion. Included patent notices apply according to their own
+terms. The application ships no HEVC encoder and no FFmpeg executable.

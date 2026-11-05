@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.16)
+project(gloamere_heif_decoder LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+find_package(libheif CONFIG REQUIRED)
+add_executable(heif-decoder heif_decoder.cpp)
+target_link_libraries(heif-decoder PRIVATE heif)
+install(TARGETS heif-decoder RUNTIME DESTINATION bin)

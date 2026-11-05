@@ -110,6 +110,29 @@ pub fn in_use() -> u64 {
 pub fn peak() -> u64 {
     GLOBAL.peak()
 }
+
+/// Assert that the process-wide budget drains back to `before` after an operation.
+///
+/// Tests in one binary share a single global budget, so sampling it once is
+/// meaningless: a peer test's transient reservation inflates the reading and the
+/// assertion fails for a leak that does not exist. This waits for the level to come
+/// back down instead. A genuine leak never drains, so the rule still catches one —
+/// it just stops blaming an operation for another thread's live buffers.
+#[cfg(test)]
+pub fn assert_no_leak(before: u64, context: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let now = in_use();
+        if now <= before {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{context}: 预算未释放（{before} → {now} 字节）"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
 #[derive(Debug)]
 pub struct Snapshot {
     bytes: Vec<u8>,
@@ -144,8 +167,13 @@ pub struct Pixels {
     image: image::RgbaImage,
     _reservation: Reservation,
     display: OnceLock<Arc<PreparedDisplay>>,
+    /// Coarser levels built on demand for zoomed-out views. Level 0 lives in
+    /// `display`; this map is bounded so a zoom sweep cannot accumulate buffers.
+    levels: std::sync::Mutex<Vec<(u32, Arc<PreparedDisplay>)>>,
 }
 pub const DISPLAY_TILE_EDGE: u32 = 2048;
+/// At most this many downsampled levels are kept per image.
+const MAX_CACHED_LEVELS: usize = 2;
 
 #[derive(Debug)]
 pub struct DisplayTile {
@@ -159,6 +187,10 @@ pub struct DisplayTile {
 pub struct PreparedDisplay {
     pub tiles: Vec<DisplayTile>,
     pub has_alpha: bool,
+    /// Pyramid level these tiles were cut from.
+    pub level: u32,
+    /// Level pixels per base pixel: `2^-level`.
+    pub scale: f32,
     _reservation: Reservation,
 }
 impl Pixels {
@@ -168,6 +200,7 @@ impl Pixels {
             image,
             _reservation: owned,
             display: OnceLock::new(),
+            levels: std::sync::Mutex::new(Vec::new()),
         })
     }
     pub fn from_image(image: image::RgbaImage) -> Result<Self> {
@@ -188,25 +221,74 @@ impl Pixels {
         if let Some(display) = self.display.get() {
             return Ok(display);
         }
-        let reservation = self
-            ._reservation
-            .budget
-            .reserve(self.image.as_raw().len() as u64)?;
+        let built = Arc::new(self.build_display(&self.image, known_alpha, 0, 1.0, cancel)?);
+        // Concurrent preparations may race; the losing value drops its own reservation.
+        let _ = self.display.set(built);
+        Ok(self.display.get().expect("prepared display published"))
+    }
+
+    /// Tiles cut from `2^-level`, building and caching the downsampled copy on demand.
+    ///
+    /// Level 0 reuses the shared display, so a caller that never zooms out pays
+    /// nothing for this path. Coarser levels are capped by [`MAX_CACHED_LEVELS`]:
+    /// a wheel sweep across several levels must not pile up full-size buffers.
+    pub fn prepare_display_level(
+        &self,
+        level: u32,
+        cancel: &crate::Cancellation,
+    ) -> Result<Arc<PreparedDisplay>> {
+        if level == 0 {
+            return Ok(self.prepare_display_with_alpha(cancel, None)?.clone());
+        }
+        let cached = self
+            .levels
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .find(|(cached, _)| *cached == level)
+            .map(|(_, display)| display.clone());
+        if let Some(display) = cached {
+            return Ok(display);
+        }
+        cancel.check()?;
+        let down = crate::resample::downsample_rgba(&self.image, level, cancel)?;
+        let scale = 2f32.powi(-(level as i32));
+        let display = Arc::new(self.build_display(&down, None, level, scale, cancel)?);
+        let mut cache = self
+            .levels
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if cache.len() >= MAX_CACHED_LEVELS {
+            cache.remove(0);
+        }
+        cache.push((level, display.clone()));
+        Ok(display)
+    }
+
+    fn build_display(
+        &self,
+        image: &image::RgbaImage,
+        known_alpha: Option<bool>,
+        level: u32,
+        scale: f32,
+        cancel: &crate::Cancellation,
+    ) -> Result<PreparedDisplay> {
+        cancel.check()?;
+        let width = image.width();
+        let height = image.height();
+        let raw = image.as_raw();
+        let reservation = self._reservation.budget.reserve(raw.len() as u64)?;
         let mut tiles = Vec::new();
         let mut has_alpha = known_alpha.unwrap_or(false);
-        for y in (0..self.height()).step_by(DISPLAY_TILE_EDGE as usize) {
-            for x in (0..self.width()).step_by(DISPLAY_TILE_EDGE as usize) {
-                let w = DISPLAY_TILE_EDGE.min(self.width() - x);
-                let h = DISPLAY_TILE_EDGE.min(self.height() - y);
+        for y in (0..height).step_by(DISPLAY_TILE_EDGE as usize) {
+            for x in (0..width).step_by(DISPLAY_TILE_EDGE as usize) {
+                let w = DISPLAY_TILE_EDGE.min(width - x);
+                let h = DISPLAY_TILE_EDGE.min(height - y);
                 let mut colors = Vec::with_capacity((w * h) as usize);
                 for row in y..y + h {
                     cancel.check()?;
-                    let start =
-                        ((u64::from(row) * u64::from(self.width()) + u64::from(x)) * 4) as usize;
-                    for p in self.as_raw()[start..start + w as usize * 4]
-                        .as_chunks::<4>()
-                        .0
-                    {
+                    let start = ((u64::from(row) * u64::from(width) + u64::from(x)) * 4) as usize;
+                    for p in raw[start..start + w as usize * 4].as_chunks::<4>().0 {
                         if known_alpha.is_none() {
                             has_alpha |= p[3] < 255;
                         }
@@ -226,13 +308,13 @@ impl Pixels {
             }
         }
         cancel.check()?;
-        // Concurrent preparations may race; the losing value drops its own reservation.
-        let _ = self.display.set(Arc::new(PreparedDisplay {
+        Ok(PreparedDisplay {
             tiles,
             has_alpha,
+            level,
+            scale,
             _reservation: reservation,
-        }));
-        Ok(self.display.get().expect("prepared display published"))
+        })
     }
 }
 impl Deref for Pixels {
@@ -323,6 +405,21 @@ mod tests {
         assert_eq!(undo.dimensions(), (4, 3));
         drop(undo);
         assert_eq!(budget.in_use(), 0);
+    }
+    #[test]
+    fn leak_assertion_waits_for_a_peer_thread_to_release_its_reservation() {
+        // This is the situation the helper exists for: another thread holds budget
+        // briefly, so a single sample would look like a leak of our own operation.
+        let before = in_use();
+        let held = reserve(4096).expect("reserve");
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(held);
+        });
+        // Returns only once the peer dropped its reservation, never early.
+        assert_no_leak(before, "peer release");
+        assert!(in_use() <= before);
+        handle.join().expect("peer thread");
     }
     #[test]
     fn concurrent_reservations_cannot_overbook_and_failed_resize_preserves_accounting() {

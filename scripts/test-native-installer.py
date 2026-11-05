@@ -21,6 +21,8 @@ spec.loader.exec_module(build)
 MAIN = (ROOT / "installer/light-image-tool.iss").read_text("utf-8")
 RECOVERY = (ROOT / "installer/recovery.iss").read_text("utf-8")
 NATIVE = (ROOT / "src/updater/installer_native.rs").read_text("utf-8")
+STORAGE = (ROOT / "src/updater/storage.rs").read_text("utf-8")
+PUBLICATION = (ROOT / "src/updater/private_publish.rs").read_text("utf-8")
 
 
 def routine(source, name):
@@ -186,7 +188,23 @@ class PrivatePathContracts(unittest.TestCase):
             code = routine(RECOVERY, name)
             self.assertNotIn("NativeCreateDirectory", code)
             self.assertNotIn("NativeCreateSecureFile", code)
-            self.assertIn("$20081, 3, 0, 3,", code)  # read-only, no DELETE sharing, OPEN_EXISTING
+        for name in ("PinNativeAncestors", "EnsureNativeProductDirectory", "PinExistingNativeLock"):
+            code = routine(RECOVERY, name)
+            calls = re.findall(r"CreateFileW\(Path,\s*\$([0-9A-F]+),\s*(\d+),\s*0,\s*(\d+),\s*\$([0-9A-F]+),\s*0\)", code)
+            self.assertTrue(calls, name)
+            for access, sharing, creation, flags in calls:
+                # Existing objects are opened without data-write/delete rights;
+                # every leaf pin denies deletion, directory pins also deny writers.
+                self.assertEqual(int(access, 16), 0x20081, name)
+                self.assertEqual(int(creation), 3, name)  # OPEN_EXISTING
+                self.assertEqual(int(sharing) & 4, 0, name)  # no FILE_SHARE_DELETE
+                self.assertEqual(int(flags, 16) & 0x00200000, 0x00200000, name)
+                if name == "PinExistingNativeLock":
+                    self.assertEqual(int(sharing), 3, name)  # lock I/O retains READ/WRITE sharing
+                else:
+                    self.assertEqual(int(sharing), 1, name)  # FILE_SHARE_READ only
+                    self.assertEqual(int(sharing) & 2, 0, name)  # no FILE_SHARE_WRITE
+                    self.assertEqual(int(flags, 16) & 0x02000000, 0x02000000, name)
 
     def test_pointer_abi_gate_precedes_first_native_identity_call(self):
         code = routine(RECOVERY, "InitializeNativeSecurity")
@@ -394,9 +412,31 @@ class NativeInstallerContracts(unittest.TestCase):
             self.assertIn('DestDir: "{app}\\runtime"', text)
             self.assertNotIn("restartreplace", text)
         self.assertIn('DestName: "gloamere-image-recovery.exe"; Flags: dontcopy', MAIN)
-        self.assertIn("if self.journal.bootstrap", NATIVE)
-        self.assertIn("MOVEFILE_WRITE_THROUGH", NATIVE)
-        self.assertNotIn("MOVEFILE_DELAY_UNTIL_REBOOT", NATIVE)
+        begin = NATIVE.split("    fn begin(&mut self)", 1)[1].split("    fn pending_health", 1)[0]
+        self.assertIn("if self.journal.bootstrap", begin)
+        self.assertRegex(begin, r'copy_durable\(\s*&self\.directory\.join\("recovery-helper\.exe"\),\s*&root,\s*id,\s*root\.exists\(\),\s*\)\?;')
+        copy = NATIVE.split("fn copy_durable(", 1)[1].split("\nfn active(", 1)[0]
+        self.assertLess(copy.index("let _parent_pins ="), copy.index("platform::private_tempfile(parent)?"))
+        self.assertLess(copy.index("temp.as_file().sync_all()?"), copy.index("storage::persist_replace(temp, destination)?"))
+        self.assertIn("storage::persist_new(temp, destination)?", copy)
+        self.assertIn("storage::sync_directory(parent)?", copy)
+        self.assertIn("FileIdentity::read(destination)? != *identity", copy)
+        self.assertRegex(STORAGE, r'pub fn persist_replace\([^\n]+\) -> Result<\(\)>\s*\{\s*persist\(temp, path, true\)')
+        self.assertRegex(STORAGE, r'pub fn persist_new\([^\n]+\) -> Result<\(\)>\s*\{\s*persist\(temp, path, false\)')
+        self.assertRegex(STORAGE, r'#\[cfg\(windows\)\]\s*\{\s*super::private_publish::rename_same_directory\(temp.as_file\(\), temp.path\(\), path, replace\)\?;')
+        publication = PUBLICATION.split("pub(super) fn rename_same_directory(", 1)[1].split("#[cfg(test)]", 1)[0]
+        self.assertIn("source.parent() != destination.parent()", publication)
+        self.assertIn("checked.components().count() != 1", publication)
+        self.assertRegex(publication, r'ReOpenFile\(\s*file.as_raw_handle\(\),\s*GENERIC_WRITE \| DELETE \| READ_CONTROL \| FILE_READ_ATTRIBUTES,\s*FILE_SHARE_READ \| FILE_SHARE_WRITE \| FILE_SHARE_DELETE,\s*FILE_FLAG_WRITE_THROUGH,\s*\)')
+        self.assertIn("(*information).RootDirectory = ptr::null_mut();", publication)
+        self.assertIn("(*information).Anonymous.ReplaceIfExists = replace;", publication)
+        self.assertRegex(publication, r'NtSetInformationFile\(\s*publication.as_raw_handle\(\),\s*&mut status,\s*information.cast\(\),\s*buffer_bytes,\s*FileRenameInformation,\s*\)')
+        self.assertEqual(publication.count("publication.sync_all()?;"), 2)
+        rename = publication.index("NtSetInformationFile(")
+        self.assertLess(publication.index("publication.sync_all()?;"), rename)
+        self.assertGreater(publication.rindex("publication.sync_all()?;"), rename)
+        self.assertIn("if completion != 0", publication)
+        self.assertNotIn("MOVEFILE_DELAY_UNTIL_REBOOT", NATIVE + STORAGE + PUBLICATION)
 
     def test_plan_is_generated_from_exact_payload_identity(self):
         with tempfile.TemporaryDirectory(prefix="gloamere-plan-fixture-") as temp:

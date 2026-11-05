@@ -180,7 +180,7 @@ fn extreme_aspect_ratio_resize_is_rejected_before_float_intermediate() {
 }
 
 #[test]
-fn animated_png_is_rejected_instead_of_silently_showing_first_frame() {
+fn animated_png_retains_playback_instead_of_silently_becoming_static() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("animated.png");
     let mut bytes = Vec::new();
@@ -197,11 +197,14 @@ fn animated_png_is_rejected_instead_of_silently_showing_first_frame() {
         .unwrap();
     writer.finish().unwrap();
     fs::write(&path, bytes).unwrap();
-    let error = pipeline::load(&path, &Cancellation::default())
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(error.contains("APNG"));
+    let loaded = pipeline::load(&path, &Cancellation::default()).unwrap();
+    assert_eq!(loaded.format, image::ImageFormat::Png);
+    assert_eq!(loaded.pixels.dimensions(), (2, 1));
+    assert_eq!(loaded.pixels.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    assert_eq!(
+        loaded.animation.unwrap().loops,
+        light_image_tool::animation::LoopPolicy::Infinite
+    );
 }
 
 #[test]

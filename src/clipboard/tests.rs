@@ -368,6 +368,83 @@ fn bitmap_and_icon_paths_accept_text_and_single_file_drop_only() {
 }
 
 #[test]
+fn apng_and_tiff_paths_accept_text_and_single_file_drop_only() {
+    for expected in [
+        "C:\\动画\\frame.ApNg",
+        "D:\\扫描\\page.TiF",
+        "D:\\扫描\\pages.TIFF",
+    ] {
+        assert_eq!(local_path(expected).unwrap(), PathBuf::from(expected));
+        let text = encode_text(expected).unwrap();
+        assert_eq!(
+            local_path(&decode_unicode_text(&text).unwrap()).unwrap(),
+            PathBuf::from(expected)
+        );
+        let mut drop = vec![0; 20];
+        put(&mut drop, 0, 20);
+        put(&mut drop, 16, 1);
+        drop.extend_from_slice(&text);
+        drop.extend_from_slice(&[0, 0]);
+        assert_eq!(decode_hdrop(&drop).unwrap(), PathBuf::from(expected));
+
+        let mut multiple = drop;
+        multiple.truncate(multiple.len() - 2);
+        multiple.extend_from_slice(&encode_text("C:\\second.tiff").unwrap());
+        multiple.extend_from_slice(&[0, 0]);
+        assert!(decode_hdrop(&multiple).is_err());
+    }
+    for bad in [
+        "https://site/image.apng",
+        "\\\\host\\share\\pages.tiff",
+        "C:\\NUL.tif",
+        "C:\\pages.tiff:stream",
+        "C:\\frame.apng.exe",
+        "C:\\image.raw",
+    ] {
+        assert!(local_path(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn all_supported_image_and_raw_preview_paths_keep_local_single_file_contract() {
+    for extension in [
+        "jpg", "jpeg", "png", "apng", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif", "heic",
+        "heif", "dng", "nef", "arw", "cr2",
+    ] {
+        for spelling in [extension.to_owned(), extension.to_ascii_uppercase()] {
+            let expected = format!("C:\\图片\\预览.final.{spelling}");
+            let text = encode_text(&expected).unwrap();
+            assert_eq!(
+                local_path(&decode_unicode_text(&text).unwrap()).unwrap(),
+                PathBuf::from(&expected)
+            );
+            let mut drop = vec![0; 20];
+            put(&mut drop, 0, 20);
+            put(&mut drop, 16, 1);
+            drop.extend_from_slice(&text);
+            drop.extend_from_slice(&[0, 0]);
+            assert_eq!(decode_hdrop(&drop).unwrap(), PathBuf::from(&expected));
+            drop.truncate(drop.len() - 2);
+            drop.extend_from_slice(&encode_text("C:\\second.png").unwrap());
+            drop.extend_from_slice(&[0, 0]);
+            assert!(decode_hdrop(&drop).is_err(), "{extension}");
+        }
+        for bad in [
+            format!("https://site/image.{extension}"),
+            format!("\\\\host\\share\\image.{extension}"),
+            format!("C:\\NUL.{extension}"),
+            format!("C:\\image.{extension}:stream"),
+            format!("C:\\image.{extension}.exe"),
+        ] {
+            assert!(local_path(&bad).is_err(), "{bad}");
+        }
+    }
+    for unsupported in ["raw", "cr3", "raf"] {
+        assert!(local_path(&format!("C:\\image.{unsupported}")).is_err());
+    }
+}
+
+#[test]
 fn unicode_text_requires_terminator_valid_pairs_and_bounded_size() {
     let expected = "C:\\图片\\🌙.png";
     assert_eq!(

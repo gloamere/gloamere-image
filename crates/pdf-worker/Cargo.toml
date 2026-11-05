@@ -1,0 +1,9 @@
+[package]
+name = "gloamere-pdf-worker"
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+description = "Out-of-process PDF page rasteriser for gloamere-image"
+
+[dependencies]

@@ -1,0 +1,9 @@
+[package]
+name = "gloamere-ui-probe"
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+description = "Headless command protocol for driving the gloamere-image UI in tests"
+
+[dependencies]

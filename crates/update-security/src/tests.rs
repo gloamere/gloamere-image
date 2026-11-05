@@ -1316,7 +1316,7 @@ fn authenticated_fixture_harness_rejects_arbitrary_paths_and_oversize() {
 fn public_bootstrap_manifest(root: &[u8], profile: &str) -> Vec<u8> {
     let root_value: Value = serde_json::from_slice(root).unwrap();
     serde_json::to_vec(&json!({"schema":1,"product":"gloamere-image",
-        "platform":"windows-x64","channel":"stable","repository_origin":"https://175.24.190.175",
+        "platform":"windows-x64","channel":"stable","repository_origin":"https://image.gloamere.cn",
         "publisher_policy":"tuf-authenticated-unsigned","key_profile":profile,
         "root_version":root_value["signed"]["version"],"root_length":root.len(),
         "root_sha256":hex::encode(Sha256::digest(root))}))
@@ -1330,7 +1330,7 @@ fn public_bootstrap_accepts_both_profiles_but_never_enables_current_build() {
     let mut f = Fixture::new();
     let minimal = f.root_bytes();
     let config = validate_bootstrap(&minimal, "four-role-1-of-1").unwrap();
-    assert_eq!(config.origin(), "https://175.24.190.175");
+    assert_eq!(config.origin(), "https://image.gloamere.cn");
     assert_eq!(config.platform(), "windows-x64");
     assert_eq!(config.channel(), "stable");
     assert_eq!(

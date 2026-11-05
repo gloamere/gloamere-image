@@ -12,6 +12,10 @@ INTEGRATION = (ROOT / "src/updater/integration.rs").read_text("utf-8")
 RECOVERY = (ROOT / "installer/recovery.iss").read_text("utf-8")
 REGISTRY_PATH = ROOT / "installer/registry-values.iss"
 REGISTRY = REGISTRY_PATH.read_text("utf-8") if REGISTRY_PATH.exists() else ""
+CURRENT_EXTENSIONS = (
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".ico", ".apng", ".tif", ".tiff",
+    ".avif", ".heic", ".heif", ".dng", ".nef", ".arw", ".cr2",
+)
 
 
 def routine(source, name):
@@ -58,11 +62,11 @@ class DefaultAppsInstallerContracts(unittest.TestCase):
         )
         self.assertEqual(
             claims,
-            [(ext, "LightImageTool.Image") for ext in (".jpg", ".jpeg", ".png", ".gif", ".webp")],
+            [(ext, "LightImageTool.Image") for ext in CURRENT_EXTENSIONS],
         )
-        self.assertEqual(code.count("AddDefaultAppValue(Values,"), 16)
-        self.assertIn("if Profile = dapV05 then begin\n    AddDefaultAppValue(Values, Capabilities", code)
-        self.assertIn("PopulateDefaultAppProfile(Values, dapV05);", routine(DEFAULTS, "PopulateDefaultAppValues"))
+        self.assertEqual(code.count("AddDefaultAppValue(Values,"), 28)
+        self.assertIn("if (Profile = dapV05) or (Profile = dapV07) then begin\n    AddDefaultAppValue(Values, Capabilities", code)
+        self.assertIn("PopulateDefaultAppProfile(Values, dapV07);", routine(DEFAULTS, "PopulateDefaultAppValues"))
         self.assertNotIn("UrlAssociations", code)
         self.assertNotIn("MimeAssociations", code)
         self.assertIn("'ApplicationName', LabelName", code)
@@ -143,17 +147,17 @@ class DefaultAppsInstallerContracts(unittest.TestCase):
         self.assertIn("if WizardIsTaskSelected('explorer') then begin", install)
         self.assertIn("AddDefaultAppValue(DefaultAppWrites,", install)
         self.assertIn("RecordProductDeletion(", install)
-        for ext in (".jpg", ".jpeg", ".png", ".gif", ".webp"):
+        for ext in CURRENT_EXTENSIONS:
             self.assertIn(f"InstallMenu('{ext}');", routine(MENUS, "InstallMenus"))
             self.assertIn(f"RemoveOwnedMenu('{ext}');", MAIN)
 
     def test_all_menu_formats_share_preflight_snapshot_and_recovery(self):
-        for ext in (".jpg", ".jpeg", ".png", ".gif", ".webp"):
+        for ext in CURRENT_EXTENSIONS:
             for name in ("PrepareToInstall", "CurStepChanged"):
                 self.assertIn(f"not MenuSafe('{ext}')", routine(MAIN, name))
             self.assertIn('"' + ext + '"', INTEGRATION)
         self.assertIn("fn menu_key", INTEGRATION)
-        self.assertIn("for ext in EXTENSIONS", INTEGRATION)
+        self.assertIn("for ext in profile.extensions()", INTEGRATION)
         self.assertIn("fn verify_before", INTEGRATION)
 
     def test_predecessor_menu_profiles_never_claim_new_formats(self):
@@ -163,10 +167,10 @@ class DefaultAppsInstallerContracts(unittest.TestCase):
 
     def test_v04_candidate_values_remain_an_exact_accepted_profile(self):
         match = routine(DEFAULTS, "DefaultAppProfileMatches")
-        self.assertIn("if (Profile <> dapV05) and not LegacyInstallationOwned then Exit;", match)
+        self.assertIn("if (Profile <> dapV05) and (Profile <> dapV07) and not LegacyInstallationOwned then Exit;", match)
         self.assertIn("PopulateDefaultAppProfile(Values, Profile)", match)
         safe = routine(DEFAULTS, "DefaultAppsSafe")
-        for profile in ("dapLegacy", "dapV04", "dapV05"):
+        for profile in ("dapLegacy", "dapV04", "dapV05", "dapV07"):
             self.assertIn(f"DefaultAppProfileMatches({profile})", safe)
         profile = routine(DEFAULTS, "PopulateDefaultAppProfile")
         self.assertIn("Description := 'Local JPEG and PNG image viewer and editor.';", profile)
@@ -208,6 +212,19 @@ class DefaultAppsInstallerContracts(unittest.TestCase):
         self.assertNotIn("RegisteredApplications", specific)
         self.assertTrue(all("DefaultAppRoot" in line or "DefaultAppProgIdKey" in line
                             for line in specific.splitlines() if "RegDeleteKeyIfEmpty(" in line))
+
+    def test_native_and_inno_profiles_share_exact_extensions_and_frozen_legacy(self):
+        current = re.search(r"const EXTENSIONS: \[&str; 17\] = \[(.*?)\];", INTEGRATION, re.S)
+        legacy = re.search(r"const LEGACY_EXTENSIONS: \[&str; 5\] = \[(.*?)\];", INTEGRATION, re.S)
+        self.assertIsNotNone(current)
+        self.assertIsNotNone(legacy)
+        self.assertEqual(tuple(re.findall(r'"([^\"]+)"', current[1])), CURRENT_EXTENSIONS)
+        self.assertEqual(tuple(re.findall(r'"([^\"]+)"', legacy[1])), CURRENT_EXTENSIONS[:5])
+        self.assertNotIn(".cr3", CURRENT_EXTENSIONS)
+        self.assertNotIn(".raw", CURRENT_EXTENSIONS)
+        profile = routine(DEFAULTS, "PopulateDefaultAppProfile")
+        self.assertIn("Description := 'Local JPEG, PNG, GIF and WebP viewer with static-copy editing.';", profile)
+        self.assertIn("ImageLabel := ' JPEG / PNG / GIF / WebP image';", profile)
 
 
 

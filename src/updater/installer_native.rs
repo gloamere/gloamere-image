@@ -586,7 +586,7 @@ impl Transaction {
         let retention_link = Some(retention::Link {
             previous_terminal: active(state, installation)?.map(|old| old.journal.transaction),
         });
-        let (version, bootstrap, old) = previous_payload(installation, state)?;
+        let (version, mut bootstrap, old) = previous_payload(installation, state)?;
         if installation.exists() {
             platform::verify_current_user_path(installation)?;
         } else {
@@ -705,6 +705,19 @@ impl Transaction {
         storage::atomic_bytes(&directory.join("PRODUCT-OWNER.txt"), PRODUCT_ID.as_bytes())?;
         let snapshot =
             integration::Snapshot::capture(installation, &directory, explorer, &plan.version)?;
+        let snapshot = if let Some(legacy) = snapshot.launcher_bridge_snapshot()? {
+            // The old stable entry can only read the historical five-extension
+            // shape. Keep it until its replacement has been durably published.
+            bootstrap = true;
+            files
+                .iter_mut()
+                .find(|file| file.path == LAUNCHER)
+                .ok_or_else(|| refused("Missing stable-launcher bridge record"))?
+                .after = Some(helper_id.clone());
+            legacy
+        } else {
+            snapshot
+        };
         let mut pins = platform::pin_directories(&directory)?;
         let mut existing = installation;
         while !existing.exists() {
@@ -835,6 +848,12 @@ impl Transaction {
                 root.exists(),
             )?;
             faultpoint()?;
+            self.journal.integration = self
+                .journal
+                .integration
+                .promote_after_launcher(&self.directory)?;
+            self.persist()?;
+            faultpoint()?;
         }
         self._directory_pins
             .extend(platform::pin_directories(&self.journal.installation)?);
@@ -956,6 +975,13 @@ impl Transaction {
             .integration
             .restore(&self.journal.installation, &self.directory)?;
         faultpoint()?;
+        if self.journal.bootstrap {
+            // Never put an old launcher in front of a modern-only integration
+            // journal, including a crash after the root replacement succeeds.
+            self.journal.integration = self.journal.integration.downgrade_after_restore()?;
+            self.persist()?;
+            faultpoint()?;
+        }
         if let Some(root) = self.journal.files.iter().find(|f| f.path == LAUNCHER) {
             self.restore_file(root)?;
         }
@@ -2085,7 +2111,7 @@ mod tests {
     }
     #[test]
     fn injected_disk_full_or_power_interruption_recovers_or_leaves_original_untouched() {
-        for checkpoint in 0..18 {
+        for checkpoint in 0..24 {
             let f = Fixture::new();
             FAIL_AFTER.with(|n| n.set(Some(checkpoint)));
             let result = Transaction::prepare(
@@ -2125,6 +2151,98 @@ mod tests {
         t.rollback("resume").unwrap();
         f.old_intact();
         assert_eq!(t.journal.phase, Phase::RolledBack);
+    }
+    #[test]
+    fn launcher_bridge_reopens_before_swap_after_swap_and_after_profile_persist() {
+        for checkpoint in 0..3 {
+            let f = Fixture::new();
+            let mut transaction = f.prepare();
+            FAIL_AFTER.with(|remaining| remaining.set(Some(checkpoint)));
+            assert!(transaction.begin().is_err());
+            FAIL_AFTER.with(|remaining| remaining.set(None));
+            assert_eq!(transaction.journal.phase, Phase::Installing);
+            assert_eq!(
+                fs::read(f.installation.join(LAUNCHER)).unwrap(),
+                if checkpoint == 0 {
+                    b"old v06 UI".as_slice()
+                } else {
+                    b"new stable launcher".as_slice()
+                }
+            );
+            drop(transaction);
+            let mut reopened = active(&f.state, &f.installation).unwrap().unwrap();
+            reopened
+                .rollback("interrupted stable-launcher/profile bridge")
+                .unwrap();
+            f.old_intact();
+            assert_eq!(reopened.journal.phase, Phase::RolledBack);
+        }
+    }
+
+    #[test]
+    fn rollback_reopens_after_downgrade_before_and_after_old_launcher_restore() {
+        for after_root_restore in [false, true] {
+            let f = Fixture::new();
+            let mut transaction = f.prepare();
+            transaction.begin().unwrap();
+            f.installed();
+            transaction.pending_health().unwrap();
+            let payload_count = transaction
+                .journal
+                .files
+                .iter()
+                .filter(|file| file.path != LAUNCHER)
+                .count();
+            FAIL_AFTER.with(|remaining| {
+                remaining.set(Some(payload_count + 1 + usize::from(after_root_restore)))
+            });
+            assert!(
+                transaction
+                    .rollback("interrupted profile downgrade")
+                    .is_err()
+            );
+            FAIL_AFTER.with(|remaining| remaining.set(None));
+            assert_eq!(
+                fs::read(f.installation.join(LAUNCHER)).unwrap(),
+                if after_root_restore {
+                    b"old v06 UI".as_slice()
+                } else {
+                    b"new stable launcher".as_slice()
+                }
+            );
+            drop(transaction);
+            let mut reopened = active(&f.state, &f.installation).unwrap().unwrap();
+            reopened.rollback("resume after profile downgrade").unwrap();
+            f.old_intact();
+            assert_eq!(reopened.journal.phase, Phase::RolledBack);
+        }
+    }
+
+    #[test]
+    fn codec_payload_is_legacy_readable_and_removed_on_bridge_rollback() {
+        let mut f = Fixture::new();
+        let relative = "third-party-notices/codecs/runtime/heif.dll";
+        let bytes = b"bounded codec fixture";
+        let identity_path = f.helper.with_file_name("codec-identity");
+        fs::write(&identity_path, bytes).unwrap();
+        let identity = FileIdentity::read(&identity_path).unwrap();
+        f.plan.files.push(PlanFile {
+            path: relative.into(),
+            length: identity.length,
+            sha256: identity.sha256,
+        });
+        let mut transaction = f.prepare();
+        transaction.begin().unwrap();
+        f.installed();
+        let codec = f.installation.join(relative);
+        fs::create_dir_all(codec.parent().unwrap()).unwrap();
+        fs::write(&codec, bytes).unwrap();
+        transaction.pending_health().unwrap();
+        transaction
+            .rollback("codec candidate failed health")
+            .unwrap();
+        assert!(!codec.exists());
+        f.old_intact();
     }
     #[test]
     fn bootstrap_root_is_restored_last_across_interruption() {

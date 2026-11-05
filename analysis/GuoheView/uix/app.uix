@@ -1,0 +1,846 @@
+<window title="GuoheView"
+        min-width="720" min-height="480"
+        resizable="true"
+        frameless="true"/>
+<!-- width/height/x/y/centered/theme 由 C++ Application 从 Settings 喂入
+     UiWindowConfig, .uix 不再硬编码 — 否则 lib page_api 里 .uix hints 会
+     覆盖 C++ 的 override, 配置无法恢复. -->
+
+<script>
+/* Reactive data — C++ via ui_page_set_bool sync; template :style/v-if 自动反应.
+ *
+ *   pinned:        AlwaysOnTop state. toggle_always_on_top → ui_page_set_bool("pinned",on)
+ *   hasImage:      image loaded. load_path_ / clear_image sync.
+ *   minimapHidden: 用户右键 "隐藏鸟瞰图" 主动隐藏 minimap. Application::do_hide/show_minimap
+ *                  → ui_page_set_bool("minimapHidden", 0/1). canvas menu 的 "显示鸟瞰图"
+ *                  v-if 看这个.
+ *
+ * 菜单 SVG 全部 inline 在模板里 — build 75 起 lib menuitem 是 widget slot,
+ * <svg :style="..."/> 反应式跟普通 widget 一致, 不再需要 :icon 反应式 prop. */
+export default {
+  data() {
+    return {
+      pinned:        false,
+      hasImage:      false,
+      minimapHidden: false,
+      /* borderless: 无边框模式 ON/OFF. C++ Application::enter/exit_borderless_
+       * → ui_page_set_bool("borderless", 0/1). 控制菜单 id=17 label 文字 +
+       * 图标颜色 (ON 时蓝色高亮, 跟 pin 同款视觉). */
+      borderless:    false,
+      /* isDark / canvasBg 都由 C++ Application::apply_full_/apply_diff_ 通过
+       * ui_page_set_bool / ui_page_set_int 同步, 不是用户在 .uix 里直接改.
+       *   isDark   - 主题深浅状态 (跟随 ui_theme_set_mode). 控制 .image-host.dark
+       *              CSS 切换, 让棋盘格在两个主题下都可见.
+       *   canvasBg - 0=棋盘 / 1=纯色. 控制 .image-host.solid CSS 切换, 纯色
+       *              模式下 image_host 背景跟 .shell (var(--bg-mica)) 同色. */
+      isDark:   false,
+      canvasBg: 0,
+      /* openWithApps: "打开方式"子菜单的应用列表. C++ load_path_ 按文件扩展名用
+       * SHAssocEnumHandlers 枚举 + ui_page_set_json("openWithApps", json) 推入.
+       * 每项 {id:1000+i, name, icon}; icon = 已 ui_asset_register_blob 的 PNG 名. */
+      openWithApps: [],
+      /* rawIsOriginal: true = 当前显示全 demosaic 原图 (按钮 .active 高亮 + label
+       *        "原图"); false = 显示相机嵌入预览 (label "预览"). C++ 据
+       *        Config.raw_show_original 推 ui_page_set_bool, toggle 时翻转.
+       *        (按钮显隐不走 v-if —— 见 toolbar 注释, 改 C++ ui_widget_set_visible.) */
+      rawIsOriginal: true,
+    };
+  },
+  computed: {
+    /* pinned ON -> Win11 accent blue; OFF -> 'currentColor' 让 svg path 走 menu
+     * 默认主题色. lib build 75 :style="..." 没 reactive handler, 改用 path 级
+     * :fill / :stroke 反应式 (走 shape[N].fill / shape[N].stroke). */
+    pinColor() { return this.pinned ? '#0078D4' : 'currentColor'; },
+    /* 无边框 ON 时跟 pin 同款蓝色高亮 + label 切到 "退出无边框" */
+    borderlessColor() { return this.borderless ? '#0078D4' : 'currentColor'; },
+    borderlessLabel() { return this.borderless ? this.$t('menu.exit_borderless') : this.$t('menu.borderless'); },
+    /* 原图(active) accent 蓝, 预览走主题前景色 currentColor (自动跟亮/暗主题,
+     * 跟其它工具栏图标同色). 依赖 core-ui build 128 修复 (反应式 :stroke/:fill 在
+     * hover/state 重渲染后保持); 该 build 前反应式色 hover 后会丢 → 图标消失 (L71). */
+    rawViewColor() { return this.rawIsOriginal ? '#0078D4' : 'currentColor'; },
+    /* 反应式 class 字符串. lib :class 跟静态 class 是叠加 (dynamicClasses +
+     * classList), 这里只返附加的部分, 基础 .image-host 由模板静态 class 提供. */
+    imageHostExtraClass() {
+      let s = '';
+      if (this.isDark) s += 'dark';
+      if (this.canvasBg === 1) s += (s ? ' ' : '') + 'solid';
+      /* L60-B: borderless 模式让 image_host 背景透明 — 长图 / 极端 aspect 图
+       * 在 widget 内 fit-contain 时 letterbox 区会显示棋盘格 + 浅灰 bg, 用户
+       * 看到 "两边背景" 不符 borderless 沉浸态. 让 letterbox 区透明显示底层
+       * (lib D2D Clear color). */
+      if (this.borderless) s += (s ? ' ' : '') + 'borderless';
+      return s;
+    }
+  }
+}
+</script>
+
+<style>
+  /* 所有 --* 都引用 lib 内置 token (--bg / --fg / --accent / --border /
+   * --btn-hover / --card-bg 等), 这些 lib 在 ui_theme_set_mode 时自动
+   * 重写 → 我们这层 alias 跟着切. --danger / --checker 不属主题, 用常量. */
+  :root {
+    --bg-mica:       var(--bg);
+    --bg-layer:      var(--bg-2);
+    --bg-canvas:     var(--bg-3);
+    --bg-overlay:    var(--card-bg);
+    --fg-primary:    var(--fg);
+    --fg-secondary:  var(--fg-2);
+    --fg-tertiary:   var(--fg-3);
+    --stroke-control: var(--border-subtle);
+    --stroke-divider: var(--border-subtle);
+    --fill-hover:    var(--btn-hover);
+    --fill-pressed:  var(--btn-press);
+    --danger:        #c42b1c;
+    --checker:       rgba(0, 0, 0, 0.04);
+  }
+
+  /* ---------------- shell ---------------- */
+  .shell {
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    gap: 0;
+    background: var(--bg-mica);
+    color: var(--fg-primary);
+    font-size: 13px;
+  }
+
+  /* ---------------- body (canvas + sidebar) ---------------- */
+  .body {
+    flex: 1;
+    min-height: 0;
+    flex-direction: row;
+  }
+
+  /* ---------------- canvas ---------------- */
+  .canvas-wrap {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    flex-direction: column;
+  }
+  .image-host {
+    flex: 1;                /* 不再用 height:100% (会变 fixedH 锁死高度,
+                              * set_visible(0) 也不让位 — 改 flex:1 走
+                              * 弹性, image_host / empty_state 互斥 share) */
+    width: 100%;
+    align-items: center;
+    justify-content: center;
+    /* 棋盘格 = 透明像素指示, 语义属图片本身, 不属外层 wrap. 放 image-host
+     * 上, set_visible(0) 时棋盘格随之消失, empty_state 显示普通 app 背景.
+     * 默认 (light): 黑色 4% alpha 方格在 --bg-canvas 浅灰上, 主观感受 "经典棋盘". */
+    background:
+      linear-gradient(45deg,  rgba(0,0,0,0.04) 25%, transparent 25%),
+      linear-gradient(-45deg, rgba(0,0,0,0.04) 25%, transparent 25%),
+      linear-gradient(45deg,  transparent 75%, rgba(0,0,0,0.04) 75%),
+      linear-gradient(-45deg, transparent 75%, rgba(0,0,0,0.04) 75%),
+      var(--bg-canvas);
+    background-size: 20px 20px;
+    background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+  }
+  /* dark 模式: 把方格色翻成白色 5% alpha — 黑色 4% 在深灰 --bg-canvas (≈#0F0F0F)
+   * 上叠加几乎不可见 (用户实测反馈 "纯黑"), 白色 5% 才有正常棋盘感.
+   * isDark 反应式 C++ 端 (apply_full_/apply_diff_ 切主题时) 推过来. */
+  .image-host.dark {
+    background:
+      linear-gradient(45deg,  rgba(255,255,255,0.05) 25%, transparent 25%),
+      linear-gradient(-45deg, rgba(255,255,255,0.05) 25%, transparent 25%),
+      linear-gradient(45deg,  transparent 75%, rgba(255,255,255,0.05) 75%),
+      linear-gradient(-45deg, transparent 75%, rgba(255,255,255,0.05) 75%),
+      var(--bg-canvas);
+    background-size: 20px 20px;
+    background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+  }
+  /* 纯色 — 用 .shell 同款 --bg-mica, 跟无图状态 (empty_state) 视觉一致.
+   * 覆盖前两条 background (linear-gradient + 兜底 bg-canvas) — 这条 class
+   * 优先级跟 .image-host / .image-host.dark 同级 (单 class), 但写在后面靠
+   * CSS source order 胜出. */
+  .image-host.solid {
+    background: var(--bg-mica);
+  }
+  /* L60-B: borderless 模式下 image_host 完全透明 — letterbox 区不显示棋盘格 /
+   * 浅灰 bg, 直接露底层 D2D Clear. 写最后保证 CSS source order 覆盖
+   * .image-host / .image-host.dark / .image-host.solid. */
+  .image-host.borderless {
+    background: rgba(0, 0, 0, 0);
+  }
+  .canvas-body {
+    flex: 1;
+    flex-direction: column;        /* 垂直堆: image_host / empty_state 互斥, 取一个填满 */
+    align-items: stretch;
+    justify-content: center;
+    overflow: hidden;
+  }
+  .badge-overlay {
+    position: absolute;
+    top: 16px;
+    right: 16px;
+  }
+
+  /* ---------------- nav overlay (左右切换按钮) ---------------- */
+  /* 鼠标靠近 canvas 左/右边缘 80px 内才出现 (mouse_move 在 window.cpp
+   * 端做 edge detection, 用 ui_widget_set_visible 切换). 视觉风格统一
+   * minimap (圆角 + 半透明黑底). top: calc(50% - 24px) 实现垂直居中
+   * — 容器高度未知, 自身高 48 → 用 calc 偏 24px. */
+  .nav-overlay {
+    position: absolute;
+    top: calc(50% - 24px);
+    width: 48px;
+    height: 48px;
+    background: rgba(0, 0, 0, 0.55);
+    border-radius: 24px;
+    align-items: center;
+    justify-content: center;
+    color: #ffffff;
+    cursor: pointer;
+  }
+  .nav-overlay:hover  { background: rgba(0, 0, 0, 0.75); }
+  .nav-overlay:active { background: rgba(0, 0, 0, 0.85); }
+  .nav-overlay-left   { left:  16px; }
+  .nav-overlay-right  { right: 16px; }
+
+  /* ---------------- minimap (鸟瞰图) ---------------- */
+  /* 右下角 overlay, toolbar 上方. auto show: zoom > fit_zoom 时 C++ set_visible.
+   * 尺寸 / aspect / rotation 都由 C++ 在 update_minimap_layout_ 里动态写入,
+   * 这里只声明骨架 + 视觉. 容器自己接 hover/cursor, 内部 image_view_plus
+   * 吃 mouse_down 路径推主视图 pan. viewport rect 是不参与 hit-test 的纯
+   * 视觉 overlay. */
+  .minimap {
+    position: absolute;
+    right: 16px;
+    bottom: 16px;
+    width: 160px;
+    height: 120px;
+    background: rgba(0, 0, 0, 0.55);
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.20);
+    overflow: hidden;
+    /* flex-direction 必填 — 不写 child layout pass 不下推, ui_custom 子
+     * widget rect 卡在 0×0 (实测). */
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: stretch;
+  }
+
+  /* ---------------- 动图控制条 (悬浮胶囊, 仅动画显示) ---------------- */
+  /* canvas_body 内绝对定位浮层, 底部居中浮在 toolbar 上方. 固定宽 + calc 居中
+   * (nav-overlay 的横向版); 半透明黑底白字, 跟 minimap / nav-overlay 同视觉语言.
+   * 默认 visible="false", C++ start/stop_animation_ 时 set_visible 切换. */
+  .anim-bar {
+    position: absolute;
+    bottom: 16px;
+    left: calc(50% - 105px);
+    width: 210px;
+    height: 40px;
+    background: rgba(0, 0, 0, 0.62);
+    border-radius: 20px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    color: #ffffff;
+  }
+  .anim-btn {
+    width: 32px;
+    height: 32px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    border-radius: 16px;
+    cursor: pointer;
+    color: #ffffff;
+  }
+  .anim-btn:hover  { background: rgba(255, 255, 255, 0.18); }
+  .anim-btn:active { background: rgba(255, 255, 255, 0.28); }
+  .anim-frame {
+    min-width: 46px;
+    font-size: 12px;
+    line-height: 1;
+    text-align: center;
+    color: #ffffff;
+    margin-left: 2px;
+  }
+
+  /* ---------------- 加载浮层 (慢路径 >500ms 才显示) ---------------- */
+  /* canvas_body 内绝对定位居中卡片: 12 点 spinner + "加载中" 文字, 跟
+   * nav-overlay / anim-bar 同视觉语言 (半透明黑底白字 + 圆角). 始终在 tree +
+   * visible, 用 opacity 0/1 控显隐 (避开 lib set_visible 对 absolute 容器留
+   * 0×0 rect + 需 relayout 的副作用, 跟 nav-overlay 一致); 初始 opacity=0 由
+   * window.cpp init 设. 自旋: lib 无 CSS animation / 动态 rotate API, 改由
+   * application.cpp 80ms timer 循环改 12 点 opacity 形成旋转错觉. */
+  .loading-overlay {
+    position: absolute;
+    left: calc(50% - 44px);
+    top:  calc(50% - 42px);
+    width: 88px;
+    height: 84px;
+    background: rgba(0, 0, 0, 0.62);
+    border-radius: 12px;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    color: #ffffff;
+  }
+  /* spinner 容器: 36×36, 12 点 absolute 定位相对它 (widget.cpp absolute 相对
+   * 最近父容器). 固定尺寸给点一个稳定坐标系. */
+  .spinner {
+    position: relative;
+    width: 36px;
+    height: 36px;
+  }
+  .dot {
+    position: absolute;
+    width: 5px;
+    height: 5px;
+    border-radius: 3px;
+    background: #ffffff;
+  }
+  .loading-text {
+    font-size: 12px;
+    line-height: 1;
+    text-align: center;
+    color: #ffffff;
+  }
+
+  /* (历史规则 .canvas-body svg { width:100%; height:100% } 已删 — 当前
+   * .canvas-body 内 svg 仅 empty_state 的 .empty-icon, 它需要自己的
+   * 72×72 size, 不能被全局 100% 撑爆.) */
+
+  /* ---------------- empty state (no image loaded) ---------------- */
+  /* 跟 image_host 同级 flex children, 互斥 set_visible 切换. 不用 absolute —
+   * core-ui v1.5.0 的 absolute 元素不响应 width:100% / height:100% stretch
+   * (实测 fit-content), 改用 flex:1 占满 canvas-body 然后内部 center. */
+  .empty-state {
+    flex: 1;
+    width: 100%;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+  }
+  .empty-icon {
+    width: 72px;
+    height: 72px;
+    color: var(--fg-tertiary);
+  }
+  .empty-title {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--fg-secondary);
+    margin-top: 4px;
+  }
+  .empty-hint {
+    font-size: 12px;
+    color: var(--fg-tertiary);
+  }
+  .badge {
+    padding: 4px 10px 3px 10px;
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.55);
+    color: #ffffff;
+    font-size: 12px;
+    line-height: 1;
+    text-align: center;
+  }
+
+  /* ---------------- Toolbar (unified bottom bar) ---------------- */
+  .toolbar {
+    height: 44px;
+    flex: none;
+    flex-direction: row;
+    align-items: center;
+    padding: 0 12px;
+    background: var(--bg-mica);
+  }
+  .toolbar-left {
+    flex: 1;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 6px;
+  }
+  .toolbar-center {
+    flex: none;
+    flex-direction: row;
+    align-items: center;
+    gap: 4px;
+  }
+  .toolbar-right {
+    flex: 1;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-end;   /* 缩放百分比靠右 */
+  }
+  /* 缩放百分比 — C++ on_viewport_thunk_ 实时刷 "N%". 复用 meta-text 视觉. */
+  .zoom-text {
+    font-size: 12px;
+    color: var(--fg-secondary);
+    min-width: 40px;
+    text-align: right;
+  }
+  .cmd-group {
+    flex-direction: row;
+    align-items: center;
+    gap: 2px;
+  }
+  .cmd-btn {
+    width: 36px;
+    height: 36px;
+    align-items: center;
+    justify-content: center;
+    border-radius: 4px;
+    color: var(--fg-primary);
+    background: transparent;
+    cursor: pointer;
+  }
+  .cmd-btn:hover  { background: var(--fill-hover); }
+  .cmd-btn:active { background: var(--fill-pressed); }
+  .cmd-btn.danger:hover {
+    background: rgba(196, 43, 28, 0.12);
+    color: var(--danger);
+  }
+  .divider-v {
+    width: 1px;
+    height: 20px;
+    margin: 0 4px;
+    background: var(--stroke-divider);
+  }
+  .meta-text {
+    font-size: 12px;
+    color: var(--fg-secondary);
+  }
+  .meta-sep {
+    width: 1px;
+    height: 12px;
+    margin: 0 4px;
+    background: var(--stroke-divider);
+  }
+
+  /* shared svg sizing */
+  .ico    { width: 18px; height: 18px; }
+  /* "打开方式"应用图标 (位图 <img>). 统一走 CSS 而非 <img width/height> 属性:
+   * 一处控 width/height + object-fit (保图标完整不裁) + flex-shrink:0 (防被
+   * menuitem-row 挤扁), 比散在每个 <img> 标签整洁. (core-ui build 131 L74 起
+   * <img width/height> 属性也生效了, 但 object-fit/flex-shrink 仍只能 CSS.) */
+  .ow-ico { width: 18px; height: 18px; object-fit: contain; flex-shrink: 0; }
+
+  /* 精确控菜单宽度 — content col 永远 100 DIP (撑满到 100, 不 fit-content).
+   * lib build 83+ 用 CSS spec 严格语义: width 显式宽, max-width 上界 cap.
+   * 想截短就 width 取小值; label 自带 ellipsis. */
+  .menuitem-row { width: 100px; }
+</style>
+
+<template>
+  <div class="shell">
+
+    <TitleBar id="titlebar" title="GuoheView"/>
+
+    <!-- ============== Body (canvas only) ============== -->
+    <div class="body">
+
+      <div class="canvas-wrap">
+        <div id="canvas_body" class="canvas-body">
+          <div id="image_host" class="image-host" :class="imageHostExtraClass" visible="false"></div>
+          <div id="empty_state" class="empty-state">
+            <svg viewBox="0 0 64 64" width="18" height="18" class="empty-icon">
+              <rect x="8" y="14" width="48" height="36" rx="3" ry="3"
+                    fill="none" stroke="currentColor" stroke-width="2"/>
+              <circle cx="22" cy="28" r="3" fill="currentColor"/>
+              <path d="M14 46 L26 32 L36 42 L44 36 L52 46"
+                    fill="none" stroke="currentColor" stroke-width="2"
+                    stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <label class="empty-title">@empty.title</label>
+            <label class="empty-hint">@empty.hint</label>
+            <button id="cmd_open_empty">@empty.open</button>
+          </div>
+          <!-- 加载失败缺省占位 — 跟 image_host / empty_state 同级三态互斥.
+               切到打不开的图 (空文件 / 损坏 / 不支持格式) 时 window.cpp
+               set_load_error 显示它 (隐 image_host), toolbar/badge/切换按钮保留,
+               用户可继续切到下一张. 静态 visible="false" 是 no-op, 实际由
+               set_empty_state_visible 在 init + 每次成功加载时隐藏. -->
+          <div id="error_state" class="empty-state" visible="false">
+            <svg viewBox="0 0 64 64" width="18" height="18" class="empty-icon">
+              <rect x="10" y="14" width="44" height="36" rx="4" ry="4"
+                    fill="none" stroke="currentColor" stroke-width="2.5"/>
+              <circle cx="23" cy="27" r="3.5" fill="currentColor"/>
+              <path d="M14 46 L26 33 L34 41" fill="none" stroke="currentColor"
+                    stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M40 46 L46 39 L50 43" fill="none" stroke="currentColor"
+                    stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+              <line x1="14" y1="50" x2="50" y2="14" stroke="currentColor"
+                    stroke-width="3" stroke-linecap="round"/>
+            </svg>
+            <label class="empty-title">@error.title</label>
+            <label id="error_file" class="empty-hint"></label>
+            <label class="empty-hint">@error.hint</label>
+          </div>
+          <!-- minimap: 右下角鸟瞰图. ui_custom 由 C++ 挂载在此 div 内,
+                            自绘缩略图 (rotation-aware) + viewport rect, 自处理
+                            mouse_down/move/up 完整 drag-to-pan. -->
+          <div id="minimap" class="minimap" visible="false"></div>
+
+          <div id="badge_overlay" class="badge-overlay" visible="false">
+            <label id="badge_label" class="badge">— / —</label>
+          </div>
+
+          <!-- 左/右 edge nav overlay. window.cpp 在 on_mouse_move_thunk_ 里
+                            根据 cursor x 距左/右边距是否 < 80px + 是否有图,
+                            动态 ui_widget_set_visible 切换. handlers.cpp 把 click
+                            映射到 Command::Prev / Next. -->
+          <!-- overlay 用 opacity 控显示 (而不是 visible). 原因:
+                 1. ui_widget_set_visible(0→1) 后 lib 不会自动 relayout, 容器 rect
+                    卡在 0×0, 即使 visible=true 也画不出来; 调 relayout 又会带来其它
+                    副作用 (在 mouse_move 回调里 relayout 触发了一次 TrackMouseEvent
+                    路径的 WM_MOUSELEAVE).
+                 2. opacity=0 lib 同时关 hit-test, 等同 visible=false 的隐藏效果,
+                    但 widget 一直保持 laid out, rect 稳定, 切换无 layout 抖动.
+               初始 opacity=0 由 C++ 端 set_opacity 设, 不依赖 .uix 静态属性 (lib
+               的 .uix-attr-late-resolve timing bug 跟 visible="false" 同样存在). -->
+          <div id="nav_prev_overlay" class="nav-overlay nav-overlay-left">
+            <svg viewBox="0 0 16 16" width="18" height="18" class="ico">
+              <path fill="none" stroke="currentColor" stroke-width="1.6"
+                    stroke-linecap="round" stroke-linejoin="round"
+                    d="M10 3 L5 8 L10 13"/>
+            </svg>
+          </div>
+          <div id="nav_next_overlay" class="nav-overlay nav-overlay-right">
+            <svg viewBox="0 0 16 16" width="18" height="18" class="ico">
+              <path fill="none" stroke="currentColor" stroke-width="1.6"
+                    stroke-linecap="round" stroke-linejoin="round"
+                    d="M6 3 L11 8 L6 13"/>
+            </svg>
+          </div>
+
+          <!-- 加载浮层: 慢路径加载 >500ms 才由 C++ set_opacity(1) 显示, 首帧落地
+               (preview / full / 失败) 隐藏. 12 个圆点固定摆一圈 (inline left/top,
+               cos/sin×14 半径 + 中心 18, 无 transform 依赖), application.cpp 80ms
+               timer 循环改各点 opacity 形成旋转. 始终在 tree + visible, 初始
+               opacity=0 由 window.cpp init 设 (跟 nav-overlay 同套路). -->
+          <div id="loading_overlay" class="loading-overlay">
+            <div class="spinner">
+              <div class="dot" id="sp0"  style="left:15.5px;top:1.5px"></div>
+              <div class="dot" id="sp1"  style="left:22.5px;top:3.4px"></div>
+              <div class="dot" id="sp2"  style="left:27.6px;top:8.5px"></div>
+              <div class="dot" id="sp3"  style="left:29.5px;top:15.5px"></div>
+              <div class="dot" id="sp4"  style="left:27.6px;top:22.5px"></div>
+              <div class="dot" id="sp5"  style="left:22.5px;top:27.6px"></div>
+              <div class="dot" id="sp6"  style="left:15.5px;top:29.5px"></div>
+              <div class="dot" id="sp7"  style="left:8.5px;top:27.6px"></div>
+              <div class="dot" id="sp8"  style="left:3.4px;top:22.5px"></div>
+              <div class="dot" id="sp9"  style="left:1.5px;top:15.5px"></div>
+              <div class="dot" id="sp10" style="left:3.4px;top:8.5px"></div>
+              <div class="dot" id="sp11" style="left:8.5px;top:3.4px"></div>
+            </div>
+            <label class="loading-text">加载中</label>
+          </div>
+
+          <!-- 动图控制条: 悬浮胶囊, 仅动画加载时 C++ set_anim_bar_visible(true).
+               上一帧 / 暂停-播放 / 下一帧 + 帧计数. 点击经 handlers.cpp 映射到
+               Command::AnimPrevFrame / AnimPlayPause / AnimNextFrame. -->
+          <div id="anim_bar" class="anim-bar" visible="false">
+            <div id="anim_prev" class="anim-btn">
+              <svg viewBox="0 0 24 24" width="16" height="16" class="ico">
+                <path fill="currentColor" d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/>
+              </svg>
+            </div>
+            <div id="anim_playpause" class="anim-btn">
+              <!-- 暂停图标 (播放中显示) -->
+              <svg id="anim_ico_pause" viewBox="0 0 24 24" width="16" height="16" class="ico">
+                <path fill="currentColor" d="M6 5h4v14H6z M14 5h4v14h-4z"/>
+              </svg>
+              <!-- 播放图标 (暂停时显示) -->
+              <svg id="anim_ico_play" viewBox="0 0 24 24" width="16" height="16" class="ico" visible="false">
+                <path fill="currentColor" d="M8 5v14l11-7z"/>
+              </svg>
+            </div>
+            <div id="anim_next" class="anim-btn">
+              <svg viewBox="0 0 24 24" width="16" height="16" class="ico">
+                <path fill="currentColor" d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/>
+              </svg>
+            </div>
+            <label id="anim_frame" class="anim-frame">1 / 1</label>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- ============== Toolbar (unified bottom bar) ============== -->
+    <div id="toolbar" class="toolbar" visible="false">
+
+      <div class="toolbar-left">
+        <label id="meta_dim"  class="meta-text">— × —</label>
+        <div class="meta-sep"></div>
+        <label id="meta_size" class="meta-text">— MB</label>
+        <!-- L108/L109 调试 dbg_vp 已停用 — toolbar 不再显示 viewport 坐标.
+             window.cpp 的更新 + 点击复制逻辑随之失效 (find_by_id 返 null, 安全跳过),
+             代码保留. 需要再调金字塔/缩放问题时, 取消下面两行注释即恢复:
+        <div class="meta-sep"></div>
+        <label id="dbg_vp" class="meta-text"></label>
+        -->
+      </div>
+
+      <div class="toolbar-center">
+        <div class="cmd-group">
+          <div id="cmd_open" class="cmd-btn">
+            <!-- 老项目 oepn_img.svg, fill currentColor 主题化 -->
+            <svg viewBox="0 0 24 24" width="18" height="18" class="ico">
+              <path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd"
+                    d="M2 17V8a4 4 0 0 1 4-4h3.327a3 3 0 0 1 2.02.781L10 6.261A1 1 0 0 0 9.327 6H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6.4a2 2 0 0 0-2-2h-4.655A2 2 0 0 1 12 8.08l-2-1.82l1.347-1.479L13.345 6.6H18a4 4 0 0 1 4 4V17a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4"/>
+            </svg>
+          </div>
+        </div>
+
+        <div class="divider-v"></div>
+
+        <div class="cmd-group">
+          <div id="cmd_prev" class="cmd-btn">
+            <!-- static/icon/pr.svg (设计稿左箭头). 源 SVG 带 matrix 水平翻转, 而
+                 core-ui SVG 只认 rotate, 故翻转已烤进坐标 (x'=44.15-x), 无 transform. -->
+            <svg viewBox="0 0 32 32" width="18" height="18" class="ico">
+              <path fill="currentColor" d="M13.385088 17.145885L21.808712 25.581694C21.987916 25.752359 22.076904 25.963621 22.076904 26.215599C22.076904 26.47562 21.987916 26.691027 21.808712 26.861692C21.61366 27.040529 21.390594 27.129885 21.138251 27.129885C20.885907 27.129885 20.671323 27.040529 20.492157 26.861692L11.215186 17.584743C11.044541 17.414076 10.910426 17.210982 10.812918 16.975219C10.715372 16.739577 10.666636 16.495768 10.666636 16.24379C10.666636 15.991934 10.715372 15.752148 10.812918 15.524551C10.910426 15.305123 11.044541 15.106052 11.215186 14.927218L20.516525 5.589374C20.735944 5.418707 20.96392 5.333374 21.199188 5.333374C21.427165 5.333374 21.629509 5.418707 21.808712 5.589374C21.987916 5.768172 22.076904 5.983529 22.076904 6.235469C22.076904 6.48741 21.987916 6.702767 21.808712 6.881564L13.470431 15.305123C12.705484 16.24381 12.705476 16.24381 13.385088 17.145885Z"/>
+            </svg>
+          </div>
+          <div id="cmd_next" class="cmd-btn">
+            <!-- static/icon/next.svg (设计稿右箭头, 32×32 框, 无 transform 直接内联). -->
+            <svg viewBox="0 0 32 32" width="18" height="18" class="ico">
+              <path fill="currentColor" d="M19.3584422765625,17.1458850234375L10.9348180865625,25.5816940234375C10.7556145115625,25.7523590234375,10.6666259765625,25.9636210234375,10.6666259765625,26.2155990234375C10.6666259765625,26.4756200234375,10.7556145115625,26.6910270234375,10.9348180865625,26.8616920234375C11.1298704765625,27.0405290234375,11.352935786562501,27.1298850234375,11.6052791465625,27.1298850234375C11.8576231765625,27.1298850234375,12.0722068765625,27.0405290234375,12.2513732765625,26.8616920234375L21.5283439765625,17.5847430234375C21.6989889765625,17.414076023437502,21.833103976562498,17.210982023437502,21.9306119765625,16.9752190234375C22.0281579765625,16.739577023437498,22.076893976562502,16.4957680234375,22.076893976562502,16.243790023437498C22.076893976562502,15.9919340234375,22.0281579765625,15.7521480234375,21.9306119765625,15.5245510234375C21.833103976562498,15.3051233234375,21.6989889765625,15.1060524234375,21.5283439765625,14.9272184234375L12.2270056765625,5.5893740634375C12.0075857765625,5.4187072734375,11.7796100765625,5.3333740234375,11.544342036562501,5.3333740234375C11.3163655965625,5.3333740234375,11.1140216565625,5.4187072734375,10.9348180865625,5.5893740634375C10.7556145115625,5.7681716334375,10.6666259765625,5.9835286734375,10.6666259765625,6.2354692834375C10.6666259765625,6.4874099234375,10.7556145115625,6.7027666234375,10.9348180865625,6.8815642234375005L19.2730989765625,15.3051233234375C20.0380458765625,16.2438100234375,20.0380544765625,16.2438100234375,19.3584422765625,17.1458850234375Z"/>
+            </svg>
+          </div>
+        </div>
+
+        <div class="divider-v"></div>
+
+        <div class="cmd-group">
+          <div id="cmd_zoom_out" class="cmd-btn">
+            <!-- 老项目 subtract.svg, 简洁 fill 横条 -->
+            <svg viewBox="0 0 20 20" width="18" height="18" class="ico">
+              <path fill="currentColor" d="M4 9h12v2H4z"/>
+            </svg>
+          </div>
+          <div id="cmd_zoom_in" class="cmd-btn">
+            <!-- 老项目 add.svg, 简洁 fill 加号 -->
+            <svg viewBox="0 0 20 20" width="18" height="18" class="ico">
+              <path fill="currentColor" d="M11 9V4H9v5H4v2h5v5h2v-5h5V9z"/>
+            </svg>
+          </div>
+          <div id="cmd_fit" class="cmd-btn">
+            <!-- 4 角 corner brackets — lib SVG 不支持 matrix transform, 不能直接用
+                 老项目 adaptive_window.svg, 保留简洁 brackets. -->
+            <svg viewBox="0 0 16 16" width="18" height="18" class="ico">
+              <path fill="none" stroke="currentColor" stroke-width="1.1"
+                    stroke-linecap="round" stroke-linejoin="round"
+                    d="M2.5 6 L2.5 2.5 L6 2.5 M10 2.5 L13.5 2.5 L13.5 6 M13.5 10 L13.5 13.5 L10 13.5 M6 13.5 L2.5 13.5 L2.5 10"/>
+            </svg>
+          </div>
+          <div id="cmd_actual" class="cmd-btn">
+            <!-- 老项目 1to1.svg ("1:1" 数字 + 圆角矩形外框), 外框 transform
+                 translate(2,4) 已 pre-bake 进 path 数据 (lib SVG 暂不支持
+                 transform="translate(...)"). -->
+            <svg viewBox="0 0 24 24" width="18" height="18" class="ico" fill="none">
+              <path fill="currentColor" d="M5.885 10.995V9.605L8.125 8.335H9.255V15.665H7.785V9.935zM12.435 11.055c-.34 0-.58-.25-.58-.25c-.245-.25-.25-.6-.25-.6c0-.35.25-.6.25-.6c.245-.25.58-.25.58-.25c.35 0 .6.25.6.25c.245.25.24.6.24.6c0 .35-.24.6-.24.6c-.245.25-.6.25-.6.25zM12.435 14.785c-.34 0-.58-.25-.58-.25c-.245-.25-.25-.6-.25-.6c0-.35.25-.6.25-.6c.245-.25.58-.25.58-.25c.34 0 .59.25.59.25c.25.25.25.6.25.6c0 .35-.24.6-.24.6c-.245.25-.6.25-.6.25zM14.745 10.995V9.605L16.985 8.335H18.115V15.665H16.645V9.935z"/>
+              <path stroke="currentColor" stroke-width="1.5" fill="none"
+                    d="M2 16V8C2 5.79 3.79 4 6 4H18C20.21 4 22 5.79 22 8V16C22 18.21 20.21 20 18 20H6C3.79 20 2 18.21 2 16Z"/>
+            </svg>
+          </div>
+        </div>
+
+        <div class="divider-v"></div>
+
+        <div class="cmd-group">
+          <div id="cmd_rotate" class="cmd-btn">
+            <!-- 老项目 顺时针旋转.svg (开口圆弧 + 末端箭头). -->
+            <svg viewBox="0 0 32 32" width="18" height="18" class="ico" fill="none">
+              <path fill="currentColor" d="M28.191 16.129C28.191 13.999 27.677 12.009 26.650 10.160C25.622 8.312 24.221 6.821 22.448 5.690C20.674 4.551 18.724 3.930 16.595 3.826C14.976 3.752 13.408 3.981 11.894 4.514C10.379 5.046 9.019 5.864 7.814 6.966C6.610 8.067 5.664 9.347 4.976 10.804C4.296 12.253 3.912 13.795 3.823 15.430C3.749 17.050 3.978 18.617 4.511 20.134C5.042 21.650 5.859 23.011 6.961 24.216C8.062 25.422 9.341 26.368 10.796 27.056C12.245 27.736 13.786 28.113 15.420 28.187C17.216 28.187 18.771 27.969 20.086 27.533C21.409 27.097 22.710 26.320 23.989 25.203C24.167 25.063 24.263 24.878 24.277 24.649C24.299 24.412 24.229 24.205 24.067 24.027C23.926 23.850 23.741 23.754 23.512 23.739C23.283 23.724 23.080 23.794 22.902 23.950C21.867 24.859 20.715 25.536 19.444 25.980C18.165 26.424 16.843 26.609 15.475 26.535C14.070 26.461 12.740 26.128 11.484 25.536C10.227 24.945 9.126 24.124 8.180 23.073C7.241 22.045 6.539 20.877 6.073 19.568C5.600 18.266 5.401 16.913 5.475 15.508C5.542 14.110 5.866 12.779 6.450 11.514C7.041 10.257 7.858 9.158 8.900 8.219C9.928 7.258 11.096 6.544 12.404 6.078C13.705 5.605 15.065 5.405 16.484 5.479C18.331 5.568 20.017 6.093 21.540 7.054C23.069 8.023 24.277 9.299 25.164 10.882C26.051 12.457 26.495 14.169 26.495 16.018L24.709 16.018C24.621 16.018 24.540 16.047 24.465 16.107C24.399 16.173 24.354 16.251 24.332 16.340C24.318 16.428 24.336 16.517 24.388 16.606L26.672 20.333C26.731 20.422 26.808 20.477 26.905 20.500C27.001 20.529 27.097 20.525 27.193 20.489C27.289 20.452 27.356 20.381 27.392 20.278C27.621 19.657 27.814 18.961 27.969 18.192C28.116 17.416 28.191 16.728 28.191 16.129Z"/>
+            </svg>
+          </div>
+        </div>
+      </div>
+
+      <div class="toolbar-right">
+
+        <!-- 原图/预览 切换 — 仅 RAW 相机原图 (有嵌入预览) 时显示. L-toolbar(乙): 从 center
+             末尾移到 right 区 (缩放% 左侧固定槽), 避免 RAW 图显示它时撑宽 center → flex
+             居中后整组按钮左移 (实测 cmd_open x 387→361, 漂移 26px). 现 center 主操作组
+             宽度恒定、居中固定; 本按钮在 right 区随 zoom_text 靠右, 显隐 collapse 不影响
+             center 也不动 zoom_text (zoom_text 始终最右).
+             激活(原图)态走 .active accent 高亮; 点击翻转, 持久化到 Config.raw_show_original.
+             显隐用 C++ ui_widget_set_visible (按钮始终在 tree, visible="false" 默认隐),
+             不能用 v-if. id 给 divider + group 供 C++ find_by_id. -->
+        <div id="raw_toggle_group" class="cmd-group" visible="false">
+          <div id="cmd_raw_view" class="cmd-btn">
+            <!-- static/icon/yuantu.svg (外框 + 原图 glyph). 原图(rawIsOriginal) 时 accent 蓝,
+                 预览时走主题色 — rect/path 级 :stroke/:fill 反应式 (同 pin 按钮). 不用 CSS color:
+                 lib SVG currentColor 不跟 CSS color 的 class 切换走 (background 行, color 不行). -->
+            <svg viewBox="0 0 24.3809814453125 24.3809814453125" width="18" height="18" class="ico" fill="none">
+              <rect x="1.7523766" y="1.7523461" width="20.876190" height="20.876190" rx="2.4380953" fill="none" :stroke="rawViewColor" stroke-width="1.2190477"/>
+              <path :fill="rawViewColor" d="M16.793393361328125,13.6850485890625L14.843308461328125,13.6850485890625C14.541782361328124,13.6850485890625,14.297066661328126,13.923478089062499,14.297066661328126,14.2177333890625L14.297066661328126,16.3663720890625C14.297066661328126,17.2234632890625,13.958401161328126,17.564169289062498,13.958401161328126,17.564169289062498C13.620800961328126,17.9070042890625,12.741360161328124,17.904768289062503,12.741360161328124,17.904768289062503C12.302172661328125,17.904768289062503,11.868487361328125,17.8814352890625,11.566960861328125,17.8604482890625C11.327680561328126,17.843829289062498,11.132141561328126,17.671771289062498,11.084064961328124,17.4428242890625L11.081898261328124,17.428549289062502C11.006516461328125,17.0667462890625,11.321146061328125,16.7396782890625,11.699153861328124,16.7636492890625C12.057457961328126,16.7864462890625,12.302172661328125,16.783891289062502,12.302172661328125,16.783891289062502C12.734825561328126,16.783891289062502,12.887754961328124,16.5750792890625,12.887754961328124,16.5750792890625C13.037418361328125,16.3575305890625,13.035251661328125,15.8937739890625,13.035251661328125,15.8937739890625L13.035251661328125,14.2177333890625C13.035251661328125,13.923478089062499,12.790536361328126,13.6850485890625,12.489009361328126,13.6850485890625L10.323715161328124,13.6850485890625C10.022188461328124,13.6850485890625,9.777473961328125,13.4465117890625,9.777473961328125,13.1523627890625L9.777473961328125,9.3055970890625C9.777473961328125,9.0114056890625,10.022188461328124,8.772911589062499,10.323715161328124,8.772911589062499L12.302172661328125,8.772911589062499C12.558923761328124,8.0871961890625,12.696584261328125,7.6410410890625,12.696584261328125,7.6410410890625L9.106674161328126,7.6410410890625C8.805147861328125,7.6410410890625,8.560432861328124,7.8795346890625,8.560432861328124,8.1737261890625L8.560432861328124,10.9157232890625C8.560432861328124,12.7619046890625,8.426073061328125,13.9817533890625,8.426073061328125,13.9817533890625C8.297147561328124,15.1948909890625,7.985785761328125,16.1575603890625,7.985785761328125,16.1575603890625C7.814285261328125,16.6783132890625,7.564102561328125,17.2145142890625,7.371831061328125,17.5970902890625C7.225435661328125,17.8854852890625,6.850694831328125,17.9652802890625,6.586309131328125,17.7731962890625L6.317555991328125,17.577914289062498C6.097979235228125,17.4188532890625,6.033533152328125,17.1287512890625,6.158057786328125,16.891707289062502C6.589609801328125,16.065937989062498,6.802618561328125,15.4652824890625,6.802618561328125,15.4652824890625C7.086674751328125,14.6542148890625,7.197029861328125,13.6410488890625,7.197029861328125,13.6410488890625C7.305184761328125,12.632248889062499,7.298616761328125,10.959722989062499,7.298616761328125,10.959722989062499L7.298616761328125,7.0088816290625005C7.298616761328125,6.7146904490625,7.543331761328125,6.4761962890625,7.8448581613281245,6.4761962890625L17.739482361328125,6.4761962890625C18.041007361328127,6.4761962890625,18.285721361328125,6.7146904490625,18.285721361328125,7.0088816290625005L18.285721361328125,7.1083556990625C18.285721361328125,7.4025467590625,18.041007361328127,7.6410410890625,17.739482361328125,7.6410410890625L13.981338461328125,7.6410410890625C13.792334561328126,8.3531232890625,13.631735761328125,8.772911589062499,13.631735761328125,8.772911589062499L16.793393361328125,8.772911589062499C17.094921361328126,8.772911589062499,17.339635361328124,9.0114056890625,17.339635361328124,9.3055970890625L17.339635361328124,13.1523627890625C17.339635361328124,13.4465117890625,17.094921361328126,13.6850485890625,16.793393361328125,13.6850485890625ZM16.167404361328124,10.2674460890625C16.167404361328124,10.0003790890625,15.945626261328124,9.783906189062499,15.671406761328125,9.783906189062499L11.445670561328125,9.783906189062499C11.171482561328125,9.783906189062499,10.949705161328126,10.0003790890625,10.949705161328126,10.2674460890625C10.949705161328126,10.5344276890625,11.171482561328125,10.7509111890625,11.445670561328125,10.7509111890625L15.671406761328125,10.7509111890625C15.945626261328124,10.7509111890625,16.167404361328124,10.5344276890625,16.167404361328124,10.2674460890625ZM15.671406761328125,11.7069744890625L11.445670561328125,11.7069744890625C11.171482561328125,11.7069744890625,10.949705161328126,11.9234571890625,10.949705161328126,12.1905459890625C10.949705161328126,12.4575275890625,11.171482561328125,12.674011189062501,11.445670561328125,12.674011189062501L15.671406761328125,12.674011189062501C15.945626261328124,12.674011189062501,16.167404361328124,12.4575275890625,16.167404361328124,12.1905459890625C16.167404361328124,11.9234571890625,15.945626261328124,11.7069744890625,15.671406761328125,11.7069744890625ZM11.436935461328126,15.1380014890625C11.054559661328124,15.6732415890625,10.623041161328125,16.190480189062498,10.623041161328125,16.190480189062498C10.252700761328125,16.6436892890625,9.883428061328125,17.066533289062498,9.621242761328125,17.360896289062502C9.419136061328125,17.5878212890625,9.064065961328126,17.600285289062498,8.842288761328124,17.3915792890625L8.728666261328126,17.285042289062503C8.506889061328124,17.076763289062498,8.505822161328124,16.7321132890625,8.717764161328125,16.5152052890625C9.248702261328125,15.9736766890625,9.664951561328126,15.4872293890625,9.664951561328126,15.4872293890625C9.967544561328125,15.1263875890625,10.220994461328125,14.7828054890625,10.402363761328125,14.5230683890625C10.577165161328125,14.2738785890625,10.928935061328126,14.1961068890625,11.187851861328124,14.3616647890625L11.285071861328124,14.4238829890625C11.530887161328124,14.5815572890625,11.605201261328125,14.9017018890625,11.436935461328126,15.1380014890625ZM16.299597361328125,14.5014419890625C16.939790361328125,15.1658057890625,17.658633361328125,15.9451255890625,18.079250361328125,16.4060048890625C18.281355361328124,16.6258962890625,18.259484361328127,16.9637262890625,18.032272361328125,17.1581562890625L17.937221361328128,17.2400822890625C17.707808361328127,17.436325289062502,17.359305361328126,17.4133122890625,17.160467361328124,17.1883072890625C16.473298361328126,16.4141015890625,15.762090661328125,15.6410674890625,15.762090661328125,15.6410674890625L15.433259961328124,15.2740487890625C15.230052961328125,15.0478696890625,15.259524361328126,14.7031154890625,15.497704461328125,14.5123080890625L15.563250561328125,14.459677689062499C15.783928861328125,14.2829341890625,16.104025361328127,14.2988071890625,16.299597361328125,14.5014419890625Z"/>
+            </svg>
+          </div>
+        </div>
+        <div id="raw_toggle_divider" class="divider-v" visible="false"></div>
+        <label id="zoom_text" class="zoom-text">—</label>
+      </div>
+
+    </div>
+
+    <!-- ============== 画布右键菜单 (build 73 / L17 全反应式) ==============
+         lib WireSubtreeMenus 看 trigger="#canvas_body" event="rclick" 自动
+         挂在 canvas_body widget 的 rclick 路径上 (取代老的 imperative
+         ui_window_on_right_click + show_canvas_context_menu_). menuitem id
+         跟 app::Command enum 一对一; lib 通过 ui_window_on_menu 回调把 id
+         派回 Application::on_menu_item_, dispatcher.dispatch 不变.
+
+         v-if="hasImage" 控制图片相关 item / separator 的可见性 — 有图时
+         显示完整菜单, 无图时只剩"设置 / 置顶 / 无边框 / 退出".
+         :style="`color: ${pinColor}`" 让"窗口置顶" item ON 时蓝色高亮
+         (text + icon + 箭头同时变蓝, lib 走 MenuItem.overrideColor 统一 textColor). -->
+    <!-- Canvas right-click menu (lib build 75 widget-slot; build 130 L73 字符串 id).
+         lib WireSubtreeMenus 自动挂 #canvas_body rclick. menuitem id 用字符串 key
+         (cmd_delete 等); on_menu_item_ 字符串 key→Command 显式映射, 不再 cast 枚举
+         整数值 (加/删命令不破菜单)。"打开方式"动态项保留数字串 id (1000+/999, atoi
+         路由)。v-if="hasImage" 控制图片项可见性; 钉子 svg :style 反应式蓝/灰. -->
+    <menu trigger="#canvas_body" event="rclick" corner-radius="6">
+
+      <menuitem v-if="hasImage" id="cmd_copy_image" shortcut="Ctrl+C">
+        <svg viewBox="0 0 128 128" width="18" height="18" fill="none"><path fill="currentColor" fill-rule="evenodd" d="M40 38.77L40 84.77C40 85.09 40.02 85.42 40.05 85.75C40.08 86.05 40.13 86.37 40.2 86.72C40.26 87.06 40.34 87.37 40.43 87.67C40.53 87.99 40.64 88.3 40.76 88.6C40.89 88.91 41.03 89.2 41.18 89.49C41.33 89.77 41.5 90.05 41.68 90.32C41.88 90.62 42.08 90.89 42.27 91.12C42.44 91.33 42.66 91.57 42.93 91.84C43.2 92.1 43.44 92.33 43.65 92.5C43.88 92.69 44.15 92.88 44.45 93.08C44.72 93.26 44.99 93.43 45.28 93.59C45.58 93.74 45.87 93.88 46.17 94.01C46.47 94.13 46.78 94.24 47.1 94.34C47.39 94.43 47.71 94.51 48.05 94.57C48.4 94.64 48.72 94.69 49.02 94.72C49.35 94.75 49.68 94.77 50 94.77L80 94.77L80 102.77C80 103.87 79.1 104.77 78 104.77L26 104.77C24.9 104.77 24 103.87 24 102.77L24 40.77C24 39.67 24.9 38.77 26 38.77L40 38.77ZM48 34.77L48 29.23C48 25.92 50.69 23.23 54 23.23L98 23.23C101.31 23.23 104 25.92 104 29.23L104 54.16C103.84 53.94 103.68 53.72 103.52 53.5C101.01 50.06 98.38 47.39 95.62 45.47C93.95 44.31 92.24 43.44 90.5 42.86C88.53 42.2 86.55 41.92 84.56 42.03C83.08 42.1 81.66 42.44 80.3 43.03C79.07 43.57 77.91 44.31 76.82 45.26C75.05 46.79 73.45 48.86 72.01 51.48C70.94 53.43 69.92 55.75 68.96 58.46C68.6 59.46 68.23 60.57 67.85 61.78C67.71 62.24 67.53 62.81 67.32 63.5C65.65 62.15 63.85 61.31 61.9 60.98C60.07 60.67 58.21 60.83 56.33 61.45C54.74 61.97 53.17 62.81 51.63 63.98C50.38 64.91 49.18 66.03 48 67.34L48 34.77ZM48 84.77L48 83.09C48.31 82.12 48.71 81.1 49.2 80.04C49.79 78.76 50.47 77.51 51.24 76.3C52.03 75.05 52.87 73.92 53.75 72.92C54.64 71.89 55.54 71.04 56.43 70.37C57.28 69.74 58.08 69.3 58.83 69.05C59.46 68.84 60.04 68.78 60.57 68.87C61.14 68.97 61.72 69.25 62.31 69.73C63.15 70.41 63.97 71.43 64.77 72.79C65.26 73.62 65.89 74.24 66.68 74.64C67.36 74.98 68.08 75.14 68.84 75.1C69.52 75.06 70.16 74.87 70.76 74.53C71.39 74.16 71.93 73.65 72.38 72.99C72.6 72.66 72.81 72.28 73 71.84C73.25 71.3 73.52 70.56 73.82 69.63C73.99 69.12 74.25 68.25 74.61 67.04C74.98 65.8 75.27 64.85 75.48 64.18C75.83 63.07 76.17 62.05 76.5 61.14C77.32 58.84 78.16 56.91 79.02 55.33C80.91 51.89 82.89 50.12 84.96 50.01C86.93 49.91 88.97 50.59 91.06 52.04C93.08 53.45 95.08 55.51 97.06 58.22C98.74 60.5 100.28 63.09 101.7 65.99C102.27 67.15 102.79 68.3 103.25 69.43C103.54 70.16 103.8 70.82 104 71.41L104 84.77C104 85.87 103.1 86.77 102 86.77L50 86.77C48.9 86.77 48 85.87 48 84.77ZM88 94.77L102 94.77C107.52 94.77 112 90.29 112 84.77L112 29.23C112 21.5 105.73 15.23 98 15.23L54 15.23C46.27 15.23 40 21.5 40 29.23L40 30.77L26 30.77C20.48 30.77 16 35.25 16 40.77L16 102.77C16 108.29 20.48 112.77 26 112.77L78 112.77C83.52 112.77 88 108.29 88 102.77L88 94.77Z"/></svg>
+        <label>@menu.copy_image</label>
+      </menuitem>
+
+      <menuitem v-if="hasImage" id="cmd_copy_file" shortcut="Ctrl+Shift+C">
+        <svg viewBox="0 0 128 128" width="18" height="18" fill="none"><path stroke="currentColor" stroke-width="8" stroke-linejoin="round" stroke-linecap="round" d="M84 93L84 105C84 108.31 81.31 111 78 111L26 111C22.69 111 20 108.31 20 105L20 43C20 39.69 22.69 37 26 37L36 37C38.69 37 41.35 37.22 44 37.66M84 93L102 93C105.31 93 108 90.31 108 87L108 65C108 41.21 90.7 21.47 68 17.66C65.35 17.22 62.69 17 60 17L50 17C46.69 17 44 19.69 44 23L44 37.67M84 93L50 93C46.69 93 44 90.31 44 87L44 37.67M108 73L108 67C108 56.51 99.49 48 89 48L82 48C78.69 48 76 45.31 76 42L76 35C76 24.51 67.49 16 57 16L52 16"/></svg>
+        <label>@menu.copy_file</label>
+      </menuitem>
+
+      <menuitem v-if="hasImage" id="cmd_save_as" shortcut="Ctrl+S">
+        <svg viewBox="0 0 128 128" width="18" height="18" fill="none"><path stroke="currentColor" stroke-width="8" stroke-linejoin="round" stroke-linecap="round" d="M108 40L104.67 96.7C104.3 102.87 99.22 108 92.68 108L35.32 108C28.78 108 23.7 102.87 23.33 96.7L20 40M64 56L64 92M64 92L48 76M64 92L80 76M18 40L110 40C113.31 40 116 37.31 116 34L116 26C116 22.69 113.31 20 110 20L18 20C14.69 20 12 22.69 12 26L12 34C12 37.31 14.69 40 18 40Z"/></svg>
+        <label>@menu.save_as</label>
+      </menuitem>
+
+      <menuitem v-if="hasImage" id="cmd_print" shortcut="Ctrl+P">
+        <svg viewBox="0 0 128 128" width="18" height="18" fill="none"><path stroke="currentColor" stroke-width="8" stroke-linejoin="round" stroke-linecap="round" d="M35.84 73.75C45.19 72.58 54.58 71.99 64 71.99C73.42 71.99 82.81 72.58 92.16 73.75M35.84 73.75L33.81 96M92.16 73.75L94.19 96M94.19 96L95.41 109.46C95.73 112.97 92.96 116 89.43 116L38.57 116C35.03 116 32.27 112.97 32.59 109.46L33.81 96M94.18 96L99.99 96C106.63 96 112 90.62 112 84L112 50.43C112 44.67 107.9 39.69 102.2 38.83C98.81 38.32 95.41 37.89 92 37.51M33.81 96L28 96C21.37 96 16 90.62 16 84L16 50.43C16 44.67 20.1 39.69 25.8 38.83C29.19 38.32 32.59 37.89 36 37.51M92 37.51C73.33 35.48 54.67 35.48 36 37.51M92 37.51L92 18C92 14.69 89.31 12 86 12L42 12C38.69 12 36 14.69 36 18L36 37.51"/></svg>
+        <label>@menu.print</label>
+      </menuitem>
+
+      <separator v-if="hasImage"/>
+
+      <menuitem v-if="hasImage" id="cmd_open_location">
+        <svg viewBox="0 0 128 128" width="18" height="18" fill="none"><path stroke="currentColor" stroke-width="8" stroke-linejoin="round" stroke-linecap="round" d="M20 52.14C20.6 52.05 21.21 52 21.83 52L106.17 52C106.79 52 107.4 52.05 108 52.14M20 52.14C13.62 53.13 9.11 58.92 9.96 65.7L14.53 97.7C15.27 103.6 20.45 108 26.41 108L101.6 108C107.55 108 112.73 103.6 113.48 97.7L118.05 65.7C118.9 58.92 114.38 53.13 108 52.14M20.01 52.14L20.01 32C20.01 25.37 25.37 20 32 20L52.69 20C55.87 20 58.92 21.26 61.17 23.51L72.49 34.82C73.74 36.07 75.43 36.77 77.2 36.77L96 36.77C102.63 36.77 108 42.14 108 48.77L108 52.14"/></svg>
+        <label>@menu.open_location</label>
+      </menuitem>
+
+      <menuitem v-if="hasImage" id="cmd_image_info">
+        <svg viewBox="0 0 24 24" width="18" height="18"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.5"/><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" d="M12 11v6"/><circle cx="12" cy="7.5" r="1" fill="currentColor"/></svg>
+        <label>@menu.image_info</label>
+      </menuitem>
+
+      <!-- 显示鸟瞰图 (ShowMinimap=21) — 仅当用户主动隐藏时才出现. 跟 minimap
+           右键菜单的 "隐藏鸟瞰图" (id=20) 互为反向操作. -->
+      <menuitem v-if="hasImage &amp;&amp; minimapHidden" id="cmd_show_minimap">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
+        <label>@menu.show_minimap</label>
+      </menuitem>
+
+      <separator v-if="hasImage"/>
+
+      <menuitem id="cmd_settings">
+        <svg viewBox="0 0 24 24" width="18" height="18"><path d="M7.843 3.802C9.872 2.601 10.886 2 12 2s2.128.6 4.157 1.802l.686.406c2.029 1.202 3.043 1.803 3.6 2.792c.557.99.557 2.19.557 4.594v.812c0 2.403 0 3.605-.557 4.594s-1.571 1.59-3.6 2.791l-.686.407C14.128 21.399 13.114 22 12 22s-2.128-.6-4.157-1.802l-.686-.407c-2.029-1.2-3.043-1.802-3.6-2.791C3 16.01 3 14.81 3 12.406v-.812C3 9.19 3 7.989 3.557 7s1.571-1.59 3.6-2.792z" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+        <label>@menu.settings</label>
+      </menuitem>
+
+      <separator v-if="hasImage"/>
+
+      <menuitem v-if="hasImage" id="cmd_delete" shortcut="Delete">
+        <svg viewBox="0 0 24 24" width="18" height="18"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5" d="M7 14h9m-9 3.5h6M22 2l-5 5m0-5l5 5M2 12c0 4.714 0 7.071 1.464 8.535C4.93 22 7.286 22 12 22s7.071 0 8.535-1.465C22 19.072 22 16.714 22 12v-1.5M13.5 2H12C7.286 2 4.929 2 3.464 3.464c-.973.974-1.3 2.343-1.409 4.536"/></svg>
+        <label>@menu.delete</label>
+      </menuitem>
+
+      <separator/>
+
+      <!-- AlwaysOnTop=16: 钉子 svg 两条 path 各自 :fill / :stroke 反应式取 pinColor.
+           pinned 时 #0078D4 (蓝), unpinned 时 'currentColor' 走 menu 默认主题色.
+           label "窗口置顶" 文字永远默认色. -->
+      <menuitem id="cmd_always_on_top">
+        <svg viewBox="0 0 24 24" width="18" height="18">
+          <path :fill="pinColor" d="M12.956 18.956L9 15l-3.956-3.956a1 1 0 0 1 .314-1.626l5.261-2.255a1 1 0 0 0 .535-.548l1.283-3.207a1 1 0 0 1 1.635-.336l6.856 6.856a1 1 0 0 1-.336 1.635l-3.207 1.283a1 1 0 0 0-.548.535l-2.255 5.261a1 1 0 0 1-1.626.314"/>
+          <path :stroke="pinColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" fill="none" d="m4 20l5-5m0 0l3.956 3.956a1 1 0 0 0 1.626-.314l2.255-5.261a1 1 0 0 1 .548-.535l3.207-1.283a1 1 0 0 0 .336-1.635l-6.856-6.856a1 1 0 0 0-1.635.336l-1.283 3.207a1 1 0 0 1-.535.548L5.358 9.418a1 1 0 0 0-.314 1.626z"/>
+        </svg>
+        <label>@menu.always_on_top</label>
+      </menuitem>
+
+      <menuitem id="cmd_borderless">
+        <svg viewBox="0 0 16 16" width="18" height="18"><path fill="none" :stroke="borderlessColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="2 1" d="M0.5 0.5 L15.5 0.5 L15.5 15.5 L0.5 15.5 Z"/></svg>
+        <label>{{ borderlessLabel }}</label>
+      </menuitem>
+
+      <!-- 打开方式: 镜像系统右键"打开方式". openWithApps 由 C++ 按文件扩展名
+           SHAssocEnumHandlers 枚举 + ui_page_set_json 推入. 用固定静态 id 槽
+           (id=1000+k) 而非 v-for —— core-ui 菜单只按静态 id 路由 click, v-for
+           动态项的 :id 不绑定. 静态 menuitem 的 {{}}/v-if 绑定可用.
+           各项 id=1000+k → on_menu_item_ 调 open_with::invoke. "选择其他应用"
+           (id=999) → SHOpenWithDialog. 封顶 12 个 (推荐列表通常 ≤8).
+           各项 <img :src> 显示 app exe 真实图标: C++ update_open_with_ 提取
+           HICON→PNG→ui_asset_register_blob, icon = asset 名 (ow_<ext>_<k>); 提取
+           失败的项 Resolve 不到自动不显示. 图标尺寸走 CSS .ow-ico (统一控
+           width/height + object-fit + flex-shrink). -->
+      <menu v-if="hasImage" :title="$t('menu.open_with')" corner-radius="6">
+        <menuitem id="1000" v-if="openWithApps.length>0"><img :src="openWithApps[0].icon" class="ow-ico"/><label>{{openWithApps[0].name}}</label></menuitem>
+        <menuitem id="1001" v-if="openWithApps.length>1"><img :src="openWithApps[1].icon" class="ow-ico"/><label>{{openWithApps[1].name}}</label></menuitem>
+        <menuitem id="1002" v-if="openWithApps.length>2"><img :src="openWithApps[2].icon" class="ow-ico"/><label>{{openWithApps[2].name}}</label></menuitem>
+        <menuitem id="1003" v-if="openWithApps.length>3"><img :src="openWithApps[3].icon" class="ow-ico"/><label>{{openWithApps[3].name}}</label></menuitem>
+        <menuitem id="1004" v-if="openWithApps.length>4"><img :src="openWithApps[4].icon" class="ow-ico"/><label>{{openWithApps[4].name}}</label></menuitem>
+        <menuitem id="1005" v-if="openWithApps.length>5"><img :src="openWithApps[5].icon" class="ow-ico"/><label>{{openWithApps[5].name}}</label></menuitem>
+        <menuitem id="1006" v-if="openWithApps.length>6"><img :src="openWithApps[6].icon" class="ow-ico"/><label>{{openWithApps[6].name}}</label></menuitem>
+        <menuitem id="1007" v-if="openWithApps.length>7"><img :src="openWithApps[7].icon" class="ow-ico"/><label>{{openWithApps[7].name}}</label></menuitem>
+        <menuitem id="1008" v-if="openWithApps.length>8"><img :src="openWithApps[8].icon" class="ow-ico"/><label>{{openWithApps[8].name}}</label></menuitem>
+        <menuitem id="1009" v-if="openWithApps.length>9"><img :src="openWithApps[9].icon" class="ow-ico"/><label>{{openWithApps[9].name}}</label></menuitem>
+        <menuitem id="1010" v-if="openWithApps.length>10"><img :src="openWithApps[10].icon" class="ow-ico"/><label>{{openWithApps[10].name}}</label></menuitem>
+        <menuitem id="1011" v-if="openWithApps.length>11"><img :src="openWithApps[11].icon" class="ow-ico"/><label>{{openWithApps[11].name}}</label></menuitem>
+        <separator v-if="openWithApps.length"/>
+        <menuitem id="999">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9V5a2 2 0 0 1 2-2h4M15 3h4a2 2 0 0 1 2 2v4M21 15v4a2 2 0 0 1-2 2h-4M9 21H5a2 2 0 0 1-2-2v-4"/></svg>
+          <label>@menu.open_with_other</label>
+        </menuitem>
+      </menu>
+
+      <menu v-if="hasImage" :title="$t('menu.more')" corner-radius="6">
+        <menuitem id="cmd_set_wallpaper">
+          <svg viewBox="0 0 16 16" width="18" height="18"><path fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" d="M2 3 L14 3 A0.5 0.5 0 0 1 14.5 3.5 L14.5 11.5 A0.5 0.5 0 0 1 14 12 L2 12 A0.5 0.5 0 0 1 1.5 11.5 L1.5 3.5 A0.5 0.5 0 0 1 2 3 Z M4 9 L6 7 L8 9 L10 6 L13 9.5 M11 5.5 A0.5 0.5 0 1 1 12 5.5 A0.5 0.5 0 1 1 11 5.5"/></svg>
+          <label>@menu.set_wallpaper</label>
+        </menuitem>
+      </menu>
+
+      <separator/>
+
+      <menuitem id="cmd_exit" shortcut="Esc">
+        <svg viewBox="0 0 24 24" width="18" height="18"><path stroke-linejoin="round" d="M15 12H2m0 0l3.5-3M2 12l3.5 3" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"/><path d="M9.002 7c.012-2.175.109-3.353.877-4.121C10.758 2 12.172 2 15 2h1c2.829 0 4.243 0 5.122.879C22 3.757 22 5.172 22 8v8c0 2.828 0 4.243-.878 5.121c-.769.769-1.947.865-4.122.877M9.002 17c.012 2.175.109 3.353.877 4.121c.641.642 1.568.815 3.121.862" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.5"/></svg>
+        <label>@menu.exit</label>
+      </menuitem>
+    </menu>
+
+    <!-- ============== 鸟瞰图右键菜单 ==============
+         挂在 #minimap widget rclick. 两项: 隐藏鸟瞰图 (HideMinimap=20)
+         + 还原位置 (ResetMinimapPos=22, 把 minimap_offset_x/y 清零让
+         minimap 跳回 CSS-default 右下角). "显示鸟瞰图" 反向操作放在
+         canvas menu 里 v-if minimapHidden 控制. -->
+    <menu trigger="#minimap" event="rclick" corner-radius="6">
+      <menuitem id="cmd_hide_minimap">
+        <!-- eye-off icon -->
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><path d="m2 2l20 20"/></svg>
+        <label>@menu.hide_minimap</label>
+      </menuitem>
+      <menuitem id="cmd_reset_minimap">
+        <!-- corner-arrow / home icon: 箭头指向右下角, 表示 "归位" -->
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l-5 0l0 -5"/><path d="M19 5l-14 14"/><path d="M15 19l5 0l0 -5"/></svg>
+        <label>@menu.reset_minimap</label>
+      </menuitem>
+    </menu>
+
+  </div>
+</template>
+  3�����������c�� ��* �����o ��|��C ��W��p�� ��K�����?�����7 ��� ����� ��{ ��� ��������� ��        �%@          �$@          \@          �@          @          3@          �@          ;@   	       �"@          �@          �@          ,@          @   
+       @          �@          �E@   2O@   O@   �F@   �=@   �=@   
+F@   (O@   �F@   O@   F@   vF@   �<@   F@   �F@   B@   �K@   �=@   >@   (D@   �=@   B@   �A@   lF@   ?@   �F@   �=@   �=@   0q@   `�@   `�@   ��@   ��@   ��@   �j@               

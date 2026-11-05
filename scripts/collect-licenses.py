@@ -52,10 +52,14 @@ def workspace_packages(project: Path) -> set[tuple[str, str]]:
     return result
 
 
-def collect(tree: Path, registry: Path, output: Path, cache: Path | None = None) -> dict:
+def collect(tree: Path, registry: Path, output: Path, cache: Path | None = None,
+            codecs_root: Path | None = None, codec_project: Path | None = None) -> dict:
     packaging.require_plain_ancestors(output)
     if output.exists():
         raise ValueError("Use a fresh license output directory")
+    if codecs_root is None:
+        raise ValueError("CodecsRoot is required; external decoders and their licenses cannot be omitted")
+    codec_records, codec_copies = packaging.codec_inventory(codecs_root, codec_project or PROJECT)
     packaging.require_regular_file(tree)
     packages = sorted(set(re.findall(r"^([\w-]+) v([0-9][^\s]+)", tree.read_text("utf-8-sig"), re.M)))
     if not packages:
@@ -129,13 +133,20 @@ def collect(tree: Path, registry: Path, output: Path, cache: Path | None = None)
                         record["notices"].append(relative)
                 record["cached_notice_provenance"] = copy.deepcopy(old.get("fetched_notice_sources", []))
         records.append(record)
-    result = {"scope": "locked Windows workspace normal and build dependencies",
+    rust_packages = len(records)
+    for source, relative in codec_copies:
+        destination = output / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
+    records.extend(codec_records)
+    result = {"scope": "locked Windows workspace normal/build dependencies and pinned external image decoders",
               "not_legal_review": True, "packages": records, "missing_notice_files": missing,
               "notice_declaration_fallbacks": declarations}
     (output / "inventory.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", "utf-8")
     if missing:
         raise ValueError("Unresolved license notices; inventory saved for inspection: " + "; ".join(missing))
-    return {"packages": len(records), "notices": sum(len(record["notices"]) for record in records),
+    return {"packages": len(records), "rust_packages": rust_packages, "codec_packages": len(codec_records),
+            "notices": sum(len(record.get("notices", [])) + len(record.get("bundled_notices", [])) for record in records),
             "declaration_fallbacks": declarations, "missing": missing}
 
 
@@ -145,8 +156,9 @@ def main(argv=None) -> int:
     parser.add_argument("--registry", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cache", type=Path, default=PROJECT / "third-party-notices")
+    parser.add_argument("--codecs-root", type=Path, required=True)
     args = parser.parse_args(argv)
-    print(json.dumps(collect(args.tree, args.registry, args.output, args.cache), indent=2))
+    print(json.dumps(collect(args.tree, args.registry, args.output, args.cache, args.codecs_root), indent=2))
     return 0
 
 
