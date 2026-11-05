@@ -14,7 +14,9 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows_sys::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, E_NOINTERFACE, E_POINTER, S_OK};
+use windows_sys::Win32::Foundation::{
+    CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_NOINTERFACE, E_POINTER, S_FALSE, S_OK,
+};
 
 use crate::thumb::{ThumbnailProvider, application_path};
 
@@ -48,6 +50,19 @@ struct ClassFactoryVtbl {
     lock_server: LockServerFn,
 }
 
+static OBJECTS: AtomicU32 = AtomicU32::new(0);
+static LOCKS: AtomicU32 = AtomicU32::new(0);
+pub(crate) fn object_created() {
+    OBJECTS.fetch_add(1, Ordering::SeqCst);
+}
+pub(crate) fn object_destroyed() {
+    OBJECTS.fetch_sub(1, Ordering::SeqCst);
+}
+impl Drop for ClassFactory {
+    fn drop(&mut self) {
+        object_destroyed();
+    }
+}
 static FACTORY_VTBL: ClassFactoryVtbl = ClassFactoryVtbl {
     query_interface: factory_query_interface,
     add_ref: factory_add_ref,
@@ -114,9 +129,10 @@ unsafe extern "system" fn factory_create_instance(
     if out.is_null() || iid.is_null() {
         return E_POINTER;
     }
+    unsafe { *out = std::ptr::null_mut() };
     if !outer.is_null() {
         // Aggregation is not supported and must be refused, not ignored.
-        return CLASS_E_CLASSNOTAVAILABLE;
+        return CLASS_E_NOAGGREGATION;
     }
     let executable = factory(pointer).executable.clone();
     // `new` already returns a box: boxing it again would hand COM a pointer to a
@@ -130,7 +146,17 @@ unsafe extern "system" fn factory_create_instance(
 }
 
 unsafe extern "system" fn factory_lock_server(_pointer: *mut c_void, _lock: i32) -> i32 {
-    // The DLL holds no shared state; locking is a no-op that must still succeed.
+    if _lock != 0 {
+        LOCKS.fetch_add(1, Ordering::SeqCst);
+    } else {
+        let mut count = LOCKS.load(Ordering::SeqCst);
+        while count != 0 {
+            match LOCKS.compare_exchange(count, count - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(current) => count = current,
+            }
+        }
+    }
     S_OK
 }
 
@@ -146,6 +172,7 @@ pub unsafe extern "system" fn DllGetClassObject(
         return E_POINTER;
     }
 
+    unsafe { *out = std::ptr::null_mut() };
     // SAFETY: all three pointers were checked for null.
     if unsafe { *clsid } != CLSID_THUMBNAIL {
         return CLASS_E_CLASSNOTAVAILABLE;
@@ -157,6 +184,7 @@ pub unsafe extern "system" fn DllGetClassObject(
     } else {
         application_path(&dll)
     };
+    object_created();
     let factory_box = Box::new(ClassFactory {
         vtbl: &FACTORY_VTBL,
         refs: AtomicU32::new(1),
@@ -170,10 +198,14 @@ pub unsafe extern "system" fn DllGetClassObject(
     status
 }
 
-/// No objects are cached between calls, so unloading is always safe.
+/// Unloading is safe only after all objects and server locks are released.
 #[unsafe(no_mangle)]
 pub extern "system" fn DllCanUnloadNow() -> i32 {
-    0 // S_FALSE
+    if OBJECTS.load(Ordering::SeqCst) == 0 && LOCKS.load(Ordering::SeqCst) == 0 {
+        S_OK
+    } else {
+        S_FALSE
+    }
 }
 
 /// Registration is performed by the application through [`crate::registry`].
@@ -194,14 +226,15 @@ pub extern "system" fn DllUnregisterServer() -> i32 {
 /// would point at the shell — and the application would appear to live there.
 fn current_module_path() -> PathBuf {
     use windows_sys::Win32::System::LibraryLoader::{
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleFileNameW, GetModuleHandleExW,
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
     };
     let mut module: *mut core::ffi::c_void = std::ptr::null_mut();
     // SAFETY: the address of a function in this module is the documented way to name
     // it without an already-loaded handle.
     let ok = unsafe {
         GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
             (DllCanUnloadNow as *const ()).cast::<u16>(),
             &mut module,
         )
@@ -224,6 +257,7 @@ mod tests {
 
     #[test]
     fn the_class_factory_refuses_unknown_interfaces() {
+        object_created();
         let factory = Box::into_raw(Box::new(ClassFactory {
             vtbl: &FACTORY_VTBL,
             refs: AtomicU32::new(1),
@@ -241,7 +275,9 @@ mod tests {
     }
 
     #[test]
-    fn dll_can_unload_now_reports_s_false() {
-        assert_eq!(DllCanUnloadNow(), 0);
+    fn a_server_lock_prevents_unloading() {
+        unsafe { factory_lock_server(std::ptr::null_mut(), 1) };
+        assert_eq!(DllCanUnloadNow(), S_FALSE);
+        unsafe { factory_lock_server(std::ptr::null_mut(), 0) };
     }
 }

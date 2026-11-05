@@ -2127,6 +2127,7 @@ version = "0.7.0"
 name = "gloamere-shell"
 version = "0.7.0"
 dependencies = [
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 

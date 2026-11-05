@@ -18,9 +18,9 @@ use std::ffi::{OsString, c_void};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{E_NOTIMPL, E_POINTER, S_OK};
+use windows_sys::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, E_POINTER, S_OK};
 use windows_sys::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, CBM_INIT, CreateDIBitmap, DIB_RGB_COLORS, DeleteObject, HBITMAP,
+    BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP,
 };
 
 /// `IID_IUnknown`.
@@ -50,7 +50,7 @@ const IID_THUMBNAIL_PROVIDER: Guid = Guid {
 };
 
 /// `WTSAT_ARGB`: the bitmap carries a real alpha channel.
-const WTSAT_ARGB: u32 = 1;
+const WTSAT_ARGB: u32 = 2;
 
 /// A child that outlives this budget is killed and the thumbnail is refused.
 const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(8);
@@ -65,10 +65,11 @@ struct Guid {
 }
 
 /// One provider instance. The vtable pointer must stay first: COM casts the interface
-/// pointer straight back to this struct.
+/// pointer to the interface header, which stores its owning provider.
 #[repr(C)]
 pub struct ThumbnailProvider {
-    vtbl: *const ThumbnailProviderVtbl,
+    initializer: Interface,
+    thumbnail: Interface,
     refs: std::sync::atomic::AtomicU32,
     source: std::sync::Mutex<Option<PathBuf>>,
     executable: PathBuf,
@@ -83,26 +84,41 @@ type InitializeFn = unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i
 // no window handle — an extra parameter here would shift every argument on x64.
 type GetThumbnailFn = unsafe extern "system" fn(*mut c_void, u32, *mut HBITMAP, *mut u32) -> i32;
 
+// The headers share a layout, but each interface has its own SDK vtable.
 #[repr(C)]
-struct ThumbnailProviderVtbl {
+struct Interface {
+    vtbl: *const c_void,
+    owner: *mut ThumbnailProvider,
+}
+#[repr(C)]
+struct InitializeVtbl {
     query_interface: QueryInterfaceFn,
     add_ref: AddRefFn,
     release: ReleaseFn,
     initialize: InitializeFn,
+}
+#[repr(C)]
+struct ThumbnailVtbl {
+    query_interface: QueryInterfaceFn,
+    add_ref: AddRefFn,
+    release: ReleaseFn,
     get_thumbnail: GetThumbnailFn,
 }
-
-static THUMBNAIL_VTBL: ThumbnailProviderVtbl = ThumbnailProviderVtbl {
+static INITIALIZE_VTBL: InitializeVtbl = InitializeVtbl {
     query_interface,
     add_ref,
     release,
     initialize,
+};
+static THUMBNAIL_VTBL: ThumbnailVtbl = ThumbnailVtbl {
+    query_interface,
+    add_ref,
+    release,
     get_thumbnail,
 };
-
 fn this<'a>(pointer: *mut c_void) -> &'a ThumbnailProvider {
-    // SAFETY: every entry point receives the pointer this module handed to COM.
-    unsafe { &*(pointer as *const ThumbnailProvider) }
+    // SAFETY: COM receives only headers belonging to a live provider.
+    unsafe { &*(*(pointer.cast::<Interface>())).owner }
 }
 
 unsafe extern "system" fn query_interface(
@@ -119,16 +135,22 @@ unsafe extern "system" fn query_interface(
         return E_POINTER;
     }
     // SAFETY: `iid` is non-null by the check above.
-    let requested = unsafe { *iid };
+    let requested = unsafe { iid.read_unaligned() };
     if requested != IID_IUNKNOWN
         && requested != IID_INITIALIZE_WITH_FILE
         && requested != IID_THUMBNAIL_PROVIDER
     {
-        return E_NOTIMPL;
+        return E_NOINTERFACE;
     }
     unsafe { add_ref(pointer) };
-    // SAFETY: the interface pointer is the object pointer for every supported vtable.
-    unsafe { *out = pointer };
+    let provider = this(pointer);
+    let interface = if requested == IID_THUMBNAIL_PROVIDER {
+        &provider.thumbnail
+    } else {
+        &provider.initializer
+    };
+    // SAFETY: interface headers stay at stable addresses until the last release.
+    unsafe { *out = std::ptr::from_ref(interface).cast_mut().cast() };
     S_OK
 }
 
@@ -147,7 +169,7 @@ unsafe extern "system" fn release(pointer: *mut c_void) -> u32 {
         .saturating_sub(1);
     if remaining == 0 {
         // SAFETY: the count reached zero, so no other reference can observe the box.
-        drop(unsafe { Box::from_raw(pointer as *mut ThumbnailProvider) });
+        drop(unsafe { Box::from_raw((*(pointer.cast::<Interface>())).owner) });
     }
     remaining
 }
@@ -200,8 +222,12 @@ unsafe extern "system" fn get_thumbnail(
 
 /// Run the application headless and turn its BMP into an `HBITMAP`.
 fn render_thumbnail(executable: &Path, source: &Path, edge: u32) -> Option<HBITMAP> {
-    let scratch =
-        std::env::temp_dir().join(format!("gloamere-thumb-{}-{edge}.bmp", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let scratch = std::env::temp_dir().join(format!(
+        "gloamere-thumb-{}-{sequence}.bmp",
+        std::process::id()
+    ));
     let _ = std::fs::remove_file(&scratch);
     let mut arguments: Vec<OsString> = vec![
         OsString::from("--thumbnail"),
@@ -210,7 +236,9 @@ fn render_thumbnail(executable: &Path, source: &Path, edge: u32) -> Option<HBITM
         scratch.as_os_str().to_os_string(),
     ];
     arguments.shrink_to_fit();
+    use std::os::windows::process::CommandExt;
     let mut child = std::process::Command::new(executable)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .args(&arguments)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -263,8 +291,15 @@ pub fn bitmap_from_bmp(bytes: &[u8]) -> Option<HBITMAP> {
     if width <= 0 || height <= 0 || bits != 32 {
         return None;
     }
-    let pixels = width as usize * height as usize * 4;
-    if bytes.len() < offset.checked_add(pixels)? {
+    let pixels = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if offset < 54
+        || bytes[26..28] != 1u16.to_le_bytes()
+        || bytes[30..34] != 0u32.to_le_bytes()
+        || pixels > u32::MAX as usize
+        || bytes.len() < offset.checked_add(pixels)?
+    {
         return None;
     }
     let info = BITMAPINFO {
@@ -280,19 +315,24 @@ pub fn bitmap_from_bmp(bytes: &[u8]) -> Option<HBITMAP> {
         },
         ..unsafe { std::mem::zeroed() }
     };
-    // SAFETY: the pixel buffer outlives the call and `CreateDIBitmap` copies it; a
-    // null HDC is legal for a 32-bit DIB and picks the compatible screen format.
+    let mut bits = std::ptr::null_mut();
+    // SAFETY: GDI allocates a 32-bit DIB section of the validated size, preserving alpha.
     let bitmap = unsafe {
-        CreateDIBitmap(
+        CreateDIBSection(
             std::ptr::null_mut(),
-            &info.bmiHeader,
-            CBM_INIT as u32,
-            bytes[offset..].as_ptr().cast::<c_void>(),
             &info,
             DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
         )
     };
-    if bitmap.is_null() { None } else { Some(bitmap) }
+    if bitmap.is_null() {
+        return None;
+    }
+    // SAFETY: the DIB owns `pixels` writable bytes and the input length was checked.
+    unsafe { std::ptr::copy_nonoverlapping(bytes[offset..].as_ptr(), bits.cast(), pixels) };
+    Some(bitmap)
 }
 
 /// Release a bitmap obtained from [`bitmap_from_bmp`].
@@ -300,7 +340,7 @@ pub fn bitmap_from_bmp(bytes: &[u8]) -> Option<HBITMAP> {
 /// # Safety
 /// `bitmap` must come from [`bitmap_from_bmp`] and must not be released twice.
 pub unsafe fn delete_bitmap(bitmap: HBITMAP) {
-    // SAFETY: the handle came from `CreateDIBitmap` and is released exactly once.
+    // SAFETY: the handle came from `CreateDIBSection` and is released exactly once.
     unsafe {
         DeleteObject(bitmap);
     }
@@ -325,12 +365,30 @@ pub fn application_path(dll: &Path) -> PathBuf {
 impl ThumbnailProvider {
     /// Allocate one provider with a single reference, as COM expects.
     pub fn new(executable: PathBuf) -> Box<Self> {
-        Box::new(Self {
-            vtbl: &THUMBNAIL_VTBL,
+        let mut provider = Box::new(Self {
+            initializer: Interface {
+                vtbl: std::ptr::from_ref(&INITIALIZE_VTBL).cast(),
+                owner: std::ptr::null_mut(),
+            },
+            thumbnail: Interface {
+                vtbl: std::ptr::from_ref(&THUMBNAIL_VTBL).cast(),
+                owner: std::ptr::null_mut(),
+            },
             refs: std::sync::atomic::AtomicU32::new(1),
             source: std::sync::Mutex::new(None),
             executable,
-        })
+        });
+        let owner = std::ptr::from_mut(&mut *provider);
+        provider.initializer.owner = owner;
+        provider.thumbnail.owner = owner;
+        crate::dll::object_created();
+        provider
+    }
+}
+
+impl Drop for ThumbnailProvider {
+    fn drop(&mut self) {
+        crate::dll::object_destroyed();
     }
 }
 
@@ -406,7 +464,8 @@ mod tests {
             // SAFETY: `raw` came from `ThumbnailProvider::new` and stays live.
             let status = unsafe { query_interface(raw, &iid, &mut out) };
             assert_eq!(status, S_OK, "interface rejected: {iid:?}");
-            assert_eq!(out, raw, "the interface pointer is the object pointer");
+            assert!(!out.is_null());
+            assert!(std::ptr::eq(this(out), this(raw)));
             // SAFETY: drop the reference taken by query_interface.
             unsafe { release_raw(raw) };
         }
