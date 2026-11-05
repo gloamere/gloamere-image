@@ -19,6 +19,9 @@ mod menu_ui;
 pub(crate) mod probe_ui;
 #[path = "app_rename.rs"]
 mod rename_ui;
+#[cfg(windows)]
+#[path = "app_shell.rs"]
+mod shell_ui;
 #[path = "app_stickers.rs"]
 mod stickers_ui;
 #[path = "app_tiff.rs"]
@@ -389,6 +392,8 @@ struct ThumbnailEntry {
 
 pub struct ImageApp {
     #[cfg(windows)]
+    shell_settings: shell_ui::Settings,
+    #[cfg(windows)]
     probe: Option<probe_ui::Probe>,
     brand_texture: egui::TextureHandle,
     loader: Loader,
@@ -692,6 +697,8 @@ impl ImageApp {
         smoke: Option<Smoke>,
     ) -> Self {
         let mut app = Self {
+            #[cfg(windows)]
+            shell_settings: shell_ui::Settings::default(),
             #[cfg(windows)]
             probe: None,
             brand_texture: viewer_ui::load_brand_texture(&ctx),

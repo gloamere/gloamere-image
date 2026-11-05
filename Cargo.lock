@@ -2913,6 +2913,7 @@ dependencies = [
  "env_logger",
  "flate2",
  "gif",
+ "gloamere-shell",
  "gloamere-ui-probe",
  "image",
  "image-webp",

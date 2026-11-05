@@ -12,8 +12,8 @@ use crate::assoc::{self, ExtensionState, Owner, PROGID_PREFIX, Plan};
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ, RegCloseKey, RegCreateKeyW, RegDeleteTreeW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
+    RegCreateKeyW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 
 const CLASSES_ROOT: &str = r"Software\Classes";
@@ -211,9 +211,8 @@ pub fn apply(plan: &Plan, executable: &str) -> ApplyReport {
 const THUMBNAIL_HANDLER: &str = "{E357FCCD-A995-4576-B01F-234630154E96}";
 
 fn write_named(subkey: &str, name: &str, value: &str) -> Result<(), RegistryError> {
-    write_default(subkey, value)?;
     if name.is_empty() {
-        return Ok(());
+        return write_default(subkey, value);
     }
     let path = wide(&format!(r"{CLASSES_ROOT}\{subkey}"));
     let mut key: HKEY = std::ptr::null_mut();
@@ -299,25 +298,55 @@ pub fn register_thumbnail(extension: &str, dll: &str) -> Result<(), RegistryErro
         code: 0,
         context: "扩展名不合法",
     })?;
+    register_thumbnail_class(&format!(r"CLSID\{}", assoc::THUMBNAIL_CLSID), dll)?;
     write_default(
         &format!(r"{normalized}\ShellEx\{THUMBNAIL_HANDLER}"),
         assoc::THUMBNAIL_CLSID,
-    )?;
+    )
+}
+
+fn register_thumbnail_class(class: &str, dll: &str) -> Result<(), RegistryError> {
+    write_named(class, "", "gloamere-image thumbnail provider")?;
+    write_named(&format!(r"{class}\InprocServer32"), "", dll)?;
     write_named(
-        &format!(r"CLSID\{}", assoc::THUMBNAIL_CLSID),
-        "",
-        "gloamere-image thumbnail provider",
-    )?;
-    write_named(
-        &format!(r"CLSID\{}\InprocServer32", assoc::THUMBNAIL_CLSID),
-        "",
-        dll,
-    )?;
-    write_named(
-        &format!(r"CLSID\{}\InprocServer32", assoc::THUMBNAIL_CLSID),
+        &format!(r"{class}\InprocServer32"),
         "ThreadingModel",
         "Apartment",
-    )
+    )?;
+    // File-only initialization needs the SDK-documented in-process activation.
+    // Image decoding still runs exclusively in our disposable child process.
+    let path = wide(&format!(r"{CLASSES_ROOT}\{class}"));
+    let mut key = std::ptr::null_mut();
+    // SAFETY: the class key was created above and all buffers are terminated.
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_SET_VALUE, &mut key) };
+    if status != ERROR_SUCCESS {
+        return Err(RegistryError {
+            code: status,
+            context: "打开缩略图类注册项",
+        });
+    }
+    let name = wide("DisableProcessIsolation");
+    let value = 1u32.to_le_bytes();
+    // SAFETY: four bytes encode one REG_DWORD; the key is owned and closed once.
+    let status = unsafe {
+        RegSetValueExW(
+            key,
+            name.as_ptr(),
+            0,
+            REG_DWORD,
+            value.as_ptr(),
+            value.len() as u32,
+        )
+    };
+    unsafe { RegCloseKey(key) };
+    if status != ERROR_SUCCESS {
+        return Err(RegistryError {
+            code: status,
+            context: "设置缩略图文件初始化",
+        });
+    }
+    Ok(())
 }
 
 /// Remove our thumbnail handler for `extension`, leaving a foreign one alone.
@@ -343,5 +372,83 @@ pub fn notify_shell() {
             std::ptr::null::<c_void>(),
             std::ptr::null::<c_void>(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threading_model_does_not_overwrite_the_dll_default_value() {
+        let key = format!(
+            "GloamereImage.Test.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                delete_tree(&self.0).expect("remove isolated test key");
+            }
+        }
+        let _cleanup = Cleanup(key.clone());
+        register_thumbnail_class(&key, r"F:\example\gloamere_shell.dll").unwrap();
+        let path = format!(r"{key}\InprocServer32");
+        write_named(&path, "", r"F:\example\gloamere_shell.dll").unwrap();
+        write_named(&path, "ThreadingModel", "Apartment").unwrap();
+        let path = wide(&format!(r"{CLASSES_ROOT}\{path}"));
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut handle) },
+            ERROR_SUCCESS
+        );
+        let mut buffer = [0u16; 256];
+        let mut length = std::mem::size_of_val(&buffer) as u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                handle,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut length,
+            )
+        };
+        unsafe { RegCloseKey(handle) };
+        assert_eq!(status, ERROR_SUCCESS);
+        assert_eq!(
+            String::from_utf16_lossy(&buffer[..length as usize / 2 - 1]),
+            r"F:\example\gloamere_shell.dll"
+        );
+        let path = wide(&format!(r"{CLASSES_ROOT}\{key}"));
+        assert_eq!(
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut handle) },
+            ERROR_SUCCESS
+        );
+        let mut value = 0u32;
+        let mut length = 4;
+        let mut kind = 0;
+        let name = wide("DisableProcessIsolation");
+        let status = unsafe {
+            RegQueryValueExW(
+                handle,
+                name.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                std::ptr::from_mut(&mut value).cast(),
+                &mut length,
+            )
+        };
+        unsafe { RegCloseKey(handle) };
+        assert_eq!(
+            status, ERROR_SUCCESS,
+            "file initialization requires the documented isolation opt-out"
+        );
+        assert_eq!(kind, REG_DWORD);
+        assert_eq!(value, 1);
     }
 }

@@ -290,6 +290,10 @@ impl ImageApp {
             viewer_ui::probe_collapsing(ui, "应用与组件更新", |ui| {
                 self.update_settings_ui(ui)
             });
+            #[cfg(windows)]
+            viewer_ui::probe_collapsing(ui, "资源管理器缩略图", |ui| {
+                self.shell_settings_ui(ui)
+            });
             ui.label("画布背景");
             egui::Grid::new("canvas-background-menu")
                 .num_columns(2)

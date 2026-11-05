@@ -6,6 +6,7 @@
 //! testable without a registry.
 
 pub mod assoc;
+pub mod selection;
 
 #[cfg(windows)]
 pub mod dll;
