@@ -52,12 +52,16 @@ def save_image(path: Path, bgr: np.ndarray, alpha: np.ndarray | None, quality: i
     out = bgr if alpha is None else np.dstack([bgr, alpha])
     path.parent.mkdir(parents=True, exist_ok=True)
     ext = path.suffix.lower()
-    if ext in (".jpg", ".jpeg"):
-        cv2.imwrite(str(path), bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
-    elif ext == ".png":
-        cv2.imwrite(str(path), out, [int(cv2.IMWRITE_PNG_COMPRESSION), 6])
-    else:
-        cv2.imwrite(str(path), out)
+    jpeg = ext in (".jpg", ".jpeg")
+    params = [int(cv2.IMWRITE_JPEG_QUALITY), quality] if jpeg else []
+    try:
+        ok, encoded = cv2.imencode(ext, bgr if jpeg else out, params)
+        if not ok:
+            sys.exit(f"cannot encode image: {path}")
+        with path.open("xb") as dest:
+            dest.write(encoded.tobytes())
+    except (cv2.error, OSError) as error:
+        sys.exit(f"cannot save {path}: {error}")
 
 
 # --------------------------------------------------------------------------- #
@@ -69,12 +73,13 @@ def parse_rects(values: list[str], shape: tuple[int, int]) -> np.ndarray:
     for v in values:
         try:
             x, y, rw, rh = (int(float(n)) for n in v.split(","))
-        except ValueError:
+        except (ValueError, OverflowError):
             sys.exit(f"bad --rect '{v}', expected x,y,w,h")
         x0, y0 = max(0, x), max(0, y)
         x1, y1 = min(w, x + rw), min(h, y + rh)
-        if x1 > x0 and y1 > y0:
-            mask[y0:y1, x0:x1] = 255
+        if x1 <= x0 or y1 <= y0:
+            sys.exit(f"empty or out-of-bounds rectangle: {v}")
+        mask[y0:y1, x0:x1] = 255
     return mask
 
 
@@ -127,14 +132,13 @@ def estimate_sigma(gray: np.ndarray, valid: np.ndarray) -> float:
         return 2.0
     sample = sample[np.random.default_rng(0).choice(sample.size, 200_000, replace=False)] \
         if sample.size > 200_000 else sample
-    resid = cv2.medianBlur(sample.reshape(1, -1).astype(np.uint8), 3).astype(np.float32).ravel()
-    # medianBlur is not useful on a 1-D strip; use plain high-pass instead
     resid = sample.astype(np.float32) - np.median(sample)
     mad = np.median(np.abs(resid - np.median(resid)))
     return float(np.clip(1.4826 * mad, 0.4, 8.0))
 
 
-def local_paper(bgr: np.ndarray, mask: np.ndarray, ksize: int = 41) -> np.ndarray:
+def local_paper(bgr: np.ndarray, mask: np.ndarray, fallback: np.ndarray,
+                ksize: int = 41) -> np.ndarray:
     """Smooth paper-colour field sampled only from pixels outside the mask."""
     m = (mask == 0).astype(np.uint8)
     src = bgr.astype(np.float32) * m[:, :, None]
@@ -142,7 +146,8 @@ def local_paper(bgr: np.ndarray, mask: np.ndarray, ksize: int = 41) -> np.ndarra
     k = (ksize | 1, ksize | 1)
     num = cv2.blur(src, k)
     den = cv2.blur(wgt, k)[:, :, None]
-    return num / np.maximum(den, 1e-6)
+    # A wide selection can hide every paper sample in a neighbourhood.
+    return np.divide(num, den, out=fallback.copy(), where=den > 1e-6)
 
 
 def reconstruct(bgr: np.ndarray, mask: np.ndarray, method: str, radius: int,
@@ -151,9 +156,11 @@ def reconstruct(bgr: np.ndarray, mask: np.ndarray, method: str, radius: int,
             "mixed": cv2.INPAINT_NS}[method]
     base_mask = (mask > 0).astype(np.uint8) * 255
     out = cv2.inpaint(bgr, base_mask, radius, flag).astype(np.float32)
+    if method == "mixed":
+        out = 0.5 * (out + cv2.inpaint(bgr, base_mask, radius, cv2.INPAINT_TELEA))
 
     if flatten:
-        paper = local_paper(bgr, base_mask, ksize=max(31, radius * 6 + 1))
+        paper = local_paper(bgr, base_mask, out, ksize=max(31, radius * 6 + 1))
         # keep the inpainted low-frequency structure, force the paper colour
         blend = cv2.GaussianBlur(out, (0, 0), max(2.0, radius * 0.8))
         out = np.where((base_mask > 0)[:, :, None], 0.75 * paper + 0.25 * blend, out)
@@ -205,6 +212,18 @@ def main() -> int:
     ap.add_argument("--debug-mask", type=Path, help="write the final mask")
     ap.add_argument("--preview", type=Path, help="write mask-overlay vs result stack")
     args = ap.parse_args()
+    if not (0 <= args.grow <= 128 and 1 <= args.radius <= 128
+            and 0 <= args.feather <= 128 and 1 <= args.quality <= 100
+            and 0 <= args.ink_delta <= 255):
+        ap.error("invalid grow, radius, feather, quality or ink threshold")
+    if args.mask and args.rect:
+        ap.error("choose --mask or --rect, not both")
+    out = args.out or args.image.with_name(f"{args.image.stem}-clean.png")
+    if args.debug_mask:
+        args.debug_mask = args.debug_mask.with_suffix(".png")
+    outputs = [p.resolve() for p in (out, args.debug_mask, args.preview) if p]
+    if len(set(outputs)) != len(outputs) or any(p.exists() for p in outputs):
+        ap.error("output paths must be distinct new files")
 
     bgr, alpha = load_image(args.image)
     h, w = bgr.shape[:2]
@@ -217,13 +236,15 @@ def main() -> int:
         ap.error("give --mask or at least one --rect")
 
     if args.auto:
-        seed = mask.copy() if mask.any() else np.full((h, w), 255, np.uint8)
-        ink = ink_mask(bgr, seed, args.ink_delta, args.colored_ink)
-        mask = cv2.bitwise_or(mask, ink) if mask.any() else ink
-
-    mask = refine_mask(mask, args.grow)
+        roi = mask
+        ink = ink_mask(bgr, roi, args.ink_delta, args.colored_ink)
+        mask = cv2.bitwise_and(roi, refine_mask(ink, args.grow))
+    else:
+        mask = refine_mask(mask, args.grow)
     if not mask.any():
-        sys.exit("empty mask: nothing selected (widen --ink-delta or pass an explicit --rect)")
+        sys.exit("empty mask: no marks selected")
+    if mask.all():
+        sys.exit("the mask covers the entire image; no background is available")
 
     ys, xs = np.where(mask > 0)
     print(f"mask: {int((mask > 0).sum())} px  bbox x={xs.min()}..{xs.max()} y={ys.min()}..{ys.max()}")
@@ -232,7 +253,8 @@ def main() -> int:
                          not args.no_flatten, not args.no_grain)
     result = composite(bgr, filled, mask, args.feather)
 
-    out = args.out or args.image.with_name(f"{args.image.stem}-clean.png")
+    if args.auto:
+        result[roi == 0] = bgr[roi == 0]
     save_image(out, result, alpha, args.quality)
     print(f"wrote {out}")
 
