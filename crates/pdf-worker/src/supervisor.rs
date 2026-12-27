@@ -56,32 +56,63 @@ pub fn run(
     arguments: &[String],
     timeout: Duration,
 ) -> Result<RunOutcome, RunError> {
-    let mut child = Command::new(executable)
+    run_controlled(executable, arguments, timeout, |_| Ok(()), || false)
+}
+
+/// Keep the parent's process guard alive through exit and reap a cancelled job.
+pub fn run_controlled<S: AsRef<std::ffi::OsStr>, G>(
+    executable: &Path,
+    arguments: &[S],
+    timeout: Duration,
+    attach: impl FnOnce(&Child) -> io::Result<G>,
+    cancelled: impl Fn() -> bool,
+) -> Result<RunOutcome, RunError> {
+    let mut command = Command::new(executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command
         .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(RunError::Spawn)?;
-    wait_with_deadline(&mut child, timeout)
-}
-
-fn wait_with_deadline(child: &mut Child, timeout: Duration) -> Result<RunOutcome, RunError> {
+    let _guard = match attach(&child) {
+        Ok(guard) => guard,
+        Err(error) => {
+            terminate(&mut child)?;
+            return Err(RunError::Spawn(error));
+        }
+    };
     let started = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(RunOutcome::Exited(status)),
             Ok(None) => {}
-            Err(error) => return Err(RunError::Wait(error)),
+            Err(error) => {
+                terminate(&mut child)?;
+                return Err(RunError::Wait(error));
+            }
+        }
+        if cancelled() {
+            terminate(&mut child)?;
+            return Err(RunError::Wait(io::ErrorKind::Interrupted.into()));
         }
         if started.elapsed() >= timeout {
-            // `kill` only signals; reaping happens below so no zombie survives.
-            child.kill().map_err(RunError::Kill)?;
-            let _ = child.wait();
+            terminate(&mut child)?;
             return Ok(RunOutcome::TimedOut);
         }
         std::thread::sleep(POLL_INTERVAL);
     }
+}
+
+fn terminate(child: &mut Child) -> Result<(), RunError> {
+    child.kill().map_err(RunError::Kill)?;
+    child.wait().map_err(RunError::Wait)?;
+    Ok(())
 }
 
 /// Where a page raster is written. The helper never receives a path it can pick.

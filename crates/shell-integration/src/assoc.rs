@@ -69,11 +69,16 @@ pub fn groups() -> &'static [Group] {
 ///
 /// Windows already renders JPEG/PNG/BMP/GIF/TIFF/ICO thumbnails through WIC, so
 /// claiming those would only add a handler that produces the same picture — and a
-/// handler that fails would *replace* a working preview. These are the formats WIC
-/// cannot open: camera RAW, HEIF/HEIC, PSD/PSB, EPS/AI, TGA and (usually) JXL.
+/// handler that fails would *replace* a working preview. Offer only decoders
+/// that are wired to the headless thumbnail pipeline.
 pub const THUMBNAIL_EXTENSIONS: &[&str] = &[
-    ".psd", ".psb", ".eps", ".ai", ".cr2", ".cr3", ".nef", ".arw", ".dng", ".raf", ".rw2", ".orf",
-    ".pef", ".srw", ".heic", ".heif", ".jxl", ".tga",
+    ".cr2", ".nef", ".arw", ".dng", ".heic", ".heif", ".avif", ".apng", ".pdf",
+];
+
+/// Earlier versions offered these even though there was no working decoder.
+/// A user may still remove an old registration, but never enable a new one.
+pub const LEGACY_THUMBNAIL_EXTENSIONS: &[&str] = &[
+    ".psd", ".psb", ".eps", ".ai", ".cr3", ".raf", ".rw2", ".orf", ".pef", ".srw", ".jxl", ".tga",
 ];
 
 /// True when Explorer cannot produce this thumbnail without us.
@@ -337,7 +342,14 @@ mod tests {
         ] {
             assert!(!needs_thumbnail_handler(native), "{native} is WIC native");
         }
-        for ours in [".psd", ".PSB", "cr3", ".heic", ".jxl", ".tga", ".eps"] {
+        for inactive in [
+            ".psd", ".PSB", "cr3", ".jxl", ".tga", ".eps", ".raf", ".orf",
+        ] {
+            assert!(!needs_thumbnail_handler(inactive));
+        }
+        for ours in [
+            ".dng", ".cr2", ".arw", ".nef", ".heic", ".heif", ".avif", ".pdf", ".apng",
+        ] {
             assert!(needs_thumbnail_handler(ours), "{ours} needs our handler");
         }
         assert!(!needs_thumbnail_handler(".."));

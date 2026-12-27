@@ -866,15 +866,8 @@ fn draw_sticker(
     if let Some(colors) = checker {
         viewer_ui::paint_checker(&painter, image_rect, colors);
     }
-    let scale =
-        image_rect.size() / Vec2::new(snapshot.dimensions[0] as f32, snapshot.dimensions[1] as f32);
     for tile in &snapshot.tiles {
-        // `scale` maps base pixels to screen; `tile.scale` maps level pixels to base.
-        let step = scale * tile.scale;
-        let rect = Rect::from_min_size(
-            image_rect.min + Vec2::new(tile.x as f32, tile.y as f32) * step,
-            Vec2::new(tile.w as f32, tile.h as f32) * step,
-        );
+        let rect = tile.destination(image_rect);
         if rect.intersects(area) {
             painter.image(
                 tile.texture.id(),
@@ -1236,7 +1229,6 @@ mod tests {
             y: 0,
             w: 2,
             h: 2,
-            scale: 1.0,
         };
         (tile, budget)
     }

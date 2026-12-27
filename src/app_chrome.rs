@@ -176,20 +176,14 @@ impl ImageApp {
                 );
                 let list_rect =
                     Rect::from_min_size(Pos2::new(area.left() + LIST_LEFT, y), Vec2::splat(BUTTON));
-                let list_enabled = !self.path_dialog
-                    && !self.export_dialog
-                    && self.error.is_none()
-                    && self.pending_intent.is_none()
-                    && !self.extract_dialog
-                    && self.ai_view.confirm.is_none()
-                    && !self.rename.blocks_document();
+                let list_enabled = !self.dialog_open();
                 if ui
                     .add_enabled_ui(list_enabled, |ui| {
                         button(
                             ui,
                             list_rect,
-                            ChromeIcon::List(self.preferences.list_visible),
-                            if self.preferences.list_visible {
+                            ChromeIcon::List(self.list_selected(area.width())),
+                            if self.list_selected(area.width()) {
                                 "隐藏图片列表"
                             } else {
                                 "显示图片列表"
@@ -199,7 +193,7 @@ impl ImageApp {
                     .inner
                     .clicked()
                 {
-                    self.toggle_list();
+                    self.toggle_visible_list(area.width());
                 }
                 let title = format!(
                     "{}{}",
@@ -231,10 +225,10 @@ impl ImageApp {
                         data.insert_temp(egui::Id::new("viewer-command-focus"), response.id)
                     });
                 }
-                if response.double_clicked() && !self.rename.blocks_document() {
+                if response.double_clicked() && !self.document_blocked() {
                     self.begin_rename();
                 } else if response.drag_started_by(egui::PointerButton::Primary)
-                    && !self.rename.blocks_document()
+                    && !self.document_blocked()
                 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }

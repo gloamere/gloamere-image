@@ -78,4 +78,27 @@ fn sdk_com_sequence_returns_a_real_thumbnail() {
         "{stdout}"
     );
     println!("{stdout}");
+
+    // Ordinary upgrades keep a frozen launcher. In the installed layout even a
+    // launcher without thumbnail support must resolve to the current UI worker.
+    let runtime = directory.path().join("runtime");
+    let ui = profile.join("gloamere-image-ui.exe");
+    if ui.is_file() {
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::copy(ui, runtime.join("gloamere-image-ui.exe")).unwrap();
+        std::fs::write(
+            directory.path().join("gloamere-image.exe"),
+            b"older launcher",
+        )
+        .unwrap();
+        let output = Command::new(directory.path().join("thumbnail_probe.exe"))
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "installed COM probe failed: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
 }

@@ -32,22 +32,22 @@ pub fn halve(source: &RgbaImage, cancel: &Cancellation) -> Result<RgbaImage> {
             let p10 = &src[y0 * row_stride + x1 * 4..][..4];
             let p01 = &src[y1 * row_stride + x0 * 4..][..4];
             let p11 = &src[y1 * row_stride + x1 * 4..][..4];
-            let mut sum = [0u32; 4];
-            for (index, channel) in sum.iter_mut().enumerate() {
-                *channel = u32::from(p00[index])
-                    + u32::from(p10[index])
-                    + u32::from(p01[index])
-                    + u32::from(p11[index]);
-            }
+            // Average in premultiplied space. Transparent RGB must not leak
+            // into the edge of a visible shape in the lower-resolution view.
+            let alpha =
+                u32::from(p00[3]) + u32::from(p10[3]) + u32::from(p01[3]) + u32::from(p11[3]);
+            let channel = |i: usize| {
+                if alpha == 0 {
+                    return 0;
+                }
+                let weighted = |p: &[u8]| u32::from(p[i]) * u32::from(p[3]);
+                ((weighted(p00) + weighted(p10) + weighted(p01) + weighted(p11) + alpha / 2)
+                    / alpha) as u8
+            };
             out.put_pixel(
                 x,
                 y,
-                image::Rgba([
-                    ((sum[0] + 2) / 4) as u8,
-                    ((sum[1] + 2) / 4) as u8,
-                    ((sum[2] + 2) / 4) as u8,
-                    ((sum[3] + 2) / 4) as u8,
-                ]),
+                image::Rgba([channel(0), channel(1), channel(2), ((alpha + 2) / 4) as u8]),
             );
         }
     }
@@ -114,6 +114,14 @@ mod tests {
         let quarter = downsample_rgba(&source, 2, &cancel).expect("downsample");
         assert_eq!(quarter.dimensions(), (1, 1));
         assert_eq!(quarter.get_pixel(0, 0)[0], 100);
+    }
+
+    #[test]
+    fn transparent_neighbors_do_not_tint_visible_edges() {
+        let mut source = RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 0]));
+        source.put_pixel(0, 0, image::Rgba([0, 0, 255, 255]));
+        let reduced = halve(&source, &Cancellation::default()).unwrap();
+        assert_eq!(reduced.get_pixel(0, 0).0, [0, 0, 255, 64]);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "gloamere-shell"
 version = "0.7.0"
 edition = "2024"
@@ -10,8 +10,6 @@ description = "Shell integration plan for gloamere-image: file associations and 
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-
-[dev-dependencies]
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]

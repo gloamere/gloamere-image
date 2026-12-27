@@ -70,7 +70,8 @@ impl ImageApp {
                 .to_string_lossy()
                 .into_owned()
         };
-        self.preview_matte = None;
+        self.preview_key = None;
+        self.export_draft.cancel();
         self.preview_texture = None;
         self.preview_reservation = None;
         if let Some(task) = &self.preview_task {
@@ -120,7 +121,7 @@ impl ImageApp {
     }
 
     fn move_edit_history(&mut self, ctx: &egui::Context, redo: bool) {
-        if self.rename.blocks_document()
+        if self.document_blocked()
             || self.work.is_some()
             || self.loading
             || self.shutting_down
@@ -141,6 +142,7 @@ impl ImageApp {
             self.error = Some(error.to_string());
             return;
         }
+        let resized = current.dimensions() != target.dimensions();
         if redo {
             self.redo.pop();
             self.undo.push(current);
@@ -161,8 +163,10 @@ impl ImageApp {
         let [w, h] = self.dimensions();
         self.resize = [w, h];
         self.crop = [0, 0, w, h];
-        self.fit = true;
-        self.pan = Vec2::ZERO;
+        if resized {
+            self.fit = true;
+            self.pan = Vec2::ZERO;
+        }
         self.error = None;
         self.status = if redo {
             "已重做编辑"
@@ -181,7 +185,7 @@ impl ImageApp {
     }
 
     pub(super) fn reload_current(&mut self) {
-        if self.rename.blocks_document()
+        if self.document_blocked()
             || self.work.is_some()
             || self.shutting_down
             || self.pending_intent.is_some()
@@ -191,8 +195,7 @@ impl ImageApp {
         let Some(path) = self.current_file_path() else {
             return;
         };
-        self.loader.clear_cache();
-        // Reuse the ordinary open intent so edited pixels still receive the save prompt.
+        // Carry the cache bypass through the unsaved-changes prompt.
         let image_load = self
             .loaded
             .as_ref()
@@ -206,12 +209,16 @@ impl ImageApp {
                     .as_ref()
                     .and_then(|image| image.tiff.as_ref())
                     .map(|tiff| ImageLoad::TiffReload(tiff.selected_index))
+            })
+            .or_else(|| {
+                self.pdf_page()
+                    .map(|pdf| ImageLoad::PdfPage(pdf.page, true))
             });
-        self.open_or_request(path, image_load);
+        self.open_or_request(path, Some(image_load.unwrap_or(ImageLoad::Reload)));
     }
 
     pub(super) fn show_current_in_folder(&mut self, ctx: &egui::Context) {
-        if self.rename.blocks_document()
+        if self.document_blocked()
             || self.work.is_some()
             || self.shutting_down
             || self.pending_intent.is_some()
@@ -391,19 +398,19 @@ mod tests {
         let (mut app, _) = app();
         app.export_dialog = true;
         app.format = ExportFormat::Jpeg;
-        app.preview_matte = Some(app.matte);
+        app.preview_key = Some(app.preview_key());
         let cancel = Cancellation::default();
         let (_tx, receiver) = mpsc::sync_channel(1);
         app.preview_task = Some(PreviewTask {
             generation: app.generation,
-            matte: app.matte,
+            key: app.preview_key(),
             cancel: cancel.clone(),
             receiver,
             thread: None,
         });
         app.set_export_format(ExportFormat::Png);
         assert!(matches!(cancel.check(), Err(ToolError::Cancelled)));
-        assert!(app.preview_matte.is_none());
+        assert!(app.preview_key.is_none());
         assert!(app.export_dialog);
     }
 
@@ -509,7 +516,7 @@ mod tests {
         let edited = app.pixels.clone().unwrap();
         let generation = app.generation;
         app.reload_current();
-        assert_eq!(app.pending_intent, Some(PendingIntent::Open(path)));
+        assert_eq!(app.pending_intent, Some(PendingIntent::Reload(path)));
         assert_eq!(app.generation, generation);
         assert!(!app.loading);
         assert!(Arc::ptr_eq(app.pixels.as_ref().unwrap(), &edited));

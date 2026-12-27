@@ -174,6 +174,8 @@ pub fn owned_payload_path(path: &str) -> bool {
         path,
         "runtime/gloamere-image-ui.exe"
             | "runtime/gloamere-image-worker.exe"
+            | "runtime/gloamere-pdf-worker.exe"
+            | "gloamere_shell.dll"
             | "runtime/gloamere-image-ui"
             | "runtime/gloamere-image-worker"
             | "assets/gloamere-image.ico"

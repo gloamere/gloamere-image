@@ -57,7 +57,7 @@ pub(super) fn pane_rects(area: Rect, swapped: bool) -> (Rect, Rect) {
 }
 
 impl ImageApp {
-    pub(super) fn pin_comparison(&mut self) {
+    pub(super) fn pin_comparison(&mut self, ctx: &egui::Context) {
         if self.loading || self.work.is_some() || self.playback.is_some() || self.canvas_unavailable
         {
             return;
@@ -65,10 +65,11 @@ impl ImageApp {
         let Some(pixels) = self.pixels.clone() else {
             return;
         };
-        if self.tiles.is_empty() {
+        if self.tiles.is_empty() || !self.ensure_full_resolution(ctx) {
             return;
         }
         self.close_comparison();
+        self.marks.close();
         self.comparison = Comparison {
             pinned: Some(PinnedImage {
                 pixels,
@@ -112,7 +113,7 @@ impl ImageApp {
             )
             .clicked()
         {
-            self.pin_comparison();
+            self.pin_comparison(ui.ctx());
             close = true;
         }
         if self.comparison.active() {
@@ -281,11 +282,7 @@ impl ImageApp {
         }
         let top = area.center() + pan - base * zoom / 2.0;
         for tile in &pinned.tiles {
-            let step = zoom * tile.scale / ppp;
-            let dest = Rect::from_min_size(
-                top + Vec2::new(tile.x as f32, tile.y as f32) * step,
-                Vec2::new(tile.w as f32, tile.h as f32) * step,
-            );
+            let dest = tile.destination(Rect::from_min_size(top, base * zoom));
             if dest.intersects(area) {
                 painter.image(
                     tile.texture.id(),
@@ -365,7 +362,7 @@ impl ImageApp {
             && self.loaded.is_some()
             && let Some(path) = compare
         {
-            self.pin_comparison();
+            self.pin_comparison(ctx);
             self.smoke.as_mut().unwrap().feature_stage = 1;
             self.open(path);
             ctx.request_repaint();
@@ -415,7 +412,7 @@ mod tests {
     #[test]
     fn pinned_a_cannot_be_overwritten_by_same_grid_b_upload() {
         let (_dir, mut app, ctx, second) = loaded_app();
-        app.pin_comparison();
+        app.pin_comparison(&ctx);
         let a_ids: Vec<_> = app
             .comparison
             .pinned
@@ -453,7 +450,7 @@ mod tests {
     #[test]
     fn repinning_keeps_previous_a_budget_until_renderer_handoff() {
         let (_dir, mut app, ctx, second) = loaded_app();
-        app.pin_comparison();
+        app.pin_comparison(&ctx);
         app.apply_load_response(
             light_image_tool::worker::LoadResponse {
                 generation: 0,
@@ -465,7 +462,7 @@ mod tests {
         app.retired_texture_reservations.clear();
         app.retired_displays.clear();
         let old = Arc::downgrade(&app.comparison.pinned.as_ref().unwrap().tiles[0]._reservation);
-        app.pin_comparison();
+        app.pin_comparison(&ctx);
         assert!(old.upgrade().is_some());
         app.retired_texture_reservations.clear();
         app.retired_displays.clear();
@@ -506,7 +503,7 @@ mod tests {
     #[test]
     fn scrolling_b_draws_a_at_the_same_scale_in_the_same_frame() {
         let (_dir, mut app, ctx, second) = loaded_app();
-        app.pin_comparison();
+        app.pin_comparison(&ctx);
         app.apply_load_response(
             light_image_tool::worker::LoadResponse {
                 generation: 0,

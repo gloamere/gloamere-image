@@ -13,8 +13,20 @@ impl ImageApp {
         let mut close = false;
         ui.horizontal(|ui| {
             ui.add(egui::Image::new(&self.brand_texture).fit_to_exact_size(Vec2::splat(22.0)));
-            ui.strong(viewer_ui::PRODUCT_NAME);
+            ui.label(
+                egui::RichText::new(viewer_ui::PRODUCT_NAME).font(app_theme::emphasis(ctx, 15.)),
+            );
+            dialog_ui::right(ui, |ui| {
+                let button = ui.add(ActionButton::new(Icon::Settings, "设置"));
+                #[cfg(windows)]
+                probe_ui::record(ctx, "settings_open".into(), "设置", &button, false, true);
+                if button.clicked() {
+                    self.settings_page = Some(settings_ui::Page::Appearance);
+                    close = true;
+                }
+            });
         });
+        ui.separator();
         close |= self.ai_detection_menu_entry(ui);
         let path = ui.add(ActionButton::new(Icon::Open, "通过路径打开…").menu());
         if newly_opened {
@@ -26,7 +38,7 @@ impl ImageApp {
         }
         let list = ui.add(
             ActionButton::new(Icon::List, "图片列表")
-                .selected(self.preferences.list_visible)
+                .selected(self.list_selected(ctx.viewport_rect().width()))
                 .menu(),
         );
         #[cfg(test)]
@@ -34,7 +46,7 @@ impl ImageApp {
             self.menu_list_rect = Some(list.rect);
         }
         if list.clicked() {
-            self.toggle_list();
+            self.toggle_visible_list(ctx.viewport_rect().width());
             close = true;
         }
         let edit = ui.add_enabled(
@@ -44,7 +56,7 @@ impl ImageApp {
                 if self.playback.is_some() {
                     "提取当前帧为静态副本"
                 } else {
-                    "裁剪 / 缩放"
+                    "裁剪 / 缩放 / 标注"
                 },
             )
             .selected(self.editing)
@@ -55,15 +67,20 @@ impl ImageApp {
             self.menu_edit_rect = Some(edit.rect);
         }
         if edit.clicked() {
-            if self.playback.is_some() {
-                self.extract_dialog = true;
-            } else {
-                self.editing = !self.editing;
-            }
-            self.info_open = false;
+            self.toggle_edit_panel();
             close = true;
         }
         ui.separator();
+        if ui
+            .add_enabled(
+                !self.loading && self.work.is_none(),
+                ActionButton::new(Icon::List, "批量处理 · Ctrl+Shift+B").menu(),
+            )
+            .clicked()
+        {
+            self.begin_batch(ctx);
+            close = true;
+        }
         viewer_ui::probe_collapsing(ui, "文件", |ui| {
             let file = self.current_file_path().is_some() && self.work.is_none();
             if ui
@@ -130,6 +147,7 @@ impl ImageApp {
             }
         });
         viewer_ui::probe_collapsing(ui, "查看", |ui| {
+            close |= self.browse_menu(ui);
             viewer_ui::probe_collapsing(ui, "素材排序与筛选", |ui| {
                 self.browser_sort_filter_ui(ui)
             });
@@ -241,7 +259,9 @@ impl ImageApp {
                 close = true;
             }
         });
-        let appearance_menu = ui.menu_button("外观", |ui| {
+        ui.separator();
+        let appearance_menu = ui.add(ActionButton::new(Icon::Theme, "外观").menu());
+        egui::Popup::menu(&appearance_menu).width(150.).show(|ui| {
             for (mode, label) in [
                 (Appearance::System, "跟随系统"),
                 (Appearance::Light, "浅色"),
@@ -263,70 +283,35 @@ impl ImageApp {
         ui.ctx().data_mut(|data| {
             data.insert_temp(
                 egui::Id::new("appearance-menu-trigger"),
-                appearance_menu.response.rect,
+                appearance_menu.rect,
             )
         });
-        appearance_menu
-            .response
-            .on_hover_text("跟随系统，或为查看器单独选择浅色、深色");
-        viewer_ui::probe_collapsing(ui, "高级与设置", |ui| {
-            if ui
-                .add(
-                    ActionButton::new(Icon::Info, "信息 / 安全来源")
-                        .selected(self.info_open)
-                        .menu(),
-                )
-                .clicked()
-            {
-                self.info_open = !self.info_open;
-                self.editing = false;
-                close = true;
-            }
-            viewer_ui::probe_collapsing(ui, "AI 筛选与本地检查", |ui| {
-                self.ai_filter_choices(ui);
-                ui.separator();
-                self.ai_settings_ui(ui);
-            });
-            viewer_ui::probe_collapsing(ui, "应用与组件更新", |ui| {
-                self.update_settings_ui(ui)
-            });
-            #[cfg(windows)]
-            viewer_ui::probe_collapsing(ui, "资源管理器缩略图", |ui| {
-                self.shell_settings_ui(ui)
-            });
-            ui.label("画布背景");
-            egui::Grid::new("canvas-background-menu")
-                .num_columns(2)
-                .spacing(Vec2::new(8.0, 4.0))
-                .show(ui, |ui| {
-                    for (index, background) in CanvasBackground::ALL.into_iter().enumerate() {
-                        if ui
-                            .add_sized(
-                                [124.0, 28.0],
-                                egui::Button::new(background.label())
-                                    .frame(false)
-                                    .selected(self.preferences.background == background),
-                            )
-                            .clicked()
-                        {
-                            self.preferences.background = background;
-                            self.save_preferences();
-                            close = true;
-                        }
-                        if index % 2 == 1 {
-                            ui.end_row();
-                        }
-                    }
-                });
-            ui.small("背景、通道查看和取色工具均不改变导出像素。");
-        });
+        appearance_menu.on_hover_text("跟随系统，或为查看器单独选择浅色、深色");
+        if ui
+            .add(
+                ActionButton::new(Icon::Info, "信息与来源 · I")
+                    .selected(self.info_open)
+                    .menu(),
+            )
+            .clicked()
+        {
+            self.toggle_info_panel();
+            close = true;
+        }
         ui.separator();
-        ui.small(&self.status);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(&self.status)
+                    .size(13.)
+                    .color(colors.muted),
+            )
+            .truncate(),
+        )
+        .on_hover_text(&self.status);
         if let Some(warning) = &self.settings_warning {
             ui.colored_label(colors.warning, warning);
         }
-        ui.small("原图只读 · 仅本地处理");
-        ui.add_space(8.0);
+        ui.add_space(2.);
         close
     }
 }

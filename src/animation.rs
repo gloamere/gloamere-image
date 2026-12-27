@@ -724,6 +724,8 @@ pub(crate) fn try_load(
         icon: None,
         tiff: None,
         raw: None,
+        preview_source: None,
+        pdf: None,
     }))
 }
 

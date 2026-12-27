@@ -183,6 +183,8 @@ fn payload_path(value: &str) -> bool {
             | "light-provenance-worker.exe"
             | "runtime/gloamere-image-ui.exe"
             | "runtime/gloamere-image-worker.exe"
+            | "runtime/gloamere-pdf-worker.exe"
+            | "gloamere_shell.dll"
             | "assets/gloamere-image.ico"
             | "README.md"
             | "VALIDATION.md"
@@ -255,6 +257,8 @@ impl InstallPlan {
             LAUNCHER,
             "runtime/gloamere-image-ui.exe",
             "runtime/gloamere-image-worker.exe",
+            "runtime/gloamere-pdf-worker.exe",
+            "gloamere_shell.dll",
             MARKER,
             "MANIFEST.json",
         ] {
@@ -1805,6 +1809,11 @@ mod tests {
                 (LAUNCHER, b"new stable launcher".as_slice()),
                 ("runtime/gloamere-image-ui.exe", b"new UI".as_slice()),
                 (
+                    "runtime/gloamere-pdf-worker.exe",
+                    b"new PDF helper".as_slice(),
+                ),
+                ("gloamere_shell.dll", b"new COM server".as_slice()),
+                (
                     "runtime/gloamere-image-worker.exe",
                     b"new worker".as_slice(),
                 ),
@@ -1860,6 +1869,11 @@ mod tests {
         fn installed(&self) {
             for (path, bytes) in [
                 ("runtime/gloamere-image-ui.exe", b"new UI".as_slice()),
+                (
+                    "runtime/gloamere-pdf-worker.exe",
+                    b"new PDF helper".as_slice(),
+                ),
+                ("gloamere_shell.dll", b"new COM server".as_slice()),
                 (
                     "runtime/gloamere-image-worker.exe",
                     b"new worker".as_slice(),

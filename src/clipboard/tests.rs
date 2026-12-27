@@ -406,11 +406,9 @@ fn apng_and_tiff_paths_accept_text_and_single_file_drop_only() {
 }
 
 #[test]
-fn all_supported_image_and_raw_preview_paths_keep_local_single_file_contract() {
-    for extension in [
-        "jpg", "jpeg", "png", "apng", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif", "heic",
-        "heif", "dng", "nef", "arw", "cr2",
-    ] {
+fn all_supported_paths_keep_local_single_file_contract() {
+    assert!(crate::browsing::EXTENSIONS.contains(&"pdf"));
+    for &extension in crate::browsing::EXTENSIONS {
         for spelling in [extension.to_owned(), extension.to_ascii_uppercase()] {
             let expected = format!("C:\\图片\\预览.final.{spelling}");
             let text = encode_text(&expected).unwrap();

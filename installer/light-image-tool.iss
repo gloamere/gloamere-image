@@ -176,6 +176,7 @@ end;
 
 #include "default-apps.iss"
 #include "menus.iss"
+#include "thumbnails.iss"
 
 function FileAvailable(Path: String): Boolean;
 var Handle: THandle;
@@ -224,9 +225,11 @@ begin
     Result := 'This directory contains files not owned by gloamere-image. Choose an empty directory.'; Exit;
   end;
   if not FileAvailable(InstalledExe) or not FileAvailable(AddBackslash(Path) + WorkerName) or
+     not FileAvailable(AddBackslash(Path) + 'gloamere_shell.dll') or
+     not FileAvailable(AddBackslash(Path) + 'runtime\gloamere-pdf-worker.exe') or
      not FileAvailable(AddBackslash(Path) + LegacyExeName) or
      not FileAvailable(AddBackslash(Path) + LegacyWorkerName) then begin
-    Result := 'Close gloamere-image, Light Image Tool and their source-check workers before installing. No application was closed automatically.'; Exit;
+    Result := 'Close the image viewer, PDF and source-check workers and any Explorer thumbnail previews before installing. No application was closed automatically.'; Exit;
   end;
   // Refuse changed old menus even when unchecked: never strand a broken handler.
   if not MenuSafe('.jpg') or not MenuSafe('.jpeg') or not MenuSafe('.png') or
@@ -292,7 +295,9 @@ function InitializeUninstall: Boolean;
 var RegisteredPath: String;
 begin
   Result := NativeUninstallPreflight and MarkerOwned and FileAvailable(InstalledExe) and
-    FileAvailable(ExpandConstant('{app}\') + WorkerName);
+    FileAvailable(ExpandConstant('{app}\') + WorkerName) and
+    FileAvailable(ExpandConstant('{app}\gloamere_shell.dll')) and
+    FileAvailable(ExpandConstant('{app}\runtime\gloamere-pdf-worker.exe'));
   if Result and RegKeyExists(HKCU, UninstallKey) then
     Result := RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', RegisteredPath) and
       MatchesValue(UninstallKey, 'InstallLocation', RegisteredPath) and
@@ -322,5 +327,6 @@ begin
     RemoveOwnedMenu('.heic'); RemoveOwnedMenu('.heif'); RemoveOwnedMenu('.dng');
     RemoveOwnedMenu('.nef'); RemoveOwnedMenu('.arw'); RemoveOwnedMenu('.cr2');
     RemoveOwnedDefaultApps;
+    RemoveOwnedThumbnails;
   end;
 end;

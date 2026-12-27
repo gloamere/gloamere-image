@@ -222,13 +222,8 @@ unsafe extern "system" fn get_thumbnail(
 
 /// Run the application headless and turn its BMP into an `HBITMAP`.
 fn render_thumbnail(executable: &Path, source: &Path, edge: u32) -> Option<HBITMAP> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let scratch = std::env::temp_dir().join(format!(
-        "gloamere-thumb-{}-{sequence}.bmp",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&scratch);
+    let directory = tempfile::tempdir().ok()?;
+    let scratch = directory.path().join("thumbnail.bmp");
     let mut arguments: Vec<OsString> = vec![
         OsString::from("--thumbnail"),
         source.as_os_str().to_os_string(),
@@ -250,7 +245,6 @@ fn render_thumbnail(executable: &Path, source: &Path, edge: u32) -> Option<HBITM
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
-                    let _ = std::fs::remove_file(&scratch);
                     return None;
                 }
                 break;
@@ -261,14 +255,22 @@ fn render_thumbnail(executable: &Path, source: &Path, edge: u32) -> Option<HBITM
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = std::fs::remove_file(&scratch);
                 return None;
             }
         }
     }
-    let bytes = std::fs::read(&scratch).ok();
-    let _ = std::fs::remove_file(&scratch);
-    bytes.and_then(|bytes| bitmap_from_bmp(&bytes))
+    use std::io::Read;
+    let maximum = 54 + 4 * u64::from(edge).pow(2);
+    let mut bytes = Vec::new();
+    std::fs::File::open(&scratch)
+        .ok()?
+        .take(maximum + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > maximum {
+        return None;
+    }
+    bitmap_from_bmp(&bytes)
 }
 
 /// Build an `HBITMAP` from a 32-bit bottom-up BMP produced by
@@ -357,9 +359,15 @@ fn wide_to_path(pointer: *const u16) -> PathBuf {
     PathBuf::from(String::from_utf16_lossy(slice))
 }
 
-/// The executable that serves thumbnails lives beside this DLL.
+/// Installed launchers are intentionally immutable. The matching runtime knows
+/// the latest formats. A flat developer build also supports the launcher entry.
 pub fn application_path(dll: &Path) -> PathBuf {
-    dll.with_file_name("gloamere-image.exe")
+    let runtime = dll.with_file_name("runtime").join("gloamere-image-ui.exe");
+    if runtime.is_file() {
+        runtime
+    } else {
+        dll.with_file_name("gloamere-image.exe")
+    }
 }
 
 impl ThumbnailProvider {

@@ -59,7 +59,13 @@ fn metadata(bytes: &[u8], format: image::ImageFormat, report: &mut EvidenceRepor
         for tag in [
             exif::Tag::Make,
             exif::Tag::Model,
+            exif::Tag::LensModel,
             exif::Tag::DateTimeOriginal,
+            exif::Tag::DateTime,
+            exif::Tag::FNumber,
+            exif::Tag::ExposureTime,
+            exif::Tag::PhotographicSensitivity,
+            exif::Tag::FocalLength,
         ] {
             if let Some(field) = exif.get_field(tag, exif::In::PRIMARY) {
                 report.camera_exif.push(MetadataField {
@@ -418,6 +424,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photo_fields_include_exposure_but_never_the_camera_serial() {
+        // Little-endian TIFF with one EXIF sub-IFD, ISO 320, and serial "ABC".
+        let tiff = [
+            73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 0x69, 0x87, 4, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0,
+            2, 0, 0x27, 0x88, 3, 0, 1, 0, 0, 0, 64, 1, 0, 0, 0x31, 0xa4, 2, 0, 4, 0, 0, 0, 65, 66,
+            67, 0, 0, 0, 0, 0,
+        ];
+        let mut report = EvidenceReport::incomplete("hash".into(), "test");
+        metadata(&tiff, image::ImageFormat::Tiff, &mut report);
+        assert_eq!(report.camera_exif.len(), 1);
+        assert!(report.camera_exif[0].value.contains("320"));
+    }
+
     #[test]
     fn policy_explicitly_disables_fetches() {
         let context = offline_context(DenyNetwork::default()).unwrap();

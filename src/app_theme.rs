@@ -20,6 +20,7 @@ pub(crate) struct Palette {
     pub pressed: Color32,
     pub selected: Color32,
     pub accent: Color32,
+    pub on_accent: Color32,
     pub error: Color32,
     pub error_bg: Color32,
     pub warning: Color32,
@@ -37,15 +38,16 @@ impl Palette {
                 popover: Color32::WHITE,
                 input: Color32::WHITE,
                 text: rgb(0x252C32),
-                muted: rgb(0x626B73),
+                muted: rgb(0x5C6972),
                 icon: rgb(0x3D4750),
                 disabled: rgb(0x8B949B),
                 border: rgb(0xDDE1E4),
                 separator: rgb(0xE4E7E9),
                 hover: rgb(0xE9EDF0),
                 pressed: rgb(0xDEE6EB),
-                selected: rgb(0xE8EEF1),
-                accent: rgb(0x416A7D),
+                selected: rgb(0xE2F2ED),
+                accent: rgb(0x096A5E),
+                on_accent: Color32::WHITE,
                 error: rgb(0xA33232),
                 error_bg: rgb(0xFFF0F0),
                 warning: rgb(0x875510),
@@ -55,18 +57,19 @@ impl Palette {
                 canvas: rgb(0x2C2C2C),
                 panel: rgb(0x26292C),
                 toolbar: rgb(0x32363A),
-                popover: rgb(0x32363A),
-                input: rgb(0x23272A),
+                popover: rgb(0x282D30),
+                input: rgb(0x202426),
                 text: rgb(0xEBEEF0),
                 muted: rgb(0xA9B2B9),
                 icon: rgb(0xD0D7DC),
                 disabled: rgb(0x737D85),
-                border: rgb(0x454C52),
+                border: rgb(0x495155),
                 separator: rgb(0x3B4146),
                 hover: rgb(0x3B4146),
                 pressed: rgb(0x46515A),
-                selected: rgb(0x34454F),
-                accent: rgb(0xA1C6D5),
+                selected: rgb(0x234842),
+                accent: rgb(0x80DDC3),
+                on_accent: rgb(0x103632),
                 error: rgb(0xFFAAAA),
                 error_bg: rgb(0x492E32),
                 warning: rgb(0xF3CB81),
@@ -87,7 +90,78 @@ pub(crate) fn preference(appearance: Appearance) -> egui::ThemePreference {
     }
 }
 
+/// Use the narrower UI face when Windows ships both faces in a font collection.
+/// Older installations can provide a stand-alone face under the same name.
+pub(crate) fn system_face(path: &str, bytes: Vec<u8>) -> egui::FontData {
+    let ui_face = (path.ends_with("msyh.ttc") || path.ends_with("msyhbd.ttc"))
+        && bytes.starts_with(b"ttcf")
+        && bytes
+            .get(8..12)
+            .is_some_and(|b| u32::from_be_bytes(b.try_into().unwrap()) >= 2);
+    let mut data = egui::FontData::from_owned(bytes);
+    data.index = u32::from(ui_face);
+    data
+}
+
+const EMPHASIS: &str = "viewer-semibold";
+
+pub(crate) fn configure_type(
+    ctx: &egui::Context,
+    fonts: &mut egui::FontDefinitions,
+    cjk: Option<&str>,
+) {
+    use egui::FontFamily::{Name, Proportional};
+    let mut emphasis = Vec::new();
+    if cfg!(windows) {
+        for (path, key, bold) in [
+            (r"C:\Windows\Fonts\segoeui.ttf", "segoe", false),
+            (r"C:\Windows\Fonts\seguisb.ttf", "segoe-semibold", true),
+            (r"C:\Windows\Fonts\msyhbd.ttc", "yahei-bold", true),
+        ] {
+            if key == "yahei-bold" && !cjk.is_some_and(|p| p.ends_with("msyh.ttc")) {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert(key.into(), std::sync::Arc::new(system_face(path, bytes)));
+                if bold {
+                    emphasis.push(key.to_owned());
+                } else {
+                    fonts
+                        .families
+                        .entry(Proportional)
+                        .or_default()
+                        .insert(0, key.to_owned());
+                }
+            }
+        }
+    }
+    emphasis.extend(
+        fonts
+            .families
+            .get(&Proportional)
+            .into_iter()
+            .flatten()
+            .cloned(),
+    );
+    fonts.families.insert(Name(EMPHASIS.into()), emphasis);
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(EMPHASIS), true));
+}
+
+pub(crate) fn emphasis(ctx: &egui::Context, size: f32) -> egui::FontId {
+    if ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::new(EMPHASIS))
+            .unwrap_or_default()
+    }) {
+        egui::FontId::new(size, egui::FontFamily::Name(EMPHASIS.into()))
+    } else {
+        egui::FontId::proportional(size)
+    }
+}
+
 pub(crate) fn configure(ctx: &egui::Context) {
+    let heading = emphasis(ctx, 17.);
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
         let p = Palette::for_theme(theme);
         ctx.style_mut_of(theme, |style| {
@@ -95,12 +169,14 @@ pub(crate) fn configure(ctx: &egui::Context) {
             style.spacing.button_padding = Vec2::new(8.0, 5.0);
             style.spacing.interact_size.y = 32.0;
             style.spacing.menu_margin = egui::Margin::same(6);
+            style.spacing.scroll.floating_allocated_width = 4.0;
+            style.spacing.scroll.dormant_handle_opacity = 0.58;
+            style.spacing.scroll.dormant_background_opacity = 0.12;
             for (kind, size) in [
-                (egui::TextStyle::Small, 12.0),
-                (egui::TextStyle::Body, 13.0),
-                (egui::TextStyle::Button, 13.0),
+                (egui::TextStyle::Small, 13.0),
+                (egui::TextStyle::Body, 14.0),
+                (egui::TextStyle::Button, 14.0),
                 (egui::TextStyle::Monospace, 12.0),
-                (egui::TextStyle::Heading, 16.0),
             ] {
                 let family = if kind == egui::TextStyle::Monospace {
                     egui::FontFamily::Monospace
@@ -111,6 +187,9 @@ pub(crate) fn configure(ctx: &egui::Context) {
                     .text_styles
                     .insert(kind, egui::FontId::new(size, family));
             }
+            style
+                .text_styles
+                .insert(egui::TextStyle::Heading, heading.clone());
             let v = &mut style.visuals;
             v.dark_mode = theme == egui::Theme::Dark;
             v.weak_text_color = Some(p.muted);
@@ -120,7 +199,12 @@ pub(crate) fn configure(ctx: &egui::Context) {
             v.window_corner_radius = egui::CornerRadius::same(8);
             v.menu_corner_radius = egui::CornerRadius::same(8);
             v.window_shadow = egui::epaint::Shadow::NONE;
-            v.popup_shadow = egui::epaint::Shadow::NONE;
+            v.popup_shadow = egui::epaint::Shadow {
+                offset: [0, 6],
+                blur: 20,
+                spread: 0,
+                color: Color32::from_black_alpha(if v.dark_mode { 92 } else { 38 }),
+            };
             v.extreme_bg_color = p.input;
             v.text_edit_bg_color = Some(p.input);
             v.faint_bg_color = p.hover;

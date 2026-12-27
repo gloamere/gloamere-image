@@ -1,3 +1,9 @@
+mod batch;
+mod large;
+mod pdf;
+pub use batch::check_batch_input;
+pub use pdf::{PdfPage, load_pdf_page};
+
 use crate::{Cancellation, Result, ToolError};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
@@ -20,6 +26,7 @@ const READ_CHECK_BYTES: usize = 64 * 1024;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InputFormat {
     Standard(ImageFormat),
+    Pdf,
     Heif,
     Raw(crate::raw_preview::RawFormat),
 }
@@ -44,7 +51,7 @@ pub(crate) fn cache_tag(format: InputFormat) -> u8 {
     match format {
         // Container and RAW results carry side structures that the pixel cache does
         // not persist, so they are deliberately unlabelled and never restored.
-        InputFormat::Raw(_) => 0,
+        InputFormat::Raw(_) | InputFormat::Pdf => 0,
         InputFormat::Heif => 2,
         InputFormat::Standard(format) => match format {
             ImageFormat::Png => 11,
@@ -78,6 +85,7 @@ impl std::fmt::Debug for InputFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Standard(format) => std::fmt::Debug::fmt(format, f),
+            Self::Pdf => f.write_str("PDF"),
             Self::Heif => f.write_str("HEIF"),
             Self::Raw(format) => write!(f, "{} 预览", format.label()),
         }
@@ -132,6 +140,9 @@ pub struct LoadedImage {
     pub icon: Option<Arc<crate::icon_container::IconDirectory>>,
     pub tiff: Option<Arc<crate::tiff_container::TiffDirectory>>,
     pub raw: Option<Arc<crate::raw_preview::RawInspection>>,
+    /// Encoded source dimensions when only a reduced raster is in memory.
+    pub preview_source: Option<[u32; 2]>,
+    pub pdf: Option<PdfPage>,
     pub path: PathBuf,
     pub pixels: Arc<crate::memory::Pixels>,
     pub format: InputFormat,
@@ -177,6 +188,7 @@ pub fn load_open_file(path: &Path, file: &mut File, cancel: &Cancellation) -> Re
 enum ContainerSelection {
     Default,
     TiffIndex(usize),
+    Pdf(u32, bool),
     TiffReload(usize),
     IconIndex(usize),
     IconReload {
@@ -263,6 +275,41 @@ pub fn reload_tiff_page(path: &Path, index: usize, cancel: &Cancellation) -> Res
     result
 }
 
+/// Speculation admits only small still images. Decode the same snapshot inspected
+/// here so a replacement cannot turn a neighbour into a helper-process launch.
+pub(crate) fn preload_still(
+    path: &Path,
+    file: &mut File,
+    cancel: &Cancellation,
+) -> Result<Option<LoadedImage>> {
+    let started = Instant::now();
+    let bytes = read_snapshot_file(file, cancel)?;
+    let format = detected_format(&bytes)?;
+    if !matches!(
+        format,
+        ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::Bmp
+    ) {
+        return Ok(None);
+    }
+    {
+        let _probe = crate::memory::reserve(MAX_DECODE_BYTES)?;
+        let (w, h) = ImageReader::with_format(CancellableReader::new(&bytes, cancel), format)
+            .into_dimensions()?;
+        if u64::from(w) * u64::from(h) > 6_000_000 || w.max(h) > MAX_DIMENSION {
+            return Ok(None);
+        }
+    }
+    decode(
+        &bytes,
+        path,
+        ContainerSelection::Default,
+        cancel,
+        started,
+        None,
+    )
+    .map(Some)
+}
+
 fn detected_format(bytes: &[u8]) -> Result<ImageFormat> {
     if crate::tiff_container::matches_signature(bytes) {
         Ok(ImageFormat::Tiff)
@@ -280,6 +327,12 @@ fn load_open_file_selected(
     let result = (|| {
         let started = Instant::now();
         let bytes = Arc::new(read_snapshot_file(file, cancel)?);
+        if bytes.starts_with(b"%PDF-") {
+            return pdf::decode(&bytes, path, selection, cancel, started);
+        }
+        if matches!(selection, ContainerSelection::Pdf(_, false)) {
+            return Err(ToolError::Invalid("当前文件不再是 PDF 文档".into()));
+        }
         // Record the first-frame path before a decoder is chosen: when a file opens
         // slowly, this line says whether a cheap path existed and was not taken.
         let plan = crate::decode_plan::plan(&bytes);
@@ -436,6 +489,7 @@ fn decode(
         match selection {
             ContainerSelection::Default
             | ContainerSelection::TiffIndex(_)
+            | ContainerSelection::Pdf(_, _)
             | ContainerSelection::TiffReload(_) => {}
             ContainerSelection::IconIndex(index) => directory.select(Some(index))?,
             ContainerSelection::IconReload {
@@ -497,19 +551,33 @@ fn decode(
         Box::new(reader.into_decoder()?)
     };
     let (w, h) = decoder.dimensions();
-    validate_dimensions(w, h)?;
-    if decoder.total_bytes() > MAX_DECODE_BYTES {
+    let preview_source = if raw_origin.is_none()
+        && matches!(format, ImageFormat::Jpeg | ImageFormat::Png)
+        && large::divisor(w, h)? > 1
+    {
+        Some([w, h])
+    } else {
+        validate_dimensions(w, h)?;
+        None
+    };
+    if preview_source.is_none() && decoder.total_bytes() > MAX_DECODE_BYTES {
         return Err(ToolError::Invalid("解码内存超过限制".into()));
     }
-    reservation.resize(
-        crate::memory::decode_estimate(0, decoder.total_bytes(), w, h)
-            + if decode_format == ImageFormat::Ico {
-                decode_bytes.len() as u64
-            } else {
-                0
-            },
-    )?;
     let mut warnings = Vec::new();
+    if preview_source.is_some() {
+        warnings.push(format!(
+            "原图 {w} × {h}，当前为缩小预览，编辑、复制与导出仅使用预览像素"
+        ));
+    } else {
+        reservation.resize(
+            crate::memory::decode_estimate(0, decoder.total_bytes(), w, h)
+                + if decode_format == ImageFormat::Ico {
+                    decode_bytes.len() as u64
+                } else {
+                    0
+                },
+        )?;
+    }
     if raw_origin.is_some() {
         warnings.push("当前为 RAW 内嵌 JPEG 预览；编辑、复制与导出仅处理预览，原片未解码".into());
     }
@@ -545,7 +613,14 @@ fn decode(
     }
     let source_type = decoder.color_type();
     cancel.check()?;
-    let mut decoded = if decode_format == ImageFormat::Png {
+    let mut decoded = if preview_source.is_some() {
+        drop(decoder);
+        if format == ImageFormat::Jpeg {
+            jpeg_preview(bytes, large::PREVIEW_EDGE, cancel, &mut reservation)?.image
+        } else {
+            large::png_preview(bytes, cancel, &mut reservation)?
+        }
+    } else if decode_format == ImageFormat::Png {
         drop(decoder);
         png_pixels(decode_bytes, cancel)?
     } else {
@@ -604,6 +679,8 @@ fn decode(
         animation: None,
         icon: icon.map(Arc::new),
         tiff: tiff.map(Arc::new),
+        preview_source,
+        pdf: None,
         raw: raw_origin.as_ref().map(|origin| origin.inspection.clone()),
         path: path.to_path_buf(),
         pixels: Arc::new(crate::memory::Pixels::from_reserved(
@@ -691,6 +768,8 @@ fn decode_modern(
         icon: None,
         tiff: None,
         raw: None,
+        preview_source: None,
+        pdf: None,
         path: path.to_path_buf(),
         pixels: Arc::new(crate::memory::Pixels::from_reserved(
             rgba,
@@ -924,6 +1003,9 @@ fn thumbnail_inner(path: &Path, edge: u32, cancel: &Cancellation) -> Result<Rgba
     }
     cancel.check()?;
     let snapshot = read_snapshot(path, cancel)?;
+    if snapshot.starts_with(b"%PDF-") {
+        return pdf::thumbnail(&snapshot, edge, cancel);
+    }
     let raw = crate::raw_preview::inspect(&snapshot, cancel)?;
     if raw.is_none()
         && path.extension().is_some_and(|extension| {
@@ -1081,6 +1163,20 @@ fn static_preview_decode(
         Box::new(reader.into_decoder()?)
     };
     let (width, height) = decoder.dimensions();
+    if format == ImageFormat::Png && encoded_workspace == 0 && large::divisor(width, height)? > 1 {
+        let orientation = decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms);
+        let icc = decoder.icc_profile().ok().flatten();
+        drop(decoder);
+        return Ok(PreviewPixels {
+            image: large::png_preview(bytes, cancel, reservation)?,
+            orientation,
+            jpeg_orientation: None,
+            icc,
+            rgb_encoded: false,
+        });
+    }
     validate_dimensions(width, height)?;
     // Keep the selected DIB container admitted throughout the resize; releasing its
     // bytes and immediately reserving them again would undercount concurrent work.
@@ -1142,7 +1238,6 @@ fn jpeg_preview(
     let info = decoder
         .info()
         .ok_or_else(|| ToolError::Invalid("JPEG 缺少尺寸信息".into()))?;
-    preview_workspace(reservation, u32::from(info.width), u32::from(info.height))?;
     if !matches!(
         info.pixel_format,
         jpeg_decoder::PixelFormat::L8 | jpeg_decoder::PixelFormat::RGB24
@@ -1151,9 +1246,7 @@ fn jpeg_preview(
             "JPEG 预览像素类型需使用完整解码器".into(),
         ));
     }
-    decoder
-        .scale(edge as u16, edge as u16)
-        .map_err(|error| ToolError::Invalid(format!("JPEG 预览缩小失败：{error}")))?;
+    large::jpeg(&mut decoder, info, edge, reservation)?;
     cancel.check()?;
     let pixels = decoder
         .decode()

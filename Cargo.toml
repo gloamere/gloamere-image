@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "light-image-tool"
 # Keep the library/package identity for source compatibility; ship only the branded binary.
 autobins = false
@@ -23,6 +23,7 @@ resolver = "3"
 
 [dependencies]
 gloamere-ui-probe = { path = "crates/ui-probe" }
+gloamere-pdf-worker = { path = "crates/pdf-worker" }
 zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }
 raw-window-handle = "0.6"
 safeupdate-core = { path = "crates/update-security" }

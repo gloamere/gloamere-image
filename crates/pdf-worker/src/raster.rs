@@ -14,6 +14,8 @@ use windows::{
 };
 
 pub struct Raster {
+    pub page: u32,
+    pub pages: u32,
     pub width: u32,
     pub height: u32,
     /// Top-down BGRA8 with straight alpha.
@@ -40,6 +42,10 @@ fn invalid(message: impl AsRef<str>) -> Error {
 
 /// Blocking is intentional: the parent enforces a hard process deadline.
 pub fn render(source: &Path, job: Job) -> Result<Raster> {
+    render_page(source, job, false)
+}
+
+pub fn render_page(source: &Path, job: Job, reload: bool) -> Result<Raster> {
     let job = Job::new(job.page, job.edge).map_err(|error| invalid(error.to_string()))?;
     // SAFETY: this worker owns its MTA; every successful call is balanced by Drop.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
@@ -47,10 +53,16 @@ pub fn render(source: &Path, job: Job) -> Result<Raster> {
     let source = std::path::absolute(source).map_err(|error| invalid(error.to_string()))?;
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(source.as_os_str()))?.join()?;
     let document = PdfDocument::LoadFromFileAsync(&file)?.join()?;
-    if job.page > document.PageCount()? {
+    let pages = document.PageCount()?;
+    let selected = if reload && job.page > pages {
+        1
+    } else {
+        job.page
+    };
+    if selected > pages {
         return Err(invalid("PDF 页码超出范围"));
     }
-    let page = Page(document.GetPage(job.page - 1)?);
+    let page = Page(document.GetPage(selected - 1)?);
     let size = page.0.Size()?;
     if !size.Width.is_finite()
         || !size.Height.is_finite()
@@ -82,13 +94,15 @@ pub fn render(source: &Path, job: Job) -> Result<Raster> {
             BitmapAlphaMode::Straight,
             &BitmapTransform::new()?,
             ExifOrientationMode::IgnoreExifOrientation,
-            ColorManagementMode::DoNotColorManage,
+            ColorManagementMode::ColorManageToSRgb,
         )?
         .join()?
         .DetachPixelData()?;
     validate_output(width, height, pixels.len() as u64)
         .map_err(|error| invalid(error.to_string()))?;
     Ok(Raster {
+        page: selected,
+        pages,
         width,
         height,
         bgra: pixels.to_vec(),
@@ -97,6 +111,10 @@ pub fn render(source: &Path, job: Job) -> Result<Raster> {
 
 /// Wire layout: two little-endian u32 dimensions, followed by top-down BGRA8.
 pub fn write_output(path: &Path, raster: &Raster) -> std::io::Result<()> {
+    write_page(path, raster, false)
+}
+
+pub fn write_page(path: &Path, raster: &Raster, page_info: bool) -> std::io::Result<()> {
     use std::io::Write;
     validate_output(raster.width, raster.height, raster.bgra.len() as u64)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
@@ -109,6 +127,10 @@ pub fn write_output(path: &Path, raster: &Raster) -> std::io::Result<()> {
         let mut file = file;
         file.write_all(&raster.width.to_le_bytes())?;
         file.write_all(&raster.height.to_le_bytes())?;
+        if page_info {
+            file.write_all(&raster.page.to_le_bytes())?;
+            file.write_all(&raster.pages.to_le_bytes())?;
+        }
         file.write_all(&raster.bgra)?;
         file.sync_all()
     })();

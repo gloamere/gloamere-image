@@ -506,37 +506,13 @@ pub(super) fn local_path(text: &str) -> ClipboardResult<PathBuf> {
             return Err(ClipboardError::NonLocalPath);
         }
     }
-    let ext = components
-        .last()
-        .and_then(|name| name.rsplit_once('.'))
-        .map(|(_, ext)| ext.to_ascii_lowercase());
-    if !matches!(
-        ext.as_deref(),
-        Some(
-            "jpg"
-                | "jpeg"
-                | "png"
-                | "apng"
-                | "gif"
-                | "webp"
-                | "bmp"
-                | "ico"
-                | "tif"
-                | "tiff"
-                | "avif"
-                | "heic"
-                | "heif"
-                | "dng"
-                | "nef"
-                | "arw"
-                | "cr2"
-        )
-    ) {
+    let path = PathBuf::from(text.replace('/', "\\"));
+    if !crate::browsing::supported(&path) {
         return Err(ClipboardError::UnsupportedData(
-            "路径必须明确指向受支持的图片或 RAW 内嵌预览文件",
+            "路径必须明确指向受支持的图片、RAW 内嵌预览或 PDF",
         ));
     }
-    Ok(PathBuf::from(text.replace('/', "\\")))
+    Ok(path)
 }
 
 pub(super) fn decode_unicode_text(bytes: &[u8]) -> ClipboardResult<String> {

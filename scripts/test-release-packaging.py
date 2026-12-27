@@ -45,7 +45,8 @@ class PackagingFixture(unittest.TestCase):
         self.project.mkdir()
         self.release = self.root / "release"
         self.release.mkdir()
-        for name in ("gloamere-image.exe", "gloamere-image-ui.exe", "gloamere-image-worker.exe"):
+        for name in ("gloamere-image.exe", "gloamere-image-ui.exe", "gloamere-image-worker.exe",
+                     "gloamere-pdf-worker.exe", "gloamere_shell.dll"):
             (self.release / name).write_bytes(b"MZfixture")
         for name in ("README.md", "LICENSE-MIT", "LICENSE-APACHE"):
             (self.project / name).write_text("fixture\n", "utf-8")
@@ -138,6 +139,8 @@ class PackagingFixture(unittest.TestCase):
         self.assertEqual(manifest["product"], "gloamere-image")
         self.assertEqual(manifest["version"], build.VERSION)
         self.assertFalse(result["distribution_archive_created"])
+        self.assertTrue({"gloamere_shell.dll", "runtime/gloamere-pdf-worker.exe"}.issubset(
+            {item["path"] for item in manifest["files"]}))
         self.assertFalse(list(self.project.rglob("*.zip")))
         self.assertNotIn("light-image-tool.exe", [entry["path"] for entry in manifest["files"]])
         for entry in manifest["files"]:
@@ -178,7 +181,8 @@ class PackagingFixture(unittest.TestCase):
 
     def test_invalid_icon_and_non_pe_are_rejected_even_with_correct_hash(self):
         self.make_payload()
-        for name in ("assets/gloamere-image.ico", "gloamere-image.exe", "runtime/gloamere-image-ui.exe", "runtime/gloamere-image-worker.exe"):
+        for name in ("assets/gloamere-image.ico", "gloamere-image.exe", "runtime/gloamere-image-ui.exe", "runtime/gloamere-image-worker.exe",
+                     "gloamere_shell.dll", "runtime/gloamere-pdf-worker.exe"):
             with self.subTest(name=name):
                 local = self.payload / name
                 original = local.read_bytes()

@@ -268,6 +268,14 @@ struct VerifiedCodecs {
     _pins: Vec<File>,
 }
 static VERIFIED: OnceLock<Mutex<Option<Arc<VerifiedCodecs>>>> = OnceLock::new();
+/// Settings only checks presence. Every decode still verifies and pins all files.
+pub fn component_files_present(root: &Path) -> bool {
+    let directory = root.join(CODEC_SUBDIRECTORY);
+    CODEC_FILES
+        .iter()
+        .all(|file| directory.join(file).is_file())
+}
+
 fn verify_directory(directory: &Path, cancel: &Cancellation) -> Result<VerifiedCodecs> {
     let lock: CodecLock = serde_json::from_str(include_str!("modern_formats/codecs-lock.json"))
         .map_err(|_| invalid("解码组件锁定配置无效"))?;
@@ -357,7 +365,7 @@ impl Drop for RunningChild {
     }
 }
 #[cfg(windows)]
-mod windows_job {
+pub(crate) mod windows_job {
     use std::{os::windows::io::AsRawHandle, process::Child};
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE},

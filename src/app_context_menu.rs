@@ -3,16 +3,7 @@ use super::*;
 
 impl ImageApp {
     fn canvas_actions_idle(&self) -> bool {
-        !self.loading
-            && !self.rename.blocks_document()
-            && self.work.is_none()
-            && !self.shutting_down
-            && self.pending_intent.is_none()
-            && !self.path_dialog
-            && !self.export_dialog
-            && !self.extract_dialog
-            && self.ai_view.confirm.is_none()
-            && self.error.is_none()
+        !self.loading && !self.dialog_open() && self.work.is_none() && !self.shutting_down
     }
 
     pub(super) fn canvas_actions_ready(&self) -> bool {
@@ -25,8 +16,9 @@ impl ImageApp {
         let ready = self.canvas_actions_ready();
         let file = idle && self.current_file_path().is_some();
         let static_image = ready && self.playback.is_none();
-        ui.set_width(280.0_f32.min((ctx.viewport_rect().width() - 24.0).max(1.0)));
+        ui.set_width(300.0_f32.min((ctx.viewport_rect().width() - 24.0).max(1.0)));
         ui.spacing_mut().interact_size.y = 34.0;
+        ui.spacing_mut().item_spacing.y = 2.;
 
         if self.pixels.is_none() {
             if ui
@@ -315,10 +307,23 @@ mod tests {
                 _ => None,
             }
         }
-        output
-            .shapes
-            .iter()
-            .find_map(|shape| find(&shape.shape, label))
+        let position = |part: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| find(&shape.shape, part))
+        };
+        if let Some((caption, shortcut)) = label.split_once(" · ") {
+            let title = position(caption)?;
+            let hint = position(shortcut)?;
+            assert!(
+                title.x < hint.x && (title.y - hint.y).abs() <= 1.,
+                "{caption} and {shortcut} must share a row"
+            );
+            Some(title)
+        } else {
+            position(label)
+        }
     }
 
     fn click(app: &mut ImageApp, ctx: &egui::Context, position: Pos2) {

@@ -101,7 +101,11 @@ impl ImageApp {
 }
 
 pub(super) fn image_format_label(image: &LoadedImage) -> String {
-    if image.format == image::ImageFormat::Png && image.animation.is_some() {
+    if let Some(pdf) = image.pdf {
+        format!("PDF · 第 {} 页 / 共 {} 页", pdf.page, pdf.pages)
+    } else if let Some([w, h]) = image.preview_source {
+        format!("{:?} 预览 · 原图 {w} × {h}", image.format)
+    } else if image.format == image::ImageFormat::Png && image.animation.is_some() {
         "APNG".into()
     } else {
         format!("{:?}", image.format)

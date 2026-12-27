@@ -47,6 +47,7 @@ pub enum Icon {
     Actual,
     Rotate,
     Undo,
+    Redo,
     Export,
     More,
     List,
@@ -72,6 +73,9 @@ pub enum Icon {
     Restart,
     Filter,
     AiDetect,
+    Settings,
+    Rename,
+    Theme,
 }
 impl Icon {
     pub const ALL: [Self; BUTTON_COUNT] = [
@@ -98,6 +102,7 @@ impl Icon {
             Self::Actual => "实际像素 1:1 · 1",
             Self::Rotate => "右转 90° · R",
             Self::Undo => "撤销 · Ctrl+Z",
+            Self::Redo => "重做 · Ctrl+Y",
             Self::Export => "导出新副本 · Ctrl+Shift+S",
             Self::More => "更多：编辑、列表、来源、背景 · F10",
             Self::List => "图片列表",
@@ -123,6 +128,9 @@ impl Icon {
             Self::Restart => "从头播放",
             Self::Filter => "AI 状态筛选",
             Self::AiDetect => "AI 检测当前图片",
+            Self::Settings => "设置",
+            Self::Rename => "重命名 · F2",
+            Self::Theme => "外观",
         }
     }
 }
@@ -278,6 +286,57 @@ pub fn icon_button(
     action_tooltip(response, icon.label())
 }
 
+pub fn edge_action(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    id: &str,
+    text: &str,
+    enabled: bool,
+    selected: bool,
+    dropdown: bool,
+) -> egui::Response {
+    let enabled = enabled && ui.is_enabled();
+    let response = ui.interact(
+        rect,
+        egui::Id::new(id),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    if response.has_focus() {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(egui::Id::new("viewer-command-focus"), response.id));
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, text)
+    });
+    let color = paint_action_state(ui, &response, enabled, selected, false);
+    let center = rect.center() - Vec2::new(if dropdown { 6. } else { 0. }, 0.);
+    ui.painter_at(rect).text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(13.),
+        color,
+    );
+    if dropdown {
+        let origin = rect.right_center() - Vec2::new(9., 0.);
+        ui.painter().add(egui::Shape::line(
+            vec![
+                origin + Vec2::new(-3., -1.5),
+                origin + Vec2::new(0., 1.5),
+                origin + Vec2::new(3., -1.5),
+            ],
+            egui::Stroke::new(1.4, color),
+        ));
+    }
+    #[cfg(windows)]
+    crate::app::probe_ui::record(ui.ctx(), id.into(), text, &response, false, enabled);
+    response
+}
+
 fn paint_action_state(
     ui: &egui::Ui,
     response: &egui::Response,
@@ -342,6 +401,7 @@ pub struct CompactAction<'a> {
     icon: Icon,
     name: &'a str,
     help: &'a str,
+    caption: Option<&'a str>,
     selected: bool,
 }
 impl<'a> CompactAction<'a> {
@@ -350,11 +410,16 @@ impl<'a> CompactAction<'a> {
             icon,
             name,
             help: name,
+            caption: None,
             selected: false,
         }
     }
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+    pub fn caption(mut self, caption: &'a str) -> Self {
+        self.caption = Some(caption);
         self
     }
     pub fn help(mut self, help: &'a str) -> Self {
@@ -366,7 +431,11 @@ impl egui::Widget for CompactAction<'_> {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         let enabled = ui.is_enabled();
         let side = ui.available_width().clamp(28.0, ACTION_SIZE);
-        let (_, rect) = ui.allocate_space(Vec2::splat(side));
+        let show_icon = self.caption.is_none() || ui.max_rect().width() >= 190.;
+        let width = self.caption.map_or(side, |caption| {
+            caption.chars().count() as f32 * 13. + if show_icon { 34. } else { 16. }
+        });
+        let (_, rect) = ui.allocate_space(Vec2::new(width, side));
         let response = ui.interact(
             rect,
             ui.make_persistent_id(("compact-action", self.name)),
@@ -381,7 +450,24 @@ impl egui::Widget for CompactAction<'_> {
             egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, self.selected, self.name)
         });
         let color = paint_action_state(ui, &response, enabled, self.selected, false);
-        paint_icon(ui.painter(), rect.center(), self.icon, color);
+        if show_icon {
+            let center = if self.caption.is_some() {
+                rect.left_center() + Vec2::new(15., 0.)
+            } else {
+                rect.center()
+            };
+            paint_icon(ui.painter(), center, self.icon, color);
+        }
+        if let Some(caption) = self.caption {
+            let offset = if show_icon { 10. } else { 0. };
+            ui.painter_at(rect).text(
+                rect.center() + Vec2::new(offset, 0.),
+                egui::Align2::CENTER_CENTER,
+                caption,
+                egui::FontId::proportional(13.),
+                color,
+            );
+        }
         #[cfg(windows)]
         crate::app::probe_ui::record(
             ui.ctx(),
@@ -427,9 +513,14 @@ impl egui::Widget for ActionButton<'_> {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         let enabled = ui.is_enabled();
         let colors = crate::app_theme::palette(ui.ctx());
+        let (label, shortcut) = if self.full_width {
+            self.label.split_once(" · ").unwrap_or((self.label, ""))
+        } else {
+            (self.label, "")
+        };
         let galley = ui.painter().layout_no_wrap(
-            self.label.to_owned(),
-            egui::FontId::proportional(13.0),
+            label.to_owned(),
+            egui::FontId::proportional(if self.full_width { 14. } else { 13. }),
             colors.text,
         );
         let width = if self.full_width {
@@ -460,6 +551,27 @@ impl egui::Widget for ActionButton<'_> {
             Pos2::new(rect.left() + 32.0, rect.top()),
             rect.max - Vec2::new(5.0, 0.0),
         );
+        if !shortcut.is_empty() {
+            let hint = ui.painter().layout_no_wrap(
+                shortcut.to_owned(),
+                egui::FontId::proportional(12.5),
+                if enabled {
+                    colors.muted
+                } else {
+                    colors.disabled
+                },
+            );
+            if text_rect.width() >= galley.size().x + hint.size().x + 16. {
+                ui.painter().galley(
+                    Pos2::new(
+                        text_rect.right() - hint.size().x - 4.,
+                        rect.center().y - hint.size().y / 2.,
+                    ),
+                    hint,
+                    colors.muted,
+                );
+            }
+        }
         ui.painter_at(text_rect).galley_with_override_text_color(
             Pos2::new(text_rect.left(), rect.center().y - galley.size().y / 2.0),
             galley,
@@ -537,7 +649,7 @@ pub fn paint_pin(painter: &egui::Painter, center: Pos2, size: f32, color: Color3
     painter.line_segment([point(0.0, 2.0), point(0.0, 6.5)], stroke);
 }
 
-fn paint_icon(painter: &egui::Painter, center: Pos2, icon: Icon, color: Color32) {
+pub(crate) fn paint_icon(painter: &egui::Painter, center: Pos2, icon: Icon, color: Color32) {
     let p = |x, y| center + Vec2::new(x, y);
     let stroke = egui::Stroke::new(1.5, color);
     let line = |points: &[(f32, f32)]| {
@@ -547,6 +659,32 @@ fn paint_icon(painter: &egui::Painter, center: Pos2, icon: Icon, color: Color32)
         ));
     };
     match icon {
+        Icon::Theme => {
+            painter.circle_stroke(center, 3.6, stroke);
+            for i in 0..8 {
+                let direction = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+                painter.line_segment([center + 5.4 * direction, center + 7.1 * direction], stroke);
+            }
+        }
+        Icon::Settings => {
+            for (y, x) in [(-5., -2.), (0., 3.), (5., -3.)] {
+                line(&[(-7., y), (x - 2., y)]);
+                line(&[(x + 2., y), (7., y)]);
+                painter.circle_stroke(p(x, y), 1.8, stroke);
+            }
+        }
+        Icon::Rename => {
+            line(&[
+                (-6., 6.),
+                (-5., 2.),
+                (3.5, -6.5),
+                (6.5, -3.5),
+                (-2., 5.),
+                (-6., 6.),
+            ]);
+            line(&[(1.5, -4.5), (4.5, -1.5)]);
+            line(&[(2., 6.), (7., 6.)]);
+        }
         Icon::AiDetect => {
             line(&[
                 (-1.5, -5.5),
@@ -621,15 +759,16 @@ fn paint_icon(painter: &egui::Painter, center: Pos2, icon: Icon, color: Color32)
                 (direction * 5.5, -6.5),
             ]);
         }
-        Icon::Undo => {
-            line(&[(-2.5, -5.5), (-6.5, -1.5), (-2.5, 2.5)]);
+        Icon::Undo | Icon::Redo => {
+            let d = if icon == Icon::Undo { 1.0 } else { -1.0 };
+            line(&[(-2.5 * d, -5.5), (-6.5 * d, -1.5), (-2.5 * d, 2.5)]);
             line(&[
-                (-6.5, -1.5),
+                (-6.5 * d, -1.5),
                 (0.0, -1.5),
-                (3.0, 0.0),
-                (4.5, 2.0),
-                (4.5, 4.0),
-                (3.0, 6.0),
+                (3.0 * d, 0.0),
+                (4.5 * d, 2.0),
+                (4.5 * d, 4.0),
+                (3.0 * d, 6.0),
             ]);
         }
         Icon::Refresh => {
@@ -1190,7 +1329,9 @@ mod tests {
         let response = response.unwrap();
         assert!(response.rect.height() >= 32.0);
         assert_eq!(response.rect.width(), 236.0);
-        assert!(texts(&output).iter().any(|s| s == "从剪贴板打开 · Ctrl+V"));
+        let painted = texts(&output);
+        assert!(painted.iter().any(|s| s == "从剪贴板打开"));
+        assert!(painted.iter().any(|s| s == "Ctrl+V"));
         let node = &output
             .platform_output
             .accesskit_update
@@ -1291,6 +1432,9 @@ mod tests {
             Icon::Step,
             Icon::Restart,
             Icon::Filter,
+            Icon::Settings,
+            Icon::Rename,
+            Icon::Theme,
             Icon::AiDetect,
         ]) {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1333,6 +1477,9 @@ mod tests {
     #[test]
     fn all_icons_have_distinct_accessible_names() {
         let new_icons = [
+            Icon::Settings,
+            Icon::Rename,
+            Icon::Theme,
             Icon::AiDetect,
             Icon::Copy,
             Icon::Paste,

@@ -32,6 +32,7 @@ fn main() {
         .format_timestamp_millis()
         .init();
     let worker_args: Vec<_> = std::env::args_os().skip(1).collect();
+    light_image_tool::thumbnail::handle_args(&worker_args);
     configure_taskbar_identity();
     let _runtime_guard = match light_image_tool::updater::launch::RuntimeGuard::acquire() {
         Ok(guard) => guard,
@@ -71,11 +72,17 @@ fn main() {
         .skip(1)
         .filter(|arg| arg != "--ui-probe")
         .collect();
+    #[cfg(windows)]
+    let software = args.first().is_some_and(|arg| arg == "--software-renderer");
+    #[cfg(windows)]
+    let args = &args[usize::from(software)..];
+    #[cfg(not(windows))]
+    let args = args.as_slice();
     let is_smoke = args.first().is_some_and(|a| a == "--smoke");
     let initial = if is_smoke {
         args.get(2).map(std::path::PathBuf::from)
     } else {
-        match light_image_tool::cli::open_path(&args) {
+        match light_image_tool::cli::open_path(args) {
             Ok(path) => path,
             Err(error) => {
                 log::error!("{error}");
@@ -105,6 +112,7 @@ fn main() {
                 .and_then(|v| v.to_str()?.parse::<u64>().ok())
                 .unwrap_or(0)
                 .min(60);
+            smoke.isolated_input = args.iter().any(|v| v == "--isolated-input");
             smoke.show_more = args.iter().any(|v| v == "--show-more");
             smoke.inspect_pixels = args.iter().any(|v| v == "--inspect-pixels");
             smoke.alpha_view = args.iter().any(|v| v == "--alpha-view");
@@ -238,9 +246,11 @@ fn main() {
     } else {
         [1180.0, 780.0]
     };
-    let options = eframe::NativeOptions {
+    let activate = !smoke.as_ref().is_some_and(|s| s.isolated_input);
+    let options = |setup: WgpuSetupCreateNew| eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(viewer_ui::window_icon())
+            .with_active(activate)
             .with_inner_size(window_size)
             .with_decorations(false)
             .with_resizable(true)
@@ -254,22 +264,73 @@ fn main() {
         ..Default::default()
     };
     let diagnostic_directory = smoke.as_ref().map(|s| s.directory.clone());
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        eframe::run_native(
-            "gloamere-image（未签名测试版）",
-            options,
-            Box::new(move |cc| {
-                let mut app = app::ImageApp::new(cc, initial, smoke);
-                #[cfg(windows)]
-                if probe_enabled {
-                    app.enable_probe(&cc.egui_ctx)?;
-                }
-                #[cfg(not(windows))]
-                let _ = probe_enabled;
-                Ok(Box::new(app))
-            }),
-        )
-    }));
+    // The app creator consumes the launch data exactly once. A running document,
+    // a failed app constructor or a renderer panic must never be replayed.
+    let startup = std::rc::Rc::new(std::cell::RefCell::new(Some((initial, smoke))));
+    let launch = |setup| {
+        let startup = startup.clone();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            eframe::run_native(
+                "gloamere-image（未签名测试版）",
+                options(setup),
+                Box::new(move |cc| {
+                    let (initial, smoke) = startup
+                        .borrow_mut()
+                        .take()
+                        .ok_or_else(|| std::io::Error::other("窗口已经创建"))?;
+                    let mut app = app::ImageApp::new(cc, initial, smoke);
+                    #[cfg(windows)]
+                    if probe_enabled {
+                        app.enable_probe(&cc.egui_ctx)?;
+                    }
+                    #[cfg(not(windows))]
+                    let _ = probe_enabled;
+                    Ok(Box::new(app))
+                }),
+            )
+        }))
+    };
+    #[cfg(windows)]
+    let outcome = {
+        let force_failure = is_smoke && args.iter().any(|arg| arg == "--gpu-init-failure");
+        if software {
+            launch(software_setup(setup))
+        } else {
+            let mut primary = setup.clone();
+            // Do not let the default selector reach WARP with hardware DXC
+            // settings on systems with no compatible hardware adapter.
+            let simulate_no_gpu = is_smoke && args.iter().any(|arg| arg == "--gpu-fallback-test");
+            primary.native_adapter_selector =
+                Some(std::sync::Arc::new(move |adapters, surface| {
+                    adapters
+                        .iter()
+                        .filter(|a| {
+                            !simulate_no_gpu
+                                && a.get_info().device_type != wgpu::DeviceType::Cpu
+                                && surface.is_none_or(|s| a.is_surface_supported(s))
+                        })
+                        .min_by_key(|a| match a.get_info().device_type {
+                            wgpu::DeviceType::IntegratedGpu => 0,
+                            wgpu::DeviceType::DiscreteGpu => 1,
+                            _ => 2,
+                        })
+                        .cloned()
+                        .ok_or_else(|| "没有可用于当前窗口的 DX12 硬件适配器".into())
+                }));
+            let result = launch(primary);
+            if !force_failure
+                && startup.borrow().is_some()
+                && let Ok(Err(eframe::Error::Wgpu(error))) = &result
+            {
+                log::warn!("GPU initialization failed, retrying once with WARP: {error}");
+                launch(software_setup(setup))
+            } else {
+                result
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let outcome = launch(setup);
     log::info!("shutdown: eframe returned; renderer/window teardown completed");
     let failure = match outcome {
         Ok(Ok(())) => None,
@@ -303,4 +364,26 @@ fn main() {
         }
         std::process::exit(1);
     }
+}
+
+#[cfg(windows)]
+fn software_setup(mut setup: WgpuSetupCreateNew) -> WgpuSetupCreateNew {
+    // Windows 10 WARP can fault in its DXIL compiler during device creation.
+    // The viewer only requires the shader model supported by system FXC.
+    setup
+        .instance_descriptor
+        .backend_options
+        .dx12
+        .shader_compiler = wgpu::Dx12Compiler::Fxc;
+    setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+        adapters
+            .iter()
+            .find(|adapter| {
+                adapter.get_info().device_type == wgpu::DeviceType::Cpu
+                    && surface.is_none_or(|surface| adapter.is_surface_supported(surface))
+            })
+            .cloned()
+            .ok_or_else(|| "Windows 没有可用于当前窗口的 DX12 软件渲染器".into())
+    }));
+    setup
 }

@@ -55,6 +55,7 @@ RESOURCE_HELPER = Path(__file__).resolve().parent.parent / "build-support/verify
 INSTALLER_NAME = f"{PRODUCT}-{VERSION}-Win64-Setup-unsigned.exe"
 REQUIRED_FILES = {
     "gloamere-image.exe", "runtime/gloamere-image-ui.exe", "runtime/gloamere-image-worker.exe", "assets/gloamere-image.ico",
+    "runtime/gloamere-pdf-worker.exe", "gloamere_shell.dll",
     "README.md", "VALIDATION.md", "LICENSE-MIT", "LICENSE-APACHE",
     "third-party-notices/inventory.json",
 }
@@ -384,7 +385,8 @@ def validate_payload(payload: Path, project: Path | None = None) -> dict:
     icon = (payload / "assets/gloamere-image.ico").read_bytes()
     if len(icon) < 6 or icon[:4] != b"\x00\x00\x01\x00" or icon[4:6] == b"\x00\x00":
         raise ValueError("Required product icon is not an ICO file")
-    for name in ("gloamere-image.exe", "runtime/gloamere-image-ui.exe", "runtime/gloamere-image-worker.exe"):
+    for name in ("gloamere-image.exe", "runtime/gloamere-image-ui.exe", "runtime/gloamere-image-worker.exe",
+                 "runtime/gloamere-pdf-worker.exe", "gloamere_shell.dll"):
         with (payload / name).open("rb") as stream:
             if stream.read(2) != b"MZ":
                 raise ValueError(f"Expected Windows executable: {name}")

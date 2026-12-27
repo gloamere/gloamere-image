@@ -102,6 +102,7 @@ pub(super) struct Probe {
     server: Server,
     pending: Option<(mpsc::SyncSender<String>, Option<PathBuf>, Instant)>,
     quitting: bool,
+    pub(super) capture_next_frame: bool,
 }
 
 fn error(message: impl ToString) -> String {
@@ -119,6 +120,7 @@ impl ImageApp {
             server,
             pending: None,
             quitting: false,
+            capture_next_frame: false,
         });
         Ok(())
     }
@@ -199,13 +201,31 @@ impl ImageApp {
                 Ok(Command::State(id)) if id == "viewer" => {
                     let [width, height] = if self.pixels.is_some() { self.dimensions() } else { [0, 0] };
                     let pyramid = light_image_tool::pyramid::Pyramid::new(width, height);
-                    Some(serde_json::json!({"levels":pyramid.levels().iter().map(|level| serde_json::json!({"index":level.index,"width":level.width,"height":level.height})).collect::<Vec<_>>(), "tile_size":light_image_tool::pyramid::DEFAULT_TILE_EDGE,"zoom":self.zoom,"pan":[self.pan.x,self.pan.y],"level":self.display_level}).to_string())
+                    Some(serde_json::json!({
+                        "levels":pyramid.levels().iter().map(|level| serde_json::json!({
+                            "index":level.index,"width":level.width,"height":level.height
+                        })).collect::<Vec<_>>(),
+                        "tile_size":light_image_tool::pyramid::DEFAULT_TILE_EDGE,
+                        "zoom":self.zoom,"pan":[self.pan.x,self.pan.y],"level":self.display_level,
+                        "image":[width,height],"loading":self.loading,"busy":self.work.is_some(),
+                        "generation":self.generation,"folder_count":self.siblings.len(),
+                        "position":self.position,"slideshow":self.browse.running,
+                        "page":self.pdf_page().map(|doc|doc.page),
+                        "editing":self.editing,"annotating":self.marks.enabled,
+                        "compare":self.comparison.active(),"dirty":self.unsaved(),
+                        "info":self.info_open,"batch":self.batch.is_some(),
+                        "settings":self.settings_page.is_some(),"ui_percent":self.browse.options.ui_percent,
+                        "export":self.export_dialog,"has_error":self.error.is_some()
+                    }).to_string())
                 }
                 Ok(Command::State(_)) => Some(error("状态目标不存在")),
                 Ok(Command::Tree) => Some(serde_json::json!({"widgets": self.probe_widgets(ctx).iter().map(widget_json).collect::<Vec<_>>()}).to_string()),
                 Ok(Command::Widget(id)) => Some(self.probe_widgets(ctx).iter().find(|widget| widget.id == id).map_or_else(|| error("控件不存在"), |widget| widget_json(widget).to_string())),
                 Ok(Command::Screenshot(path)) => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                    // The native GPU may be idle. Submit inside the next viewport pass,
+                    // where the renderer and its one-shot readback wakeup are available.
+                    probe.capture_next_frame = true;
+                    ctx.request_repaint();
                     probe.pending = Some((reply.clone(), Some(path.into()), Instant::now()));
                     None
                 }
@@ -263,6 +283,7 @@ mod tests {
             server: Server::start(&name, || {}).unwrap(),
             pending: None,
             quitting: false,
+            capture_next_frame: false,
         });
         let client = std::thread::spawn(move || {
             let mut stream = std::fs::OpenOptions::new()
@@ -319,6 +340,7 @@ mod tests {
             server,
             pending: None,
             quitting: false,
+            capture_next_frame: false,
         });
         ctx.data_mut(|data| data.insert_temp(egui::Id::new("ui-probe-enabled"), true));
         let (done, results) = mpsc::channel();

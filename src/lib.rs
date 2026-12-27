@@ -1,5 +1,6 @@
 pub mod ai;
 pub mod animation;
+pub mod annotation;
 pub mod browsing;
 pub mod cache_format;
 pub mod cli;

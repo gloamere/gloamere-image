@@ -11,6 +11,15 @@ mod codec;
 #[cfg(windows)]
 mod windows;
 
+/// Reuse the path checks for background reads without accessing the clipboard.
+/// A verbatim path, network drive, junction or offline placeholder is ineligible.
+#[cfg(windows)]
+pub(crate) fn verified_local_file(path: &std::path::Path) -> bool {
+    path.to_str()
+        .and_then(|text| codec::local_path(text).ok())
+        .is_some_and(|local| local == path && windows::validate_local_file(&local).is_ok())
+}
+
 pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PATH_UNITS: usize = 32_767;
 pub const MAX_TEXT_BYTES: usize = (MAX_PATH_UNITS + 1) * 2;

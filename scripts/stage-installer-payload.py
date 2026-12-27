@@ -67,7 +67,9 @@ def stage_payload(release: Path, licenses: Path, output: Path, commit: str,
         raise ValueError("Required external codec licenses and runtime inventory are missing or changed")
     copies = [(release / "gloamere-image.exe", "gloamere-image.exe"),
               (release / "gloamere-image-ui.exe", "runtime/gloamere-image-ui.exe"),
-              (release / "gloamere-image-worker.exe", "runtime/gloamere-image-worker.exe")]
+              (release / "gloamere-image-worker.exe", "runtime/gloamere-image-worker.exe"),
+              (release / "gloamere-pdf-worker.exe", "runtime/gloamere-pdf-worker.exe"),
+              (release / "gloamere_shell.dll", "gloamere_shell.dll")]
     copies.extend((project / name, name) for name in ("README.md", "LICENSE-MIT", "LICENSE-APACHE", "assets/gloamere-image.ico"))
     copies.append((report, "VALIDATION.md"))
     package_ids = set()

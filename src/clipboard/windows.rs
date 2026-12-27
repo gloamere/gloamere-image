@@ -204,7 +204,7 @@ pub(super) fn read_image_or_file() -> ClipboardResult<ClipboardInput> {
     }
 }
 
-fn validate_local_file(path: &std::path::Path) -> ClipboardResult<()> {
+pub(super) fn validate_local_file(path: &std::path::Path) -> ClipboardResult<()> {
     use std::os::windows::ffi::OsStrExt;
     // Lexical validation guarantees a drive-absolute path and no dot/device pieces.
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();

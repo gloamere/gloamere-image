@@ -108,7 +108,62 @@ pub fn user_settings_path() -> Option<PathBuf> {
         })
     }
 }
-pub fn load(path: &Path) -> Result<Preferences> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ViewerOptions {
+    pub ui_percent: u16,
+    pub wheel_navigate: bool,
+    pub preload: bool,
+    pub slideshow_seconds: u32,
+    pub cache_mib: u32,
+    pub quick_edit: bool,
+    pub quick_compare: bool,
+}
+impl Default for ViewerOptions {
+    fn default() -> Self {
+        Self {
+            ui_percent: 100,
+            wheel_navigate: false,
+            preload: true,
+            slideshow_seconds: 5,
+            cache_mib: 2048,
+            quick_edit: true,
+            quick_compare: true,
+        }
+    }
+}
+
+impl ViewerOptions {
+    pub const UI_SCALES: [u16; 4] = [90, 100, 110, 125];
+
+    fn validate(&self) -> Result<()> {
+        if !Self::UI_SCALES.contains(&self.ui_percent)
+            || !(1..=120).contains(&self.slideshow_seconds)
+            || !matches!(self.cache_mib, 0 | 256 | 512 | 1024 | 2048 | 4096)
+        {
+            return Err(ToolError::Invalid(
+                "浏览设置数值超出范围，已保留现有配置".into(),
+            ));
+        }
+        Ok(())
+    }
+    pub fn load(path: &Path) -> Result<Self> {
+        let options: Self = read_settings(path)?;
+        options.validate()?;
+        Ok(options)
+    }
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        match Self::load(path) {
+            Ok(_) => {}
+            Err(ToolError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        write_settings(path, self)
+    }
+}
+
+fn read_settings<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
@@ -118,11 +173,15 @@ pub fn load(path: &Path) -> Result<Preferences> {
             "设置文件超过大小限制，暂用默认设置；原文件保留，偏好更改不会覆盖它".into(),
         ));
     }
-    let settings: Preferences = serde_json::from_slice(&bytes).map_err(|_| {
+    serde_json::from_slice(&bytes).map_err(|_| {
         ToolError::Invalid(
             "设置文件无效或含未知字段，暂用默认设置；原文件保留，偏好更改不会覆盖它".into(),
         )
-    })?;
+    })
+}
+
+pub fn load(path: &Path) -> Result<Preferences> {
+    let settings: Preferences = read_settings(path)?;
     if settings.schema_version != 1 {
         return Err(ToolError::Invalid(
             "设置版本不支持，暂用默认设置；原文件保留，偏好更改不会覆盖它".into(),
@@ -146,6 +205,10 @@ pub fn save(path: &Path, settings: &Preferences) -> Result<()> {
             )));
         }
     }
+    write_settings(path, settings)
+}
+
+fn write_settings(path: &Path, settings: &impl Serialize) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| ToolError::Invalid("设置目录不存在".into()))?;
@@ -163,6 +226,34 @@ pub fn save(path: &Path, settings: &Preferences) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn viewer_settings_round_trip_without_overwriting_unknown_future_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("viewer.json");
+        std::fs::write(&path, br#"{"preload":false}"#).unwrap();
+        assert_eq!(ViewerOptions::load(&path).unwrap().ui_percent, 100);
+        let options = ViewerOptions {
+            ui_percent: 110,
+            cache_mib: 0,
+            wheel_navigate: true,
+            ..Default::default()
+        };
+        options.save(&path).unwrap();
+        assert_eq!(ViewerOptions::load(&path).unwrap(), options);
+        assert!(
+            ViewerOptions {
+                ui_percent: 1,
+                ..options
+            }
+            .save(&path)
+            .is_err()
+        );
+        assert_eq!(ViewerOptions::load(&path).unwrap(), options);
+        let future = br#"{"future_field":true}"#;
+        std::fs::write(&path, future).unwrap();
+        assert!(options.save(&path).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), future);
+    }
     #[test]
     fn default_view_follows_appearance_with_collapsed_list() {
         assert_eq!(

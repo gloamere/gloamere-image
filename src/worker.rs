@@ -14,6 +14,8 @@ use std::{
 
 pub use crate::browsing::ShutdownReport;
 
+mod prefetch;
+
 const RECENT_IMAGES: usize = 2;
 const RECENT_PIXEL_BYTES: u64 = 192 * 1024 * 1024;
 
@@ -251,14 +253,19 @@ fn load_recent(
     // revalidated against the open handle so a file replaced between scan and read
     // can never serve another file's pixels.
     if let Some(key) = before.as_ref().map(|stamp| stamp.source_key(path, 0))
-        && before
-            .as_ref()
-            .is_some_and(|stamp| stamp.matches_current(&file, path))
         && let Some(mut image) = restore_cached(&key, path, cancel)
     {
         cancel.check()?;
-        image.load_ms = started.elapsed().as_millis();
-        return Ok(image);
+        if before
+            .as_ref()
+            .is_some_and(|stamp| stamp.matches_current(&file, path))
+        {
+            image.load_ms = started.elapsed().as_millis();
+            return Ok(image);
+        }
+        // The disk lookup may outlive the original directory entry.
+        file = File::open(path)?;
+        before = FileStamp::from_file(&file);
     }
     let mut epoch = {
         let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
@@ -318,6 +325,7 @@ fn load_recent(
 impl FileStamp {
     fn source_key(&self, path: &Path, variant: u32) -> crate::pixel_cache::SourceKey {
         crate::pixel_cache::SourceKey::new(path, self.bytes, Some(self.modified), variant)
+            .with_identity(self.native.volume, self.native.file, self.native.changed)
     }
 }
 
@@ -340,6 +348,10 @@ fn restore_cached(
     cancel.check().ok()?;
     let format = pipeline::input_format_from_cache_tag(record.header.format)?;
     let (width, height) = record.dimensions();
+    pipeline::validate_dimensions(width, height).ok()?;
+    if record.header.source_bytes != key.file_bytes() {
+        return None;
+    }
     let buffer = image::RgbaImage::from_raw(width, height, record.pixels)?;
     let pixels = crate::memory::Pixels::from_image(buffer).ok()?;
     cancel.check().ok()?;
@@ -351,6 +363,8 @@ fn restore_cached(
         icon: None,
         tiff: None,
         raw: None,
+        preview_source: None,
+        pdf: None,
         path: path.to_path_buf(),
         pixels: Arc::new(pixels),
         format,
@@ -379,6 +393,7 @@ fn persist_if_worthwhile(
         || image.icon.is_some()
         || image.tiff.is_some()
         || image.raw.is_some()
+        || image.preview_source.is_some()
     {
         return;
     }
@@ -451,6 +466,7 @@ pub struct LoadResponse {
 }
 pub struct Loader {
     worker: Worker<LoadedImage>,
+    neighbours: Worker<()>,
     cache: SharedRecentImages,
 }
 impl Loader {
@@ -458,6 +474,7 @@ impl Loader {
         let cache = Arc::new(Mutex::new(RecentImages::default()));
         let worker_cache = cache.clone();
         Self {
+            neighbours: Worker::new("image-neighbours", ctx.clone(), |_, _| Ok(())),
             worker: Worker::new("image-loader", ctx, move |path, cancel| {
                 load_recent(&worker_cache, path, cancel, pipeline::load_open_file)
             }),
@@ -465,6 +482,7 @@ impl Loader {
         }
     }
     pub fn request(&self, request: LoadRequest) {
+        self.neighbours.cancel();
         self.worker.request(Request {
             generation: request.generation,
             path: request.path,
@@ -476,9 +494,26 @@ impl Loader {
             pipeline::load_icon_entry(path, index, cancel)
         });
     }
+    /// A user-requested refresh must not re-enter either cache tier.
+    pub fn request_reload(&self, request: LoadRequest) {
+        self.clear_cache();
+        self.request_variant(request, |path, cancel| {
+            if let Some(stamp) = FileStamp::read(path)
+                && let Some(cache) = crate::pixel_cache::shared()
+            {
+                cache.remove(&stamp.source_key(path, 0));
+            }
+            pipeline::load(path, cancel)
+        });
+    }
     pub fn request_icon_reload(&self, request: LoadRequest, dimensions: [u32; 2], bit_depth: u16) {
         self.request_variant(request, move |path, cancel| {
             pipeline::reload_icon(path, dimensions, bit_depth, cancel)
+        });
+    }
+    pub fn request_pdf_page(&self, request: LoadRequest, page: u32, reload: bool) {
+        self.request_variant(request, move |path, cancel| {
+            pipeline::load_pdf_page(path, page, reload, cancel)
         });
     }
     pub fn request_tiff_page(&self, request: LoadRequest, index: usize) {
@@ -496,6 +531,7 @@ impl Loader {
         request: LoadRequest,
         mut operation: impl FnMut(&Path, &Cancellation) -> Result<LoadedImage> + Send + 'static,
     ) {
+        self.neighbours.cancel();
         let cache = self.cache.clone();
         self.worker.request_with_operation(
             Request {
@@ -527,12 +563,14 @@ impl Loader {
         })
     }
     pub fn cancel(&self) {
+        self.neighbours.cancel();
         self.worker.cancel();
     }
     pub fn is_busy(&self) -> bool {
         self.worker.is_busy()
     }
     pub fn clear_cache(&self) {
+        self.neighbours.cancel();
         self.cache
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -545,6 +583,7 @@ impl Loader {
             .stats
     }
     pub fn shutdown(&mut self) -> ShutdownReport {
+        self.neighbours.shutdown();
         let report = self.worker.shutdown();
         self.clear_cache();
         report
@@ -672,6 +711,11 @@ mod tests {
         assert_eq!(before.bytes, after.bytes);
         assert_eq!(before.modified, after.modified);
         assert!(before != after);
+        assert_ne!(
+            before.source_key(&path, 0).file_stem(),
+            after.source_key(&path, 0).file_stem(),
+            "the persistent tier must also reject the old file"
+        );
     }
 
     #[test]

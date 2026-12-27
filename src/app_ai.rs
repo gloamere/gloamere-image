@@ -30,6 +30,7 @@ pub(super) struct AiView {
     full_rebuilds: usize,
     pub confirm: Option<ClearRecords>,
     pub settings_open: bool,
+    pub details_requested: bool,
     #[cfg(test)]
     pub manual_buttons: [Option<Rect>; 3],
     #[cfg(test)]
@@ -63,6 +64,7 @@ impl Default for AiView {
             full_rebuilds: 0,
             confirm: None,
             settings_open: false,
+            details_requested: false,
             #[cfg(test)]
             manual_buttons: [None; 3],
             #[cfg(test)]
@@ -188,8 +190,9 @@ impl ImageApp {
         if self.loading || self.work.is_some() {
             return;
         }
+        self.close_inspector();
+        self.ai_view.details_requested = true;
         self.info_open = true;
-        self.editing = false;
         self.more_open = false;
         let Some(path) = self.loaded.as_ref().map(|image| image.path.clone()) else {
             return;
@@ -319,20 +322,33 @@ impl ImageApp {
             self.ai_view.rows.insert(insert, index);
         }
     }
-    pub(super) fn ai_visible_indices(&self) -> Vec<usize> {
-        // The unfiltered default also keeps headless v0.5 fixtures independent of scanner startup.
-        if self.ai_view.filter == Filter::All
+    fn natural_directory(&self) -> bool {
+        self.ai_view.filter == Filter::All
             && self.ai_view.search.trim().is_empty()
             && self.ai_view.sort == SortOrder::Natural
             && self.ai_view.format == FormatFilter::All
-        {
+    }
+    pub(super) fn ai_visible_count(&self) -> usize {
+        if self.natural_directory() {
+            self.siblings.len()
+        } else {
+            self.ai_view.rows.len()
+        }
+    }
+    pub(super) fn ai_visible_indices(&self) -> Vec<usize> {
+        if self.natural_directory() {
             (0..self.siblings.len()).collect()
         } else {
             self.ai_view.rows.clone()
         }
     }
     pub(super) fn ai_navigation_target(&self, step: isize) -> Option<usize> {
-        let rows = self.ai_visible_indices();
+        if self.natural_directory() {
+            let count = self.siblings.len();
+            return (count != 0)
+                .then(|| (self.position as isize + step).rem_euclid(count as isize) as usize);
+        }
+        let rows = &self.ai_view.rows;
         if rows.is_empty() {
             return None;
         }
@@ -517,15 +533,18 @@ impl ImageApp {
         if self.ai_current_excluded() {
             ui.small("当前图片不在筛选结果中。");
         }
-        if self.ai_visible_indices().is_empty() {
+        if self.ai_visible_count() == 0 {
             ui.small("没有匹配图片，可清除搜索或筛选。");
         }
     }
     pub(super) fn ai_settings_ui(&mut self, ui: &mut egui::Ui) {
-        ui.strong(self.ai.model_status());
-        ui.small(self.ai.release_tier().label());
+        ui.label(self.ai.model_status());
+        dialog_ui::note(
+            ui,
+            "仅在你选择“检测当前图片”时运行。图片留在本机，不扫描整个文件夹。",
+        );
         if let ComponentState::Failed(reason) = self.ai.component_state() {
-            ui.small(reason);
+            ui.colored_label(app_theme::palette(ui.ctx()).warning, reason);
         }
         if let Some(info) = self.ai.component_info() {
             ui.collapsing("已核验组件信息", |ui| {
@@ -538,14 +557,16 @@ impl ImageApp {
                 ui.small(info.license);
             });
         }
-        ui.small("本地处理，不上传原图。实验像素范围：不透明 8 位 JPEG / PNG；仅中心 224×224，非整幅覆盖。透明、动画、多页及超限输入不支持。来源检查独立。");
-        ui.small("尚无已配置的可信在线分发源；可导入完整离线包。校验清单、许可、哈希和固定自检后才启用。");
-        if ui
-            .button("离线导入实验模型组件…")
-            .on_hover_text(
-                "选择已核验的完整组件文件夹；后台检查许可、清单及哈希，不下载或执行包内程序",
-            )
-            .clicked()
+        let (import, remove) = ui
+            .horizontal_wrapped(|ui| {
+                let import = ui.button("导入离线模型…").on_hover_text(
+                    "选择已核验的完整组件文件夹。后台检查许可、清单及哈希，不下载或执行包内程序。",
+                );
+                let remove = ui.button("移除本地模型…");
+                (import.clicked(), remove.clicked())
+            })
+            .inner;
+        if import
             && let Some(path) = rfd::FileDialog::new()
                 .set_title("选择本地 AI 组件文件夹")
                 .pick_folder()
@@ -558,37 +579,57 @@ impl ImageApp {
                 Err(error) => self.error = Some(error.to_string()),
             }
         }
-        if ui.button("删除本机模型组件…").clicked() {
+        if remove {
             self.ai_view.confirm = Some(ClearRecords::Model);
             self.more_open = false;
         }
-
-        ui.small("默认不进行 AI 检测。需要时选择“更多 → AI 检测当前图片”；打开、翻图和刷新列表不会触发文件夹扫描。");
-        ui.small("组件已安装时首次点击会先异步核验，再继续本次检测。实验结果可能误报或漏报，未检测与未见强信号均不等于非 AI。");
+        ui.collapsing("检测范围与局限", |ui| {
+            dialog_ui::note(ui,self.ai.release_tier().label());
+            dialog_ui::note(ui,"实验模型只检查不透明的 8 位 JPEG 或 PNG 中央 224 × 224 像素。透明、动画、多页和超限图片不支持。来源检查独立运行。");
+            dialog_ui::note(ui,"仅支持导入完整离线包，通过清单、许可、哈希与固定自检才启用。首次检测先核验组件，结果可能误报或漏报。未检测或未见强信号都不能排除 AI。");
+        });
+        ui.separator();
+        dialog_ui::field_label(ui, "显示与记录");
         let mut badges = self.ai.settings().show_badges;
         let mut persist = self.ai.settings().persist_results;
-        let response = ui.checkbox(&mut badges, "显示 AI 角标");
-        #[cfg(test)]
-        {
-            self.ai_view.badge_toggle = Some(response.rect);
-        }
-        if response.changed() {
-            self.ai.set_show_badges(badges);
-        }
-        ui.small("角标仅叠加显示；筛选、详情、复制和导出独立。");
-        if ui.checkbox(&mut persist, "保存本地检测结果").changed() {
-            self.ai.set_persist_results(persist);
-        }
-        ui.small("关闭保存不清除既有记录；人工决定单独保存（缓存不可用时仅限本次会话）。清除范围包括本机其他文件夹的记录。");
-        ui.small(self.ai.status());
-        if ui.button("清除本机检测结果…").clicked() {
-            self.ai_view.confirm = Some(ClearRecords::Automatic);
-            self.more_open = false;
-        }
-        if ui.button("清除本机所有人工标记…").clicked() {
-            self.ai_view.confirm = Some(ClearRecords::Manual);
-            self.more_open = false;
-        }
+        ui.horizontal_wrapped(|ui| {
+            let response = ui
+                .checkbox(&mut badges, "显示 AI 角标")
+                .on_hover_text("角标仅在查看时叠加显示，不影响导出、筛选、详情与复制");
+            #[cfg(test)]
+            {
+                self.ai_view.badge_toggle = Some(response.rect);
+            }
+            if response.changed() {
+                self.ai.set_show_badges(badges);
+            }
+            if ui.checkbox(&mut persist, "保存本地检测结果").changed() {
+                self.ai.set_persist_results(persist);
+            }
+        });
+        dialog_ui::note(
+            ui,
+            "关闭保存不删除已有记录。人工标记单独保存，缓存不可用时只在本次有效。",
+        );
+        ui.horizontal_wrapped(|ui| {
+            for (id, label, kind) in [
+                ("clear_auto", "清除检测结果…", ClearRecords::Automatic),
+                ("clear_manual", "清除人工标记…", ClearRecords::Manual),
+            ] {
+                let button = ui
+                    .button(label)
+                    .on_hover_text("范围包含本机所有文件夹，清除前需要确认");
+                #[cfg(windows)]
+                probe_ui::record(ui.ctx(), id.into(), label, &button, false, true);
+                #[cfg(not(windows))]
+                let _ = id;
+                if button.clicked() {
+                    self.ai_view.confirm = Some(kind);
+                    self.more_open = false;
+                }
+            }
+        });
+        dialog_ui::note(ui, self.ai.status());
     }
     pub(super) fn ai_details(&mut self, ui: &mut egui::Ui) {
         let colors = crate::app_theme::palette(ui.ctx());
@@ -761,31 +802,61 @@ impl ImageApp {
         let Some(kind) = self.ai_view.confirm else {
             return;
         };
+        use dialog_ui::{Dialog, Tone, action};
+        let (title, body, detail, apply) = match kind {
+            ClearRecords::Automatic => (
+                "清除检测结果？",
+                "将清除本机所有文件夹的自动检测记录。",
+                "保留人工标记和原图。以后可以重新检测。",
+                "清除结果",
+            ),
+            ClearRecords::Manual => (
+                "清除人工标记？",
+                "将清除本机所有文件夹的 AI 和非 AI 标记，包括过期待确认记录。",
+                "操作无法撤销。自动检测证据和原图会保留。",
+                "清除标记",
+            ),
+            ClearRecords::Model => (
+                "移除本地模型？",
+                "将删除像素模型组件和本次会话的模型分值，之后可以重新离线导入。",
+                "保留人工标记、独立来源证据和原图。",
+                "移除模型",
+            ),
+        };
         let mut confirmed = false;
-        let mut cancelled = false;
-        egui::Modal::new(egui::Id::new("ai-clear-confirmation"))
-            .show(ctx, |ui| {
-                ui.set_width((ctx.viewport_rect().width() - 48.0).clamp(240.0, 390.0));
-                ui.horizontal(|ui| {
-                    ui.strong("清除本地 AI 记录");
-                    let response = ui.add(CompactAction::new(Icon::Close, "取消清除 AI 记录"));
-                    #[cfg(test)] { self.ai_view.clear_buttons[0] = Some(response.rect); }
-                    cancelled |= response.clicked();
+        let outcome = Dialog::new("ai-clear-confirmation", Icon::Info, title, 464.)
+            .danger()
+            .show(ctx, |ui, layout| {
+                layout.body(ui, "ai-clear-body", |ui| {
+                    ui.label(body);
+                    dialog_ui::note(ui, detail);
+                    if kind == ClearRecords::Model
+                        && let Some(info) = self.ai.component_info()
+                    {
+                        dialog_ui::note(
+                            ui,
+                            format!("可释放 {}", info_ui::byte_label(info.installed_bytes)),
+                        );
+                    }
                 });
-                ui.label(match kind {
-                    ClearRecords::Automatic => "清除本机所有文件夹保存的检测结果。保留人工标记和原图；可按需重新检测。",
-                    ClearRecords::Manual => "清除本机所有文件夹的人工 AI / 非 AI 标记，包括过期待确认记录。此操作不可撤销。保留自动证据和原图。",
-                    ClearRecords::Model => "删除本机安装的像素模型组件并清除本次会话模型分值。保留人工标记、独立来源证据及原图；之后可重新离线导入。",
-                });
-                if kind == ClearRecords::Model && let Some(info) = self.ai.component_info() { ui.small(format!("将释放已核验组件文件 {} 字节", info.installed_bytes)); }
-                ui.horizontal_wrapped(|ui| {
-                    let cancel = ui.button("取消");
-                    let confirm = ui.button("确认清除");
-                    #[cfg(test)] { self.ai_view.clear_buttons[1] = Some(cancel.rect); self.ai_view.clear_buttons[2] = Some(confirm.rect); }
-                    cancelled |= cancel.clicked();
+                layout.footer(ui);
+                dialog_ui::right(ui, |ui| {
+                    let confirm = action(ui, Tone::Danger, apply, true);
+                    let cancel = action(ui, Tone::Secondary, "取消", true);
+                    #[cfg(test)]
+                    {
+                        self.ai_view.clear_buttons[1] = Some(cancel.rect);
+                        self.ai_view.clear_buttons[2] = Some(confirm.rect);
+                    }
                     confirmed = confirm.clicked();
-                });
+                    cancel.clicked()
+                })
             });
+        #[cfg(test)]
+        {
+            self.ai_view.clear_buttons[0] = Some(outcome.close_rect);
+        }
+        let cancelled = outcome.dismissed || outcome.inner;
         if confirmed {
             let result = match kind {
                 ClearRecords::Automatic => self.ai.clear_automatic(),
@@ -864,8 +935,9 @@ impl ImageApp {
                     ))
                     .clicked()
                 {
+                    self.close_inspector();
+                    self.ai_view.details_requested = true;
                     self.info_open = true;
-                    self.editing = false;
                 }
             }
         }
@@ -1503,6 +1575,13 @@ mod tests {
         renderer.render(ctx, output, size)
     }
 
+    const RENDER_FONTS: &[&str] = &[
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\simhei.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+    ];
+
     #[test]
     #[ignore = "requires GLOAMERE_AI_RENDER_DIR; CPU mesh QA, not native GPU acceptance"]
     fn render_actual_ai_ui_states() {
@@ -1524,14 +1603,7 @@ mod tests {
                 "04_unknown.png",
             ],
         );
-        configure_with_font_candidates(
-            &ctx,
-            &[
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                "C:\\Windows\\Fonts\\msyh.ttc",
-                "/System/Library/Fonts/PingFang.ttc",
-            ],
-        );
+        configure_with_font_candidates(&ctx, RENDER_FONTS);
         let fixture = image::RgbaImage::from_fn(640, 420, |x, y| {
             let hill = 270.0 + (x as f32 / 125.0).sin() * 35.0;
             if (x as i32 - 485).pow(2) + (y as i32 - 95).pow(2) < 32_i32.pow(2) {
@@ -1792,10 +1864,7 @@ mod tests {
         let destination = PathBuf::from(destination);
         std::fs::create_dir_all(&destination).unwrap();
         let ctx = egui::Context::default();
-        configure_with_font_candidates(
-            &ctx,
-            &["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"],
-        );
+        configure_with_font_candidates(&ctx, RENDER_FONTS);
         let mut renderer = CpuRenderer {
             textures: Default::default(),
             capture: true,
@@ -1928,10 +1997,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(records).unwrap()).unwrap();
         assert_eq!(fixtures.len(), 2);
         let ctx = egui::Context::default();
-        configure_with_font_candidates(
-            &ctx,
-            &["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"],
-        );
+        configure_with_font_candidates(&ctx, RENDER_FONTS);
         let mut renderer = CpuRenderer {
             textures: Default::default(),
             capture: true,
@@ -2030,10 +2096,7 @@ mod tests {
     #[test]
     fn experimental_thumbnail_badge_fits_fifty_pixel_tile() {
         let ctx = egui::Context::default();
-        configure_with_font_candidates(
-            &ctx,
-            &["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"],
-        );
+        configure_with_font_candidates(&ctx, RENDER_FONTS);
         let decision = Decision {
             bucket: light_image_tool::ai::Bucket::Ai,
             label: "疑似 AI · 实验".into(),

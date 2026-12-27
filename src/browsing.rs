@@ -79,12 +79,13 @@ pub enum FormatFilter {
     Bmp,
     Ico,
     Tiff,
+    Pdf,
     Avif,
     Heif,
     Raw,
 }
 impl FormatFilter {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::All,
         Self::Jpeg,
         Self::Png,
@@ -94,6 +95,7 @@ impl FormatFilter {
         Self::Bmp,
         Self::Ico,
         Self::Tiff,
+        Self::Pdf,
         Self::Avif,
         Self::Heif,
         Self::Raw,
@@ -109,6 +111,7 @@ impl FormatFilter {
             Self::Bmp => "BMP",
             Self::Ico => "ICO",
             Self::Tiff => "TIFF",
+            Self::Pdf => "PDF",
             Self::Avif => "AVIF",
             Self::Heif => "HEIC / HEIF",
             Self::Raw => "RAW 内嵌预览",
@@ -133,6 +136,7 @@ impl FormatFilter {
             Self::Tiff => {
                 extension.eq_ignore_ascii_case("tif") || extension.eq_ignore_ascii_case("tiff")
             }
+            Self::Pdf => extension.eq_ignore_ascii_case("pdf"),
             Self::Avif => extension.eq_ignore_ascii_case("avif"),
             Self::Heif => {
                 extension.eq_ignore_ascii_case("heic") || extension.eq_ignore_ascii_case("heif")
@@ -293,28 +297,15 @@ pub fn thumbnail_retryable(error: &ToolError) -> bool {
         _ => false,
     }
 }
+pub const EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "apng", "gif", "webp", "bmp", "ico", "tif", "tiff", "pdf", "avif",
+    "heic", "heif", "dng", "nef", "arw", "cr2",
+];
 pub fn supported(path: &Path) -> bool {
-    path.extension().is_some_and(|e| {
-        matches!(
-            e.to_string_lossy().to_ascii_lowercase().as_str(),
-            "jpg"
-                | "jpeg"
-                | "png"
-                | "apng"
-                | "gif"
-                | "webp"
-                | "bmp"
-                | "ico"
-                | "tif"
-                | "tiff"
-                | "avif"
-                | "heic"
-                | "heif"
-                | "dng"
-                | "nef"
-                | "arw"
-                | "cr2"
-        )
+    path.extension().is_some_and(|extension| {
+        EXTENSIONS
+            .iter()
+            .any(|candidate| extension.eq_ignore_ascii_case(candidate))
     })
 }
 pub fn directory(path: &Path) -> PathBuf {

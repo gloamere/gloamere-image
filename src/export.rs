@@ -122,9 +122,7 @@ fn save_using(
         .prefix(".light-image-export-")
         .suffix(".tmp")
         .tempfile_in(parent)?;
-    let icc = moxcms::ColorProfile::new_srgb()
-        .encode()
-        .map_err(|e| ToolError::Invalid(format!("输出 sRGB ICC 失败：{e}")))?;
+    let icc = srgb_profile()?;
     let encoded = encoder(temp.as_file_mut(), &icc);
     cancel.check()?;
     encoded?;
@@ -146,8 +144,66 @@ fn publish_validated(
     })
 }
 
+fn srgb_profile() -> Result<Vec<u8>> {
+    moxcms::ColorProfile::new_srgb()
+        .encode()
+        .map_err(|e| ToolError::Invalid(format!("输出 sRGB ICC 失败：{e}")))
+}
+
+#[derive(Default)]
+struct CountBytes(u64);
+impl Write for CountBytes {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len() as u64;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Measure the actual encoder output without creating a file or retaining encoded data.
+pub fn encoded_size(
+    image: &RgbaImage,
+    options: &ExportOptions,
+    cancel: &Cancellation,
+) -> Result<u64> {
+    cancel.check()?;
+    crate::pipeline::validate_dimensions(image.width(), image.height())?;
+    let _reservation =
+        crate::memory::reserve(image.as_raw().len() as u64 * 2 + crate::memory::OVERHEAD)?;
+    let mut count = CountBytes::default();
+    let result = encode(&mut count, image, options, &srgb_profile()?, cancel);
+    cancel.check()?;
+    result?;
+    Ok(count.0)
+}
+
+/// A bounded representation. JPEG is encoded and decoded at the selected quality
+/// after flattening. Size measurement uses the full image in a separate task.
+pub fn preview(
+    image: &RgbaImage,
+    options: &ExportOptions,
+    cancel: &Cancellation,
+) -> Result<crate::memory::Pixels> {
+    cancel.check()?;
+    let mut reservation =
+        crate::memory::reserve(image.as_raw().len() as u64 / 2 + 12 * 1024 * 1024)?;
+    let small = crate::resample::fit_to_edge(image, 512, cancel)?;
+    let output = if options.format == ExportFormat::Jpeg {
+        let mut data = Vec::new();
+        encode(&mut data, &small, options, &srgb_profile()?, cancel)?;
+        cancel.check()?;
+        image::load_from_memory_with_format(&data, image::ImageFormat::Jpeg)?.into_rgba8()
+    } else {
+        small
+    };
+    cancel.check()?;
+    crate::memory::Pixels::from_reserved(output, &mut reservation)
+}
+
 fn encode(
-    file: &mut std::fs::File,
+    file: impl Write,
     image: &RgbaImage,
     options: &ExportOptions,
     icc: &[u8],
@@ -268,6 +324,46 @@ mod tests {
             assert_eq!(actual.0, expected);
         }
         assert_eq!(output, flatten(&pixels, [240; 3]));
+    }
+    #[test]
+    fn preview_uses_real_jpeg_quality_and_size_matches_the_written_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let pixels = image::RgbaImage::from_fn(160, 110, |x, y| {
+            image::Rgba([
+                (x * 19) as u8,
+                (y * 41) as u8,
+                (x * y) as u8,
+                if y < 15 { 0 } else { 255 },
+            ])
+        });
+        let mut variants = Vec::new();
+        for (format, quality, name) in [
+            (ExportFormat::Png, 92, "a.png"),
+            (ExportFormat::Jpeg, 15, "b.jpg"),
+            (ExportFormat::Jpeg, 95, "c.jpg"),
+        ] {
+            let cancel = Cancellation::default();
+            let options = ExportOptions {
+                destination: dir.path().join(name),
+                format,
+                quality,
+                matte: [52, 88, 165],
+            };
+            let size = encoded_size(&pixels, &options, &cancel).unwrap();
+            let sample = preview(&pixels, &options, &cancel).unwrap();
+            assert!(!options.destination.exists());
+            let saved = save_temporary(&pixels, &options, &cancel).unwrap();
+            assert_eq!(std::fs::metadata(&saved).unwrap().len(), size);
+            assert_eq!(
+                sample.as_raw(),
+                image::open(saved).unwrap().to_rgba8().as_raw()
+            );
+            variants.push((size, sample));
+        }
+        assert!(variants[1].0 < variants[2].0);
+        assert_ne!(variants[1].1.as_raw(), variants[2].1.as_raw());
+        assert_eq!(variants[0].1.get_pixel(0, 0)[3], 0);
+        assert_eq!(variants[1].1.get_pixel(0, 0)[3], 255);
     }
     #[test]
     fn cancelled_encoder_unwinds_only_its_owned_zero_or_partial_temporary() {

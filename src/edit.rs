@@ -6,6 +6,7 @@ use image::{
 
 #[derive(Clone, Debug)]
 pub enum EditOp {
+    Annotate(crate::annotation::Mark),
     Rotate90,
     Rotate270,
     FlipHorizontal,
@@ -29,6 +30,11 @@ pub fn apply(
     cancel.check()?;
     let mut reservation = crate::memory::reserve(extra_bytes(image, op)?)?;
     let result = match *op {
+        EditOp::Annotate(ref mark) => {
+            let mut annotated = image.clone();
+            mark.render(&mut annotated, cancel)?;
+            annotated
+        }
         EditOp::Rotate90 => imageops::rotate90(image),
         EditOp::Rotate270 => imageops::rotate270(image),
         EditOp::FlipHorizontal => imageops::flip_horizontal(image),

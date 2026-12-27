@@ -69,10 +69,45 @@ pub fn encode_bmp(image: &image::RgbaImage) -> Result<Vec<u8>> {
 /// Encode and write in one step.
 pub fn write_bmp(path: &Path, image: &image::RgbaImage) -> Result<()> {
     let bytes = encode_bmp(image)?;
-    let mut file = std::fs::File::create(path)?;
+    let mut file = std::fs::File::create_new(path)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     Ok(())
+}
+
+/// The stable launcher and the updatable runtime share the same headless entry.
+pub fn handle_args(args: &[std::ffi::OsString]) {
+    match crate::cli::thumbnail_request(args) {
+        Ok(Some(request)) => std::process::exit(render_thumbnail(request)),
+        Ok(None) => {}
+        Err(error) => {
+            log::error!("{error}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Render one thumbnail and write it beside the caller's output path.
+///
+/// Distinct exit codes let the shell handler (and our own tests) tell "cannot decode"
+/// apart from "cannot write", which is the difference between a broken decoder and a
+/// full or read-only cache directory.
+fn render_thumbnail(request: crate::cli::ThumbnailRequest) -> i32 {
+    let cancel = crate::Cancellation::default();
+    let image = match crate::pipeline::thumbnail(&request.path, request.edge.min(256), &cancel) {
+        Ok(image) => image,
+        Err(error) => {
+            log::warn!("缩略图生成失败 {}：{error}", request.path.display());
+            return 3;
+        }
+    };
+    match crate::thumbnail::write_bmp(&request.output, &image) {
+        Ok(()) => 0,
+        Err(error) => {
+            log::warn!("缩略图写入失败 {}：{error}", request.output.display());
+            4
+        }
+    }
 }
 
 #[cfg(test)]
@@ -83,6 +118,15 @@ mod tests {
         image::RgbaImage::from_fn(3, 2, |x, y| {
             image::Rgba([(x * 10) as u8, (y * 20) as u8, 0x7F, 0xFF])
         })
+    }
+
+    #[test]
+    fn headless_output_does_not_truncate_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("existing.bmp");
+        std::fs::write(&file, b"original").unwrap();
+        assert!(write_bmp(&file, &sample()).is_err());
+        assert_eq!(std::fs::read(file).unwrap(), b"original");
     }
 
     #[test]

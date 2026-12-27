@@ -15,7 +15,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
-    RegCreateKeyW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    RegCreateKeyW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
 };
 
 const CLASSES_ROOT: &str = r"Software\Classes";
@@ -324,6 +325,19 @@ pub fn register_thumbnail(extension: &str, dll: &str) -> Result<(), RegistryErro
         code: 0,
         context: "扩展名不合法",
     })?;
+    if !assoc::needs_thumbnail_handler(&normalized) {
+        return Err(RegistryError {
+            code: ERROR_INVALID_DATA,
+            context: "此格式没有可用的缩略图解码器",
+        });
+    }
+    // The registration may have changed since the settings page was opened.
+    if matches!(thumbnail_owner(&normalized)?, Owner::Other(_)) {
+        return Err(RegistryError {
+            code: ERROR_INVALID_DATA,
+            context: "其他程序已提供缩略图，已保留原设置",
+        });
+    }
     register_thumbnail_class(&format!(r"CLSID\{}", assoc::THUMBNAIL_CLSID), dll)?;
     write_default(
         &format!(r"{normalized}\ShellEx\{THUMBNAIL_HANDLER}"),
@@ -383,7 +397,35 @@ pub fn unregister_thumbnail(extension: &str) -> Result<(), RegistryError> {
     if thumbnail_owner(&normalized)? != Owner::Us {
         return Ok(());
     }
-    delete_tree(&format!(r"{normalized}\ShellEx\{THUMBNAIL_HANDLER}"))
+    remove_owned_handler(&format!(r"{normalized}\ShellEx\{THUMBNAIL_HANDLER}"))
+}
+
+fn remove_owned_handler(subkey: &str) -> Result<(), RegistryError> {
+    let path = format!(r"{CLASSES_ROOT}\{subkey}");
+    if read_thumbnail_owner(HKEY_CURRENT_USER, &path)? != Owner::Us {
+        return Ok(());
+    }
+    let mut key = std::ptr::null_mut();
+    let path = wide(&path);
+    // SAFETY: the subkey is NUL-terminated and the returned handle is closed once.
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_SET_VALUE, &mut key) };
+    if status != ERROR_SUCCESS {
+        return Err(RegistryError {
+            code: status,
+            context: "无法打开缩略图注册项",
+        });
+    }
+    // Delete only our default value. A third party can own sibling values and subkeys.
+    let status = unsafe { RegDeleteValueW(key, std::ptr::null()) };
+    unsafe { RegCloseKey(key) };
+    if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+        return Err(RegistryError {
+            code: status,
+            context: "无法移除缩略图注册值",
+        });
+    }
+    Ok(())
 }
 
 /// Tell Explorer that associations changed without forcing a restart.
@@ -414,6 +456,43 @@ mod tests {
             "invalid registry handles must remain errors"
         );
         assert!(thumbnail_owner("invalid/extension").is_err());
+    }
+
+    #[test]
+    fn uninstall_only_removes_a_matching_provider_value_from_an_isolated_key() {
+        let key = format!(
+            "GloamereImage.Test.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                delete_tree(&self.0).unwrap();
+            }
+        }
+        let _cleanup = Cleanup(key.clone());
+        let path = format!(r"{CLASSES_ROOT}\{key}");
+        write_default(&key, "unrelated").unwrap();
+        remove_owned_handler(&key).unwrap();
+        assert_eq!(
+            read_thumbnail_owner(HKEY_CURRENT_USER, &path).unwrap(),
+            Owner::Other("unrelated".into())
+        );
+        write_default(&key, assoc::THUMBNAIL_CLSID).unwrap();
+        write_default(&format!(r"{key}\other"), "preserved").unwrap();
+        remove_owned_handler(&key).unwrap();
+        assert_eq!(
+            read_thumbnail_owner(HKEY_CURRENT_USER, &path).unwrap(),
+            Owner::Unset
+        );
+        assert_eq!(
+            read_thumbnail_owner(HKEY_CURRENT_USER, &format!(r"{path}\other")).unwrap(),
+            Owner::Other("preserved".into())
+        );
     }
 
     #[test]

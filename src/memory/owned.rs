@@ -187,6 +187,7 @@ pub struct DisplayTile {
 pub struct PreparedDisplay {
     pub tiles: Vec<DisplayTile>,
     pub has_alpha: bool,
+    pub dimensions: [u32; 2],
     /// Pyramid level these tiles were cut from.
     pub level: u32,
     /// Level pixels per base pixel: `2^-level`.
@@ -251,6 +252,13 @@ impl Pixels {
             return Ok(display);
         }
         cancel.check()?;
+        let first = crate::memory::rgba_bytes(self.width().div_ceil(2), self.height().div_ceil(2));
+        let second = if level > 1 {
+            crate::memory::rgba_bytes(self.width().div_ceil(4), self.height().div_ceil(4))
+        } else {
+            0
+        };
+        let _workspace = self._reservation.budget.reserve(first + second)?;
         let down = crate::resample::downsample_rgba(&self.image, level, cancel)?;
         let scale = 2f32.powi(-(level as i32));
         let display = Arc::new(self.build_display(&down, None, level, scale, cancel)?);
@@ -311,6 +319,7 @@ impl Pixels {
         Ok(PreparedDisplay {
             tiles,
             has_alpha,
+            dimensions: [width, height],
             level,
             scale,
             _reservation: reservation,

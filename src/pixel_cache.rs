@@ -3,7 +3,7 @@
 //! Decoding is the expensive part of opening a large or modern container: a 16 MP
 //! AVIF or TIFF can take seconds, while re-reading an already-decoded RGBA buffer
 //! costs a memory copy. This cache stores that buffer beside the source identity
-//! (path, size, modification time, container variant) so a second open skips the
+//! (path, file identity, change time, size, modification time, container variant) so a second open skips the
 //! decoder entirely.
 //!
 //! Policy that keeps the cache honest:
@@ -24,7 +24,8 @@
 
 use crate::cache_format::{self, EncodeInput, RecordHeader};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -44,6 +45,7 @@ pub struct SourceKey {
     file_bytes: u64,
     modified_ns: u128,
     variant: u32,
+    identity: Option<(u64, u64, i128)>,
 }
 
 impl SourceKey {
@@ -58,7 +60,13 @@ impl SourceKey {
             file_bytes,
             modified_ns,
             variant,
+            identity: None,
         }
+    }
+
+    pub(crate) fn with_identity(mut self, volume: u64, file: u64, changed: i128) -> Self {
+        self.identity = Some((volume, file, changed));
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -82,7 +90,12 @@ impl SourceKey {
                 hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
-        feed(self.path.to_string_lossy().as_bytes());
+        feed(self.path.as_os_str().as_encoded_bytes());
+        if let Some((volume, file, changed)) = self.identity {
+            feed(&volume.to_le_bytes());
+            feed(&file.to_le_bytes());
+            feed(&changed.to_le_bytes());
+        }
         feed(&self.file_bytes.to_le_bytes());
         feed(&self.modified_ns.to_le_bytes());
         feed(&self.variant.to_le_bytes());
@@ -94,6 +107,18 @@ impl SourceKey {
 pub struct CacheLimits {
     pub bytes: u64,
     pub entries: usize,
+}
+
+impl CacheLimits {
+    pub fn from_mib(mib: u32) -> Self {
+        Self {
+            bytes: u64::from(mib) * 1024 * 1024,
+            entries: DEFAULT_MAX_ENTRIES,
+        }
+    }
+    fn enabled(self) -> bool {
+        self.bytes > 0 && self.entries > 0
+    }
 }
 
 impl Default for CacheLimits {
@@ -134,7 +159,9 @@ impl CachedImage {
 
 pub struct PixelCache {
     root: PathBuf,
-    limits: CacheLimits,
+    limits: Mutex<CacheLimits>,
+    publisher: Mutex<()>,
+    epoch: std::sync::atomic::AtomicU64,
     stats: Mutex<CacheStats>,
 }
 
@@ -148,7 +175,9 @@ impl PixelCache {
         }
         Self {
             root,
-            limits,
+            limits: Mutex::new(limits),
+            publisher: Mutex::new(()),
+            epoch: std::sync::atomic::AtomicU64::new(0),
             stats: Mutex::new(stats),
         }
     }
@@ -158,11 +187,13 @@ impl PixelCache {
     }
 
     pub fn limits(&self) -> CacheLimits {
-        self.limits
+        *self.limits.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn set_limits(&mut self, limits: CacheLimits) {
-        self.limits = limits;
+    pub fn set_limits(&self, limits: CacheLimits) {
+        let _publish = self.publisher.lock().unwrap_or_else(|e| e.into_inner());
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        *self.limits.lock().unwrap_or_else(|e| e.into_inner()) = limits;
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -178,14 +209,31 @@ impl PixelCache {
     /// A record that fails validation is removed: leaving it would retry the same
     /// failing read on every open.
     pub fn load(&self, key: &SourceKey) -> Option<CachedImage> {
+        let limits = self.limits();
+        if !limits.enabled() {
+            return None;
+        }
+        let epoch = self.epoch.load(std::sync::atomic::Ordering::Acquire);
         let path = self.record_path(key);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
             Err(_) => {
                 self.bump(|stats| stats.misses += 1);
                 return None;
             }
         };
+        let length = file.metadata().ok()?.len();
+        let max_record = crate::pipeline::MAX_PIXELS * 4 + 128 * 1024;
+        if length > max_record.min(limits.bytes) {
+            self.bump(|stats| stats.rejected += 1);
+            return None;
+        }
+        let _allocation = crate::memory::reserve(length * 2 + 1).ok()?;
+        let mut bytes = Vec::with_capacity(length as usize + 1);
+        file.take(length + 1).read_to_end(&mut bytes).ok()?;
+        if bytes.len() as u64 != length {
+            return None;
+        }
         let record = match cache_format::decode(&bytes) {
             Ok(record) => record,
             Err(error) => {
@@ -211,6 +259,9 @@ impl PixelCache {
         if expected != Some(record.pixels.len() as u64) {
             self.bump(|stats| stats.rejected += 1);
             let _ = fs::remove_file(&path);
+            return None;
+        }
+        if self.epoch.load(std::sync::atomic::Ordering::Acquire) != epoch {
             return None;
         }
         touch(&path);
@@ -241,6 +292,17 @@ impl PixelCache {
         warnings: &[String],
         pixels: &[u8],
     ) -> bool {
+        let epoch = self.epoch.load(std::sync::atomic::Ordering::Acquire);
+        let limits = self.limits();
+        if !limits.enabled()
+            || pixels.len() as u64 > limits.bytes
+            || crate::pipeline::validate_dimensions(header.width, header.height).is_err()
+        {
+            return false;
+        }
+        let Ok(_allocation) = crate::memory::reserve(pixels.len() as u64 + 128 * 1024) else {
+            return false;
+        };
         if let Err(error) = fs::create_dir_all(&self.root) {
             log::warn!("cache: 无法创建目录 {}: {error}", self.root.display());
             return false;
@@ -262,22 +324,25 @@ impl PixelCache {
                 return false;
             }
         };
+        if encoded.len() as u64 > limits.bytes {
+            return false;
+        }
+        let Ok(mut temp) = tempfile::NamedTempFile::new_in(&self.root) else {
+            return false;
+        };
+        if temp.write_all(&encoded).is_err() {
+            return false;
+        }
+        // A clear or limit change that raced encoding wins over this pending record.
+        let _publish = self.publisher.lock().unwrap_or_else(|e| e.into_inner());
+        if self.epoch.load(std::sync::atomic::Ordering::Acquire) != epoch {
+            return false;
+        }
         let final_path = self.record_path(key);
         let previous = fs::metadata(&final_path)
             .map(|metadata| metadata.len())
             .ok();
-        let temp_path = final_path.with_extension(format!("{EXTENSION}.{TEMP_EXTENSION}"));
-        if let Err(error) = fs::write(&temp_path, &encoded) {
-            log::warn!("cache: 写入临时文件失败 {error}");
-            let _ = fs::remove_file(&temp_path);
-            return false;
-        }
-        // Windows refuses to rename over an existing file; a stale entry is replaced
-        // deliberately, and losing the race only means the other writer won.
-        let _ = fs::remove_file(&final_path);
-        if let Err(error) = fs::rename(&temp_path, &final_path) {
-            log::warn!("cache: 提交缓存文件失败 {error}");
-            let _ = fs::remove_file(&temp_path);
+        if temp.persist(&final_path).is_err() {
             return false;
         }
         self.bump(|stats| {
@@ -289,12 +354,17 @@ impl PixelCache {
             stats.bytes = stats.bytes.saturating_add(encoded.len() as u64);
         });
         if self.over_limits() {
-            self.evict();
+            self.evict_locked(limits);
         }
         true
     }
 
     pub fn remove(&self, key: &SourceKey) {
+        if !self.limits().enabled() {
+            return;
+        }
+        let _publish = self.publisher.lock().unwrap_or_else(|e| e.into_inner());
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let path = self.record_path(key);
         if let Ok(metadata) = fs::metadata(&path)
             && fs::remove_file(&path).is_ok()
@@ -308,30 +378,32 @@ impl PixelCache {
 
     /// Drop everything, returning the bytes reclaimed.
     pub fn clear(&self) -> u64 {
-        let mut reclaimed = 0;
-        if let Ok(entries) = scan(&self.root) {
-            for entry in entries {
-                if fs::remove_file(&entry.path).is_ok() {
-                    reclaimed += entry.bytes;
-                }
-            }
-        }
-        self.bump(|stats| {
-            stats.entries = 0;
-            stats.bytes = 0;
-        });
-        reclaimed
+        let _publish = self.publisher.lock().unwrap_or_else(|e| e.into_inner());
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.evict_locked(CacheLimits {
+            bytes: 0,
+            entries: 0,
+        })
     }
 
     /// Evict oldest-use entries until both limits are satisfied.
     pub fn evict(&self) -> u64 {
+        let _publish = self.publisher.lock().unwrap_or_else(|e| e.into_inner());
+        let limits = self.limits();
+        if !limits.enabled() {
+            return 0;
+        }
+        self.evict_locked(limits)
+    }
+
+    fn evict_locked(&self, limits: CacheLimits) -> u64 {
         let mut entries = match scan(&self.root) {
             Ok(entries) => entries,
             Err(_) => return 0,
         };
         let mut total: u64 = entries.iter().map(|entry| entry.bytes).sum();
         let mut count = entries.len();
-        if total <= self.limits.bytes && count <= self.limits.entries {
+        if total <= limits.bytes && count <= limits.entries {
             self.bump(|stats| {
                 stats.entries = count;
                 stats.bytes = total;
@@ -341,7 +413,7 @@ impl PixelCache {
         entries.sort_by_key(|entry| entry.modified);
         let mut reclaimed = 0;
         for entry in entries {
-            if total <= self.limits.bytes && count <= self.limits.entries {
+            if total <= limits.bytes && count <= limits.entries {
                 break;
             }
             if fs::remove_file(&entry.path).is_ok() {
@@ -360,7 +432,8 @@ impl PixelCache {
 
     fn over_limits(&self) -> bool {
         let stats = self.stats();
-        stats.bytes > self.limits.bytes || stats.entries > self.limits.entries
+        let limits = self.limits();
+        stats.bytes > limits.bytes || stats.entries > limits.entries
     }
 
     fn bump(&self, update: impl FnOnce(&mut CacheStats)) {
@@ -373,6 +446,17 @@ struct Entry {
     path: PathBuf,
     bytes: u64,
     modified: SystemTime,
+}
+
+fn is_record_stem(stem: &str) -> bool {
+    stem.split_once('-').is_some_and(|(hash, variant)| {
+        hash.len() == 16
+            && (1..=8).contains(&variant.len())
+            && hash
+                .bytes()
+                .chain(variant.bytes())
+                .all(|b| b.is_ascii_hexdigit())
+    })
 }
 
 fn scan(root: &Path) -> io::Result<Vec<Entry>> {
@@ -392,12 +476,21 @@ fn scan(root: &Path) -> io::Result<Vec<Entry>> {
         if !metadata.is_file() {
             continue;
         }
-        if name.ends_with(&format!(".{TEMP_EXTENSION}")) {
+        if name
+            .strip_suffix(&format!(".{EXTENSION}.{TEMP_EXTENSION}"))
+            .is_some_and(|stem| {
+                is_record_stem(stem)
+                    || (stem.len() == 8 && stem.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+        {
             // A writer died between write and rename; the record was never visible.
             let _ = fs::remove_file(&path);
             continue;
         }
-        if !name.ends_with(&format!(".{EXTENSION}")) {
+        if !name
+            .strip_suffix(&format!(".{EXTENSION}"))
+            .is_some_and(is_record_stem)
+        {
             continue;
         }
         entries.push(Entry {
@@ -423,6 +516,9 @@ fn log_rejected(path: &Path, error: &cache_format::FormatError) {
 /// `%LOCALAPPDATA%\LightImageTool\pixel-cache` on Windows, the XDG cache dir
 /// elsewhere. Returns `None` when no cache directory can be named.
 pub fn default_root() -> Option<PathBuf> {
+    if let Some(directory) = std::env::var_os("LIGHT_IMAGE_SETTINGS_DIR") {
+        return Some(PathBuf::from(directory).join("pixel-cache"));
+    }
     if let Some(directory) = std::env::var_os("LOCALAPPDATA") {
         return Some(
             PathBuf::from(directory)
@@ -449,7 +545,21 @@ pub fn default_root() -> Option<PathBuf> {
 pub fn shared() -> Option<&'static PixelCache> {
     static CACHE: std::sync::OnceLock<Option<PixelCache>> = std::sync::OnceLock::new();
     CACHE
-        .get_or_init(|| default_root().map(|root| PixelCache::open(root, CacheLimits::default())))
+        .get_or_init(|| {
+            default_root().map(|root| {
+                let options = crate::settings::user_settings_path()
+                    .and_then(|path| {
+                        crate::settings::ViewerOptions::load(&path.with_file_name("viewer.json"))
+                            .ok()
+                    })
+                    .unwrap_or_default();
+                let cache = PixelCache::open(root, CacheLimits::from_mib(options.cache_mib));
+                if cache.over_limits() {
+                    cache.evict();
+                }
+                cache
+            })
+        })
         .as_ref()
 }
 
@@ -487,6 +597,26 @@ mod tests {
             Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
             0,
         )
+    }
+
+    #[test]
+    fn disabling_stops_reads_and_writes_without_erasing_an_existing_record() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = PixelCache::open(root.path().into(), CacheLimits::default());
+        let key = key("photo.png", 4);
+        assert!(cache.store(&key, header(1, 1), "sRGB", "digest", &[], &[1; 4]));
+        cache.set_limits(CacheLimits {
+            bytes: 0,
+            entries: 0,
+        });
+        assert!(cache.load(&key).is_none());
+        assert!(!cache.store(&key, header(1, 1), "sRGB", "digest", &[], &[2; 4]));
+        cache.set_limits(CacheLimits::default());
+        assert_eq!(cache.load(&key).unwrap().pixels, vec![1; 4]);
+        let extra = root.path().join("notes.pxc");
+        fs::write(&extra, b"mine").unwrap();
+        assert!(cache.clear() > 0);
+        assert!(extra.exists());
     }
 
     #[test]

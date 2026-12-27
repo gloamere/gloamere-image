@@ -2,23 +2,47 @@
 mod actions_ui;
 #[path = "app_ai.rs"]
 mod ai_ui;
+#[path = "app_annotation.rs"]
+mod annotation_ui;
+#[path = "app_batch.rs"]
+mod batch_ui;
+#[path = "app_browse.rs"]
+mod browse_ui;
 #[path = "app_chrome.rs"]
 mod chrome_ui;
 #[path = "app_comparison.rs"]
 mod comparison_ui;
 #[path = "app_context_menu.rs"]
 mod context_menu_ui;
+#[path = "app_dialog.rs"]
+mod dialog_ui;
+#[path = "app_display.rs"]
+mod display_ui;
+#[path = "app_editor.rs"]
+mod editor_ui;
+#[path = "app_export.rs"]
+mod export_ui;
 #[path = "app_icon.rs"]
 mod icon_ui;
+#[path = "app_info.rs"]
+mod info_ui;
 #[path = "app_inspector.rs"]
 mod inspector_ui;
+#[path = "app_layout.rs"]
+mod layout_ui;
 #[path = "app_menu.rs"]
 mod menu_ui;
+#[path = "app_pdf.rs"]
+mod pdf_ui;
 #[cfg(windows)]
 #[path = "app_probe.rs"]
 pub(crate) mod probe_ui;
+#[path = "app_file_rename.rs"]
+mod rename_fs;
 #[path = "app_rename.rs"]
 mod rename_ui;
+#[path = "app_settings.rs"]
+mod settings_ui;
 #[cfg(windows)]
 #[path = "app_shell.rs"]
 mod shell_ui;
@@ -50,7 +74,12 @@ use std::{
     time::Instant,
 };
 
-fn accessible_path_input(ui: &mut egui::Ui, text: &mut String, name: &str, width: f32) {
+fn accessible_path_input(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    name: &str,
+    width: f32,
+) -> egui::Response {
     let id = egui::Id::new(name);
     let mut too_long = false;
     ui.ctx().input_mut(|input| {
@@ -75,7 +104,38 @@ fn accessible_path_input(ui: &mut egui::Ui, text: &mut String, name: &str, width
             "路径超过 Windows 长度限制",
         );
     }
-    ui.add(egui::TextEdit::singleline(text).id(id).desired_width(width));
+    let field = dialog_ui::text_field(ui, text, width).id(id);
+    let response = if name == "open-path-input" {
+        ui.add(field.hint_text(r"D:\图片\山间日落.jpg"))
+    } else if ui.memory(|m| m.has_focus(id))
+        || (ui.input(|i| i.pointer.any_pressed())
+            && ui
+                .ctx()
+                .read_response(id)
+                .is_some_and(|r| r.contains_pointer()))
+    {
+        // Hit testing, selection and editing must all see the original text.
+        ui.add(field)
+    } else {
+        let mut layout = |ui: &egui::Ui, value: &dyn egui::TextBuffer, available: f32| {
+            let text = if name == "export-path-input" {
+                dialog_ui::short_path(ui, value.as_str(), available)
+            } else {
+                value.as_str().to_owned()
+            };
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                text,
+                egui::TextStyle::Body.resolve(ui.style()),
+                ui.visuals().widgets.inactive.text_color(),
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(available);
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
+        ui.add(field.layouter(&mut layout))
+    };
+    #[cfg(windows)]
+    probe_ui::record(ui.ctx(), name.to_owned(), name, &response, false, true);
+    response
 }
 
 #[derive(Clone, Debug, Default)]
@@ -91,8 +151,10 @@ enum DocumentSource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PendingIntent {
     Open(PathBuf),
+    Reload(PathBuf),
     OpenIconEntry(PathBuf, usize),
     ReloadIcon(PathBuf, [u32; 2], u16),
+    OpenPdfPage(PathBuf, u32, bool),
     OpenTiffPage(PathBuf, usize),
     ReloadTiff(PathBuf, usize),
     Clipboard,
@@ -102,8 +164,10 @@ enum PendingIntent {
 
 #[derive(Clone, Copy)]
 enum ImageLoad {
+    Reload,
     IconEntry(usize),
     IconReload([u32; 2], u16),
+    PdfPage(u32, bool),
     TiffPage(usize),
     TiffReload(usize),
 }
@@ -124,7 +188,7 @@ fn protected<T>(
 }
 struct PreviewTask {
     generation: u64,
-    matte: [u8; 3],
+    key: export_ui::PreviewKey,
     cancel: Cancellation,
     receiver: mpsc::Receiver<light_image_tool::Result<light_image_tool::memory::Pixels>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -276,13 +340,12 @@ struct Tile {
     y: u32,
     w: u32,
     h: u32,
-    /// Level pixels per base pixel; 1.0 for full resolution.
-    scale: f32,
 }
 pub struct Smoke {
     pub directory: PathBuf,
     pub scale: f32,
     pub show_info: bool,
+    pub isolated_input: bool,
     pub show_more: bool,
     pub show_edit: bool,
     pub show_export: bool,
@@ -334,6 +397,7 @@ impl Smoke {
             directory,
             scale,
             show_info,
+            isolated_input: false,
             show_more: false,
             show_edit: false,
             show_export: false,
@@ -397,6 +461,7 @@ pub struct ImageApp {
     probe: Option<probe_ui::Probe>,
     brand_texture: egui::TextureHandle,
     loader: Loader,
+    browse: browse_ui::BrowseState,
     animation_worker: AnimationWorker,
     playback: Option<Playback>,
     extract_dialog: bool,
@@ -409,6 +474,7 @@ pub struct ImageApp {
     tiles: Vec<Tile>,
     /// Pyramid level the current tiles were cut from; 0 is full resolution.
     display_level: u32,
+    levels: display_ui::LevelRequests,
     canvas_unavailable: bool,
     retired_texture_reservations: Vec<(u64, Arc<light_image_tool::memory::Reservation>)>,
     retired_displays: Vec<(u64, Arc<light_image_tool::memory::PreparedDisplay>)>,
@@ -484,8 +550,10 @@ pub struct ImageApp {
     #[cfg(test)]
     title_name_rect: Option<Rect>,
     rename: rename_ui::RenameState,
+    batch: Option<batch_ui::BatchDialog>,
     current_has_alpha: bool,
-    preview_matte: Option<[u8; 3]>,
+    preview_key: Option<export_ui::PreviewKey>,
+    export_draft: export_ui::Draft,
     preview_task: Option<PreviewTask>,
     preview_texture: Option<egui::TextureHandle>,
     preview_reservation: Option<light_image_tool::memory::Reservation>,
@@ -498,12 +566,14 @@ pub struct ImageApp {
     resize: [u32; 2],
     keep_ratio: bool,
     resize_tool: bool,
+    marks: annotation_ui::Tools,
     format: ExportFormat,
     quality: u8,
     matte: [u8; 3],
     export_dialog: bool,
     export_generation: Option<u64>,
     export_name: String,
+    settings_page: Option<settings_ui::Page>,
     path_dialog: bool,
     open_path: String,
     status: String,
@@ -541,7 +611,7 @@ fn configure_with_font_candidates(ctx: &egui::Context, candidates: &[&str]) -> O
         if let Ok(bytes) = std::fs::read(path) {
             fonts.font_data.insert(
                 "cjk-system".into(),
-                Arc::new(egui::FontData::from_owned(bytes)),
+                Arc::new(app_theme::system_face(path, bytes)),
             );
             for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                 fonts
@@ -555,6 +625,7 @@ fn configure_with_font_candidates(ctx: &egui::Context, candidates: &[&str]) -> O
             break;
         }
     }
+    app_theme::configure_type(ctx, &mut fonts, selected.as_deref());
     ctx.set_fonts(fonts);
     app_theme::configure(ctx);
     selected
@@ -622,6 +693,8 @@ impl ImageApp {
             );
             app.ai_sync_scope();
             app.load_session_preferences();
+            cc.egui_ctx
+                .set_zoom_factor(app.browse.options.ui_percent as f32 / 100.);
         }
         cc.egui_ctx
             .set_theme(app_theme::preference(app.preferences.appearance));
@@ -634,6 +707,7 @@ impl ImageApp {
         self.animation_worker.stop();
         self.directory_worker.cancel();
         self.thumbnail_worker.cancel();
+        self.levels.reset();
         self.load_cancel.cancel();
         if let Some(work) = &self.work {
             work.cancel.cancel();
@@ -651,6 +725,7 @@ impl ImageApp {
         }
         self.shutting_down = true;
         self.rename.shutdown();
+        drop(self.batch.take());
         let started = Instant::now();
         log::info!("shutdown: admission stopped; cancellation begins");
         self.cancel_background();
@@ -659,6 +734,7 @@ impl ImageApp {
             "shutdown: edit/export owners joined; elapsed_ms={}",
             started.elapsed().as_millis()
         );
+        self.export_draft.shutdown();
         drop(self.preview_task.take());
         drop(self.evidence_task.take());
         log::info!(
@@ -671,7 +747,9 @@ impl ImageApp {
             "shutdown: animation joined; elapsed_ms={}",
             started.elapsed().as_millis()
         );
+        self.browse.maintenance.shutdown();
         self.loader.shutdown();
+        self.levels.worker.shutdown();
         self.directory_worker.shutdown();
         self.thumbnail_worker.shutdown();
         self.ai.shutdown();
@@ -703,6 +781,7 @@ impl ImageApp {
             probe: None,
             brand_texture: viewer_ui::load_brand_texture(&ctx),
             loader: Loader::new(ctx.clone()),
+            browse: browse_ui::BrowseState::new(ctx.clone()),
             animation_worker: AnimationWorker::new(ctx.clone()),
             playback: None,
             extract_dialog: false,
@@ -714,6 +793,7 @@ impl ImageApp {
             pixels: None,
             tiles: Vec::new(),
             display_level: 0,
+            levels: display_ui::LevelRequests::new(ctx.clone()),
             canvas_unavailable: false,
             retired_texture_reservations: Vec::new(),
             retired_displays: Vec::new(),
@@ -793,8 +873,10 @@ impl ImageApp {
             #[cfg(test)]
             title_name_rect: None,
             rename: rename_ui::RenameState::default(),
+            batch: None,
             current_has_alpha: false,
-            preview_matte: None,
+            preview_key: None,
+            export_draft: export_ui::Draft::default(),
             preview_task: None,
             preview_texture: None,
             preview_reservation: None,
@@ -807,12 +889,14 @@ impl ImageApp {
             resize: [1, 1],
             keep_ratio: true,
             resize_tool: false,
+            marks: annotation_ui::Tools::default(),
             format: ExportFormat::Png,
             quality: 92,
             matte: [255; 3],
             export_dialog: false,
             export_generation: None,
             export_name: String::new(),
+            settings_page: None,
             path_dialog: false,
             open_path: String::new(),
             status: "本地处理 · 不上传图片".into(),
@@ -922,14 +1006,18 @@ impl ImageApp {
         self.open_or_request(path, None);
     }
     fn open_or_request(&mut self, path: PathBuf, image_load: Option<ImageLoad>) {
-        if self.shutting_down || self.pending_intent.is_some() || self.rename.blocks_document() {
+        if self.shutting_down || self.pending_intent.is_some() || self.document_blocked() {
             return;
         }
         if self.unsaved() {
             self.pending_intent = Some(match image_load {
+                Some(ImageLoad::Reload) => PendingIntent::Reload(path),
                 Some(ImageLoad::IconEntry(index)) => PendingIntent::OpenIconEntry(path, index),
                 Some(ImageLoad::IconReload(dimensions, bit_depth)) => {
                     PendingIntent::ReloadIcon(path, dimensions, bit_depth)
+                }
+                Some(ImageLoad::PdfPage(page, reload)) => {
+                    PendingIntent::OpenPdfPage(path, page, reload)
                 }
                 Some(ImageLoad::TiffPage(index)) => PendingIntent::OpenTiffPage(path, index),
                 Some(ImageLoad::TiffReload(index)) => PendingIntent::ReloadTiff(path, index),
@@ -962,14 +1050,17 @@ impl ImageApp {
         self.open_with_image_request(path, icon_entry.map(ImageLoad::IconEntry));
     }
     fn open_with_image_request(&mut self, path: PathBuf, image_load: Option<ImageLoad>) {
-        if self.rename.blocks_document() {
+        if self.document_blocked() {
             return;
         }
         if let Some(playback) = self.playback.take() {
             playback.cancel.cancel();
         }
         self.animation_worker.stop();
+        self.levels.reset();
         self.extract_dialog = false;
+        self.browse.reset_timer();
+        self.marks.close();
         self.prepare_browser(&path);
         self.crop_selecting = false;
         self.crop_anchor = None;
@@ -1009,10 +1100,14 @@ impl ImageApp {
             cancel: self.load_cancel.clone(),
         };
         match image_load {
+            Some(ImageLoad::Reload) => self.loader.request_reload(request),
             Some(ImageLoad::IconEntry(index)) => self.loader.request_icon_entry(request, index),
             Some(ImageLoad::IconReload(dimensions, bit_depth)) => {
                 self.loader
                     .request_icon_reload(request, dimensions, bit_depth);
+            }
+            Some(ImageLoad::PdfPage(page, reload)) => {
+                self.loader.request_pdf_page(request, page, reload)
             }
             Some(ImageLoad::TiffPage(index)) => self.loader.request_tiff_page(request, index),
             Some(ImageLoad::TiffReload(index)) => self.loader.request_tiff_reload(request, index),
@@ -1034,7 +1129,7 @@ impl ImageApp {
         })
     }
     fn request_intent(&mut self, intent: PendingIntent, ctx: &egui::Context) {
-        if self.shutting_down || self.pending_intent.is_some() || self.rename.blocks_document() {
+        if self.shutting_down || self.pending_intent.is_some() || self.document_blocked() {
             return;
         }
         if self.unsaved() {
@@ -1046,11 +1141,14 @@ impl ImageApp {
         }
     }
     fn perform_intent(&mut self, intent: PendingIntent, ctx: &egui::Context) {
-        if self.rename.blocks_document() {
+        if self.document_blocked() {
             return;
         }
         match intent {
             PendingIntent::Open(path) => self.open_now(path),
+            PendingIntent::Reload(path) => {
+                self.open_with_image_request(path, Some(ImageLoad::Reload))
+            }
             PendingIntent::OpenIconEntry(path, index) => {
                 self.open_with_icon_entry(path, Some(index));
             }
@@ -1059,6 +1157,9 @@ impl ImageApp {
                     path,
                     Some(ImageLoad::IconReload(dimensions, bit_depth)),
                 );
+            }
+            PendingIntent::OpenPdfPage(path, page, reload) => {
+                self.open_with_image_request(path, Some(ImageLoad::PdfPage(page, reload)));
             }
             PendingIntent::OpenTiffPage(path, index) => {
                 self.open_with_image_request(path, Some(ImageLoad::TiffPage(index)));
@@ -1085,7 +1186,7 @@ impl ImageApp {
         }
     }
     fn open_clipboard_now(&mut self, ctx: &egui::Context) {
-        if self.work.is_some() || self.loading || self.rename.blocks_document() {
+        if self.work.is_some() || self.loading || self.document_blocked() {
             return;
         }
         let cancel = Cancellation::default();
@@ -1118,7 +1219,7 @@ impl ImageApp {
         ctx.request_repaint();
     }
     fn copy_image(&mut self, ctx: &egui::Context) {
-        if self.work.is_some() || self.loading || self.rename.blocks_document() {
+        if self.work.is_some() || self.loading || self.document_blocked() {
             return;
         }
         let Some(pixels) = self.pixels.clone() else {
@@ -1247,40 +1348,42 @@ impl ImageApp {
         if self.pending_intent.is_none() || self.pending_export {
             return;
         }
-        let mut visible = true;
+        use dialog_ui::{Dialog, Tone, action};
         let mut choice = 0;
-        egui::Window::new("有未导出的改动")
-            .open(&mut visible)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .max_width((ctx.viewport_rect().width() - 40.0).max(240.0))
-            .show(ctx, |ui| {
-                ui.label("继续会丢弃当前编辑。原图保持不变。");
-                if ui
-                    .add_enabled(self.work.is_none(), egui::Button::new("导出副本后继续"))
-                    .clicked()
-                {
-                    choice = 1;
-                }
-                if ui
-                    .add_enabled(self.work.is_none(), egui::Button::new("放弃改动并继续"))
-                    .clicked()
-                {
-                    choice = 2;
-                }
-                let cancel = ui.button("取消");
-                if self.pending_focus {
-                    self.pending_focus = false;
-                    cancel.request_focus();
-                }
-                if cancel.clicked() {
-                    choice = 3;
-                }
-            });
-        if !visible {
-            self.resolve_pending_choice(3, ctx);
-            return;
+        let outcome = Dialog::new("unsaved-image", Icon::Export, "要保留这次编辑吗？", 464.).show(
+            ctx,
+            |ui, layout| {
+                layout.body(ui, "unsaved-body", |ui| {
+                    ui.label("可以先导出副本，再继续操作。");
+                    dialog_ui::note(ui, "放弃后无法恢复这次编辑。原图保持不变。");
+                });
+                layout.footer(ui);
+                dialog_ui::right(ui, |ui| {
+                    if action(ui, Tone::Primary, "导出副本", self.work.is_none()).clicked() {
+                        choice = 1;
+                    }
+                    let cancel = action(ui, Tone::Secondary, "取消", true);
+                    if self.pending_focus {
+                        self.pending_focus = false;
+                        cancel.request_focus();
+                    }
+                    if cancel.clicked() {
+                        choice = 3;
+                    }
+                    let p = app_theme::palette(ctx);
+                    let discard = ui.add_enabled(
+                        self.work.is_none(),
+                        egui::Button::new(egui::RichText::new("放弃更改").color(p.error))
+                            .frame(false),
+                    );
+                    if discard.clicked() {
+                        choice = 2;
+                    }
+                });
+            },
+        );
+        if outcome.dismissed {
+            choice = 3;
         }
         self.resolve_pending_choice(choice, ctx);
     }
@@ -1291,7 +1394,9 @@ impl ImageApp {
         match choice {
             1 => {
                 self.pending_export = true;
-                self.begin_export();
+                if !self.export_dialog {
+                    self.begin_export();
+                }
                 if !self.export_dialog {
                     self.pending_export = false;
                     self.pending_intent = None;
@@ -1312,18 +1417,12 @@ impl ImageApp {
         }
     }
     fn open_dialog(&mut self) {
-        if self.rename.blocks_document() {
+        if self.document_blocked() {
             return;
         }
         if let Some(path) = rfd::FileDialog::new()
             .set_title("gloamere-image · 打开图片")
-            .add_filter(
-                "图片 / RAW 内嵌预览",
-                &[
-                    "jpg", "jpeg", "png", "apng", "gif", "webp", "bmp", "ico", "tif", "tiff",
-                    "avif", "heic", "heif", "dng", "nef", "arw", "cr2",
-                ],
-            )
+            .add_filter("图片 / RAW 内嵌预览 / PDF", browsing::EXTENSIONS)
             .pick_file()
         {
             self.open(path);
@@ -1332,7 +1431,8 @@ impl ImageApp {
     fn close_export(&mut self) {
         self.export_dialog = false;
         self.export_generation = None;
-        self.preview_matte = None;
+        self.export_draft.cancel();
+        self.preview_key = None;
         self.preview_texture = None;
         self.preview_reservation = None;
         if let Some(task) = &self.preview_task {
@@ -1412,115 +1512,13 @@ impl ImageApp {
             "driver_allocator_and_delayed_resource_release": "not measured separately; logical estimates are not process memory limits"
         })
     }
-    fn update_preview(&mut self, _ctx: &egui::Context) {
-        if !self.export_dialog || self.format != ExportFormat::Jpeg || !self.current_has_alpha {
-            self.preview_matte = None;
-            self.preview_texture = None;
-            self.preview_reservation = None;
-            if let Some(task) = &self.preview_task {
-                task.cancel.cancel();
-            }
-            return;
-        }
-        if self.preview_matte == Some(self.matte) {
-            return;
-        }
-        self.preview_texture = None;
-        self.preview_reservation = None;
-        if let Some(task) = &self.preview_task {
-            if task.matte != self.matte {
-                task.cancel.cancel();
-            }
-            return;
-        }
-        let Some(pixels) = self.pixels.clone() else {
-            return;
-        };
-        let matte = self.matte;
-        let cancel = Cancellation::default();
-        let token = cancel.clone();
-        let (tx, rx) = mpsc::sync_channel(1);
-        let thread = std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || -> light_image_tool::Result<_> {
-                    let mut reservation = light_image_tool::memory::reserve(4 * 1024 * 1024)?;
-                    let scale = (512.0 / pixels.width().max(pixels.height()) as f64).min(1.0);
-                    let width = (pixels.width() as f64 * scale).round().max(1.0) as u32;
-                    let height = (pixels.height() as f64 * scale).round().max(1.0) as u32;
-                    token.check()?;
-                    let small = image::RgbaImage::from_fn(width, height, |x, y| {
-                        *pixels.get_pixel(
-                            (u64::from(x) * u64::from(pixels.width()) / u64::from(width)) as u32,
-                            (u64::from(y) * u64::from(pixels.height()) / u64::from(height)) as u32,
-                        )
-                    });
-                    let preview =
-                        image::DynamicImage::ImageRgb8(export::flatten(&small, matte)).into_rgba8();
-                    token.check()?;
-                    light_image_tool::memory::Pixels::from_reserved(preview, &mut reservation)
-                },
-            ))
-            .unwrap_or_else(|_| Err(ToolError::Invalid("预览后台异常".into())));
-            let _ = tx.send(result);
-        });
-        self.preview_task = Some(PreviewTask {
-            generation: self.generation,
-            matte,
-            cancel,
-            receiver: rx,
-            thread: Some(thread),
-        });
-    }
-    fn poll_preview(&mut self, ctx: &egui::Context) {
-        let result = self.preview_task.as_ref().map(|t| t.receiver.try_recv());
-        if matches!(&result, Some(Err(mpsc::TryRecvError::Disconnected))) {
-            self.preview_task = None;
-            self.preview_matte = Some(self.matte);
-            self.error = Some("预览后台意外退出，可以重新打开导出窗口".into());
-            return;
-        }
-        if let Some(Ok(result)) = result {
-            let task = self.preview_task.take().unwrap();
-            if self.export_dialog
-                && task.generation == self.generation
-                && task.matte == self.matte
-                && task.cancel.check().is_ok()
-            {
-                match result {
-                    Ok(p) => {
-                        match light_image_tool::memory::reserve(p.as_raw().len() as u64 * 2) {
-                            Ok(r) => self.preview_reservation = Some(r),
-                            Err(e) => {
-                                self.error = Some(e.to_string());
-                                return;
-                            }
-                        }
-                        self.preview_texture = Some(ctx.load_texture(
-                            "export-preview",
-                            egui::ColorImage::from_rgba_unmultiplied(
-                                [p.width() as usize, p.height() as usize],
-                                p.as_raw(),
-                            ),
-                            egui::TextureOptions::LINEAR,
-                        ));
-                        self.preview_matte = Some(task.matte);
-                    }
-                    Err(ToolError::Cancelled) => {}
-                    Err(e) => {
-                        self.preview_matte = Some(task.matte);
-                        self.error = Some(e.to_string());
-                    }
-                }
-            }
-        }
-    }
     fn navigate(&mut self, step: isize) {
         if let Some(next) = self.ai_navigation_target(step) {
             self.select_image(next);
         }
     }
     fn select_image(&mut self, position: usize) {
-        if self.rename.blocks_document() {
+        if self.document_blocked() {
             return;
         }
         if let Some(path) = self.siblings.get(position).cloned() {
@@ -1563,6 +1561,11 @@ impl ImageApp {
     }
     fn load_session_preferences(&mut self) {
         if let Some(path) = &self.settings_path {
+            match settings::ViewerOptions::load(&path.with_file_name("viewer.json")) {
+                Ok(options) => self.browse.options = options,
+                Err(ToolError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => self.settings_warning = Some(error.to_string()),
+            }
             match settings::load(path) {
                 Ok(preferences) => self.preferences = preferences,
                 Err(ToolError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1699,7 +1702,7 @@ impl ImageApp {
     }
     fn image_list(&mut self, ui: &mut egui::Ui) {
         let colors = app_theme::palette(ui.ctx());
-        let count = self.ai_visible_indices().len();
+        let count = self.ai_visible_count();
         let mut hide = false;
         ui.horizontal(|ui| {
             ui.label(
@@ -1737,7 +1740,11 @@ impl ImageApp {
             .animated(false)
             .id_salt("directory-rows")
             .auto_shrink([false, false]);
-        if self.locate_current {
+        let viewport_changed = self.list_viewport_rect.is_none_or(|previous| {
+            (previous.height() - ui.available_height()).abs() > 1.0
+                || (previous.width() - ui.available_width()).abs() > 2.0
+        });
+        if self.locate_current || viewport_changed {
             let top = indices
                 .iter()
                 .position(|index| *index == self.position)
@@ -1753,7 +1760,9 @@ impl ImageApp {
                     // Navigation only scrolls enough to reveal an off-screen row.
                     // Clicking a visible row must not move the list under the pointer.
                     state.offset.y.clamp(
-                        (top + row_height - viewport.height()).max(0.0).min(top),
+                        (top + row_height - ui.available_height().min(viewport.height()))
+                            .max(0.0)
+                            .min(top),
                         top,
                     )
                 });
@@ -1955,9 +1964,7 @@ impl ImageApp {
         self.crop_selecting = false;
         self.crop_anchor = None;
         self.close_export();
-        // A new document starts at full resolution; the canvas re-selects a level on
-        // its first frame once the fit zoom is known.
-        self.display_level = 0;
+        self.levels.reset();
         if let Some(image) = self.pixels.clone() {
             if let Err(error) = self.upload_pixels(&image, ctx, &Cancellation::default()) {
                 // Edits have already changed document identity; never label old pixels as the edit.
@@ -1983,13 +1990,8 @@ impl ImageApp {
         // A sticker is an independent window that pans on its own, so it must capture
         // full resolution: a level chosen for this window's zoom would visibly blur
         // as soon as the sticker is zoomed in.
-        if self.display_level != 0 {
-            self.display_level = 0;
-            if let Some(pixels) = self.pixels.clone()
-                && let Err(error) = self.upload_pixels(&pixels, ctx, &Cancellation::default())
-            {
-                log::warn!("创建贴图前恢复全分辨率失败：{error}");
-            }
+        if !self.ensure_full_resolution(ctx) {
+            return;
         }
         self.status = match self.stickers.push(
             self.document_name(),
@@ -2009,114 +2011,11 @@ impl ImageApp {
         self.notice_until = Some(Instant::now() + std::time::Duration::from_secs(5));
         ctx.request_repaint();
     }
-    /// Re-cut the display tiles from a coarser pyramid level when the zoom no longer
-    /// needs full resolution.
-    ///
-    /// A 16 MP image fitted to a 900 pt window is drawn at roughly 0.2×, so uploading
-    /// four 2048² tiles (64 MB) to show an image that needs one 1000² level is waste.
-    /// The hysteresis in [`pyramid::Pyramid::pick_level_stable`] keeps a wheel sweep
-    /// from thrashing the upload path.
-    fn sync_display_level(&mut self, ctx: &egui::Context) {
-        if self.loading || self.work.is_some() || self.playback.is_some() {
-            return;
-        }
-        let Some(pixels) = self.pixels.clone() else {
-            return;
-        };
-        // One tile means the image is already smaller than the texture budget.
-        if self.tiles.len() < 2 {
-            return;
-        }
-        let [width, height] = self.dimensions();
-        // Below a few megapixels the coarser level saves neither upload time nor
-        // memory worth the second buffer it has to hold while switching.
-        if u64::from(width) * u64::from(height) < 8_000_000 {
-            return;
-        }
-        let pyramid = light_image_tool::pyramid::Pyramid::new(width, height);
-        let wanted = pyramid.pick_level_stable(self.display_level, self.zoom);
-        if wanted == self.display_level {
-            return;
-        }
-        self.display_level = wanted;
-        if let Err(error) = self.upload_pixels(&pixels, ctx, &Cancellation::default()) {
-            // A failed level switch must not replace a good frame with an error state;
-            // fall back to full resolution on the next frame.
-            log::warn!("切换显示级别到 {wanted} 失败：{error}");
-            self.display_level = 0;
-        }
-        ctx.request_repaint();
-    }
-    fn upload_pixels(
-        &mut self,
-        image: &Arc<light_image_tool::memory::Pixels>,
-        ctx: &egui::Context,
-        cancel: &Cancellation,
-    ) -> light_image_tool::Result<()> {
-        // Normal loads, edits and animation frames arrive with this work already done off-thread.
-        let display = image.prepare_display_level(self.display_level, cancel)?;
-        let same_grid = self.tiles.len() == display.tiles.len()
-            && !self.tiles.iter().any(|t| {
-                self.comparison.shares_texture(t.texture.id())
-                    || self.stickers.shares_texture(t.texture.id())
-            })
-            && self.tiles.iter().zip(&display.tiles).all(|(old, new)| {
-                old.x == new.x
-                    && old.y == new.y
-                    && [old.w as usize, old.h as usize] == new.image.size
-            });
-        let mut reservation = light_image_tool::memory::reserve(
-            if same_grid {
-                0
-            } else {
-                image.as_raw().len() as u64
-            } + light_image_tool::memory::OVERHEAD,
-        )?;
-        cancel.check()?;
-        if same_grid {
-            for (tile, prepared) in self.tiles.iter_mut().zip(&display.tiles) {
-                tile.texture.set_partial(
-                    [0, 0],
-                    prepared.image.clone(),
-                    self.inspector.texture_options(),
-                );
-                let previous = std::mem::replace(&mut tile._display, display.clone());
-                self.retired_displays.push((self.frames + 2, previous));
-            }
-        } else {
-            let mut tiles = Vec::with_capacity(display.tiles.len());
-            for prepared in &display.tiles {
-                let [w, h] = prepared.image.size;
-                let texture = ctx.load_texture(
-                    format!("image-{}-{}-{}", self.generation, prepared.x, prepared.y),
-                    prepared.image.clone(),
-                    self.inspector.texture_options(),
-                );
-                tiles.push(Tile {
-                    _reservation: Arc::new(reservation.split((w * h * 4) as u64)?),
-                    _display: display.clone(),
-                    texture,
-                    x: prepared.x,
-                    y: prepared.y,
-                    w: w as u32,
-                    h: h as u32,
-                    scale: display.scale,
-                });
-            }
-            self.retire_tiles();
-            self.tiles = tiles;
-        }
-        self.retired_texture_reservations
-            .push((self.frames + 1, Arc::new(reservation)));
-        self.current_has_alpha = display.has_alpha;
-        self.canvas_unavailable = false;
-        self.inspector.on_pixels_changed(Some(image));
-        Ok(())
-    }
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_rename(ctx);
         self.inspector.set_alpha_available(
             !self.comparison.active()
+                && !self.marks.enabled
                 && self.playback.is_none()
                 && !self.loading
                 && self.work.is_none(),
@@ -2218,13 +2117,16 @@ impl ImageApp {
             }
             match result {
                 WorkResult::Edited(Ok(image)) => {
+                    let resized = self.dimensions() != [image.width(), image.height()];
                     if let Some(previous) = self.pixels.take() {
                         self.record_edit_history(previous);
                     }
                     self.pixels = Some(Arc::new(image));
                     self.edited = true;
-                    self.fit = true;
-                    self.pan = Vec2::ZERO;
+                    if resized {
+                        self.fit = true;
+                        self.pan = Vec2::ZERO;
+                    }
                     self.resize = self.dimensions();
                     let [w, h] = self.resize;
                     self.crop = [0, 0, w, h];
@@ -2366,7 +2268,7 @@ impl ImageApp {
         }
     }
     fn start_edit(&mut self, op: EditOp, _ctx: &egui::Context) {
-        if self.rename.blocks_document() {
+        if self.document_blocked() {
             return;
         }
         if self.playback.is_some() {
@@ -2393,7 +2295,7 @@ impl ImageApp {
                 (*width, *height)
             }
             EditOp::Rotate90 | EditOp::Rotate270 => (pixels.height(), pixels.width()),
-            EditOp::FlipHorizontal => pixels.dimensions(),
+            EditOp::FlipHorizontal | EditOp::Annotate(_) => pixels.dimensions(),
         };
         let display_peak = light_image_tool::memory::rgba_bytes(output_w, output_h) * 3
             + light_image_tool::memory::OVERHEAD;
@@ -2438,18 +2340,22 @@ impl ImageApp {
             restart,
         });
     }
-    fn update_animation_activity(&mut self, ctx: &egui::Context) {
-        let blocked = self.loading
-            || self.rename.blocks_document()
-            || self.editing
-            || self.export_dialog
+    fn dialog_open(&self) -> bool {
+        self.document_blocked()
+            || self.settings_page.is_some()
             || self.path_dialog
-            || self.more_open
-            || egui::Popup::is_any_open(ctx)
+            || self.export_dialog
             || self.error.is_some()
             || self.pending_intent.is_some()
             || self.extract_dialog
             || self.ai_view.confirm.is_some()
+    }
+    fn update_animation_activity(&mut self, ctx: &egui::Context) {
+        let blocked = self.loading
+            || self.dialog_open()
+            || self.editing
+            || self.more_open
+            || egui::Popup::is_any_open(ctx)
             || self.work.is_some()
             || ctx.input(|i| !i.raw.focused || i.viewport().minimized == Some(true));
         if let Some(playback) = &mut self.playback {
@@ -2698,17 +2604,7 @@ impl ImageApp {
         self.notice_until = Some(Instant::now() + std::time::Duration::from_secs(3));
     }
     fn actual_pixels(&mut self) {
-        if self.long_image {
-            let anchor = self
-                .canvas_viewport
-                .map_or(0.0, |r| r.height() / 2.0 - 12.0);
-            self.long_scroll = (anchor + self.long_scroll) / self.zoom - anchor;
-        } else {
-            self.pan = Vec2::ZERO;
-        }
-        self.fit = false;
-        self.fit_width = false;
-        self.zoom = 1.0;
+        self.zoom_preset(1.);
     }
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.fullscreen = !self.fullscreen;
@@ -2746,16 +2642,19 @@ impl ImageApp {
     }
     fn suggested_export(&self) -> String {
         if let Some(image) = &self.loaded {
-            if image.raw.is_some() {
+            if image.raw.is_some() || image.preview_source.is_some() || image.pdf.is_some() {
                 let stem = image.path.file_stem().unwrap_or_default().to_string_lossy();
                 let extension = if self.format == ExportFormat::Png {
                     "png"
                 } else {
                     "jpg"
                 };
+                let detail = image
+                    .pdf
+                    .map_or_else(|| "预览".to_owned(), |pdf| format!("第{}页", pdf.page));
                 return image
                     .path
-                    .with_file_name(format!("{stem}-预览-副本.{extension}"))
+                    .with_file_name(format!("{stem}-{detail}-副本.{extension}"))
                     .to_string_lossy()
                     .into_owned();
             }
@@ -2790,7 +2689,7 @@ impl ImageApp {
         }))
     }
     fn begin_export(&mut self) {
-        if self.rename.blocks_document() {
+        if self.document_blocked() {
             return;
         }
         if self.playback.is_some() {
@@ -2805,11 +2704,12 @@ impl ImageApp {
             return;
         }
         self.export_name = self.suggested_export();
+        self.export_draft.reset(&self.export_name);
         self.export_dialog = true;
         self.export_generation = Some(self.generation);
     }
     fn start_export(&mut self, ctx: &egui::Context) {
-        if self.work.is_some() || self.loading || self.rename.blocks_document() {
+        if self.work.is_some() || self.loading || self.document_blocked() {
             return;
         }
         let Some(pixels) = self.pixels.clone() else {
@@ -2825,12 +2725,8 @@ impl ImageApp {
         let original = self.loaded.as_ref().map(|l| l.path.clone());
         self.loader.clear_cache();
         self.evict_history(pixels.as_raw().len() as u64 * 4 + light_image_tool::memory::OVERHEAD);
-        let options = ExportOptions {
-            destination: PathBuf::from(&self.export_name),
-            format: self.format,
-            quality: self.quality,
-            matte: self.matte,
-        };
+        let options = self.export_options();
+        self.close_export();
         self.work = Some(Work::spawn_export(
             self.generation,
             move |token| match original {
@@ -2839,12 +2735,11 @@ impl ImageApp {
             },
         ));
         ctx.request_repaint();
-        self.close_export();
         self.status = "正在导出新副本…".into();
     }
 
     fn start_provenance(&mut self, _ctx: &egui::Context) {
-        if self.rename.blocks_document() {
+        if self.document_blocked() {
             return;
         }
         if self.loading || self.evidence_task.is_some() || self.evidence_attempted {
@@ -2905,31 +2800,23 @@ impl ImageApp {
             ));
             ui.label(&report.details);
             if !report.signed_declarations.is_empty() {
-                ui.collapsing(
-                    "凭证声明（结合签名、绑定和信任解读）",
-                    |ui| {
-                        for field in &report.signed_declarations {
-                            ui.label(format!("{}：{}", field.label, field.value));
-                        }
-                    },
-                );
-            }
-            if !report.camera_exif.is_empty() {
-                ui.collapsing("相机 EXIF（未签名，不认证拍摄）", |ui| {
-                    for field in &report.camera_exif {
+                ui.collapsing("凭证声明", |ui| {
+                    ui.small("请结合签名、资产绑定与信任状态解读。");
+                    for field in &report.signed_declarations {
                         ui.label(format!("{}：{}", field.label, field.value));
                     }
                 });
             }
             if !report.unsigned_claims.is_empty() {
-                ui.collapsing("未签名声明（不认证生成来源）", |ui| {
+                ui.collapsing("未签名声明", |ui| {
+                    ui.small("这些声明不能认证生成来源。");
                     for field in &report.unsigned_claims {
                         ui.label(&field.label);
                         ui.small(&field.value);
                     }
                 });
             }
-            ui.collapsing("离线限制与核验记录", |ui| {
+            ui.collapsing("离线核验记录", |ui| {
                 for limitation in &report.offline_limitations {
                     ui.small(limitation);
                 }
@@ -2985,6 +2872,15 @@ impl ImageApp {
             .position(|path| path == &image.path)
             .map(|index| format!("{} / {}", index + 1, self.siblings.len()));
         let edited = if self.edited { " · 已编辑" } else { "" };
+        if self.browse.running {
+            return format!(
+                "幻灯片 · {} 秒 · Esc 停止",
+                self.browse.options.slideshow_seconds
+            );
+        }
+        if let Some([w, h]) = image.preview_source {
+            return format!("预览 · 原图 {w} × {h}{edited}");
+        }
         if compact && let Some(sequence) = &sequence {
             return format!("{sequence}{edited}");
         }
@@ -3001,12 +2897,7 @@ impl ImageApp {
         let ctx = ui.ctx().clone();
         let colors = app_theme::palette(&ctx);
         let ready = self.pixels.is_some() && !self.loading && self.work.is_none();
-        let modal = self.path_dialog
-            || self.export_dialog
-            || self.error.is_some()
-            || self.pending_intent.is_some()
-            || self.extract_dialog
-            || self.ai_view.confirm.is_some();
+        let modal = self.dialog_open();
         let (area, _) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), viewer_ui::TOOLBAR_HEIGHT),
             egui::Sense::hover(),
@@ -3024,10 +2915,9 @@ impl ImageApp {
             viewer_ui::edge_label(ui, rect, &text, false).on_hover_text(text);
         }
         if let Some(rect) = layout.zoom {
-            viewer_ui::edge_label(ui, rect, &format!("{:.0}%", self.zoom * 100.0), true)
-                .on_hover_text("实际显示比例 · 1 为实际像素，F 适应窗口");
+            self.toolbar_end(ui, rect, ready, modal);
         }
-        for x in layout.separators.iter().take(1) {
+        for x in &layout.separators {
             ui.painter().line_segment(
                 [
                     Pos2::new(*x, area.center().y - 8.0),
@@ -3042,7 +2932,7 @@ impl ImageApp {
             }
             let enabled = !(modal || icon == Icon::More && self.more_trigger_release_blocked)
                 && match icon {
-                    Icon::Previous | Icon::Next => !self.ai_visible_indices().is_empty(),
+                    Icon::Previous | Icon::Next => self.ai_visible_count() > 0,
                     Icon::Undo => ready && !self.undo.is_empty(),
                     Icon::Rotate | Icon::Export => ready,
                     Icon::Minus | Icon::Plus | Icon::Fit | Icon::Actual => self.pixels.is_some(),
@@ -3103,11 +2993,17 @@ impl ImageApp {
                 background[2],
             )))
             .show(ui, |ui| {
-                if self.rename.blocks_document() {
+                if self.document_blocked() {
                     ui.disable();
                 }
                 self.toolbar(ui)
             });
+        if let Some(pdf) = self.pdf_page() {
+            egui::Panel::bottom("pdf-controls")
+                .exact_size(36.0)
+                .frame(egui::Frame::NONE.fill(app_theme::palette(&ctx).window))
+                .show(ui, |ui| self.pdf_controls(ui, pdf));
+        }
         if self.playback.is_some() {
             egui::Panel::bottom("animation-controls")
                 .exact_size(44.0)
@@ -3139,17 +3035,20 @@ impl ImageApp {
             .pivot(egui::Align2::RIGHT_BOTTOM)
             .fixed_pos(anchor - Vec2::new(0.0, 10.0))
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_width(270.0);
-                    ui.spacing_mut().interact_size.y = 34.0;
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.spacing_mut().button_padding = Vec2::new(6.0, 4.0);
-                    egui::ScrollArea::vertical()
-                        .max_height((ctx.viewport_rect().height() - 92.0).max(120.0))
-                        .show(ui, |ui| {
-                            close |= self.more_menu_contents(ui, ready, newly_opened, ctx);
-                        });
-                });
+                egui::Frame::popup(ui.style())
+                    .inner_margin(10)
+                    .corner_radius(12)
+                    .show(ui, |ui| {
+                        ui.set_width((ctx.viewport_rect().width() - 46.).clamp(214., 304.));
+                        ui.spacing_mut().interact_size.y = 34.0;
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.spacing_mut().button_padding = Vec2::new(6.0, 4.0);
+                        egui::ScrollArea::vertical()
+                            .max_height((ctx.viewport_rect().height() - 92.0).max(120.0))
+                            .show(ui, |ui| {
+                                close |= self.more_menu_contents(ui, ready, newly_opened, ctx);
+                            });
+                    });
             });
         self.menu_rect = Some(output.response.rect);
         // An open modal can suppress the underlying toolbar response. Handle
@@ -3177,32 +3076,51 @@ impl ImageApp {
             ctx.memory_mut(|memory| memory.request_focus(viewer_ui::icon_id(Icon::More)));
         }
     }
-    fn inspector_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.heading(if self.editing {
-                "编辑副本"
-            } else {
-                "图片信息"
-            });
+    fn inspector_close(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .add(CompactAction::new(Icon::Close, "关闭面板").help("关闭面板 · Esc"))
                 .clicked()
             {
-                self.editing = false;
-                self.info_open = false;
-                self.crop_selecting = false;
-                self.crop_anchor = None;
+                self.close_inspector();
             }
         });
+    }
+    fn inspector_panel(&mut self, ui: &mut egui::Ui) {
+        let short = self.editing && ui.available_height() < 235.;
+        if short {
+            ui.spacing_mut().item_spacing = Vec2::splat(3.);
+        } else {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.heading(if self.editing {
+                    "编辑副本"
+                } else {
+                    "图片信息"
+                });
+                self.inspector_close(ui);
+            });
+        }
         let sticky_crop = self.editing && self.crop_selecting;
         #[cfg(test)]
         {
             self.crop_apply_rect = None;
         }
-        let footer = if self.editing { 58.0 } else { 0.0 };
+        let footer = if short {
+            48.
+        } else if self.editing {
+            58.
+        } else {
+            0.
+        };
         let height = (ui.available_height() - footer).max(16.0);
         egui::ScrollArea::vertical()
+            .id_salt((
+                "inspector-body",
+                self.editing,
+                self.resize_tool,
+                self.marks.enabled,
+            ))
             .max_height(height)
             .auto_shrink([false, false])
             .show(ui, |ui| self.inspector(ui));
@@ -3212,7 +3130,7 @@ impl ImageApp {
                 if sticky_crop {
                     let response = ui.add_enabled(
                         self.work.is_none() && !self.loading,
-                        CompactAction::new(Icon::CropApply, "应用裁剪"),
+                        CompactAction::new(Icon::CropApply, "应用裁剪").caption("应用裁剪"),
                     );
                     #[cfg(test)]
                     {
@@ -3225,229 +3143,46 @@ impl ImageApp {
                 if ui
                     .add_enabled(
                         self.work.is_none() && !self.loading,
-                        CompactAction::new(Icon::Export, "导出新副本"),
+                        CompactAction::new(Icon::Export, "导出新副本").caption(if sticky_crop {
+                            "导出"
+                        } else {
+                            "导出副本"
+                        }),
                     )
                     .clicked()
                 {
                     self.begin_export();
                 }
-                ui.small(if self.unsaved() {
-                    "有未导出的改动"
-                } else {
-                    "只写入新副本"
-                });
+                if short {
+                    self.inspector_close(ui);
+                } else if !sticky_crop {
+                    ui.small(if self.unsaved() {
+                        "未导出"
+                    } else {
+                        "原图不变"
+                    });
+                }
             });
         }
     }
     fn inspector(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
         if self.pixels.is_some() {
             let path = self.loaded.as_ref().map(|l| l.path.clone());
-            let [w, h] = self.dimensions();
-            if !self.editing {
-                ui.label(egui::RichText::new(self.document_name()).strong());
-                ui.label(format!("{w} × {h} 像素"));
-                if let Some(raw) = self.loaded.as_ref().and_then(|image| image.raw.as_ref()) {
-                    ui.label(format!("{} · 内嵌 JPEG 预览", raw.format.label()));
-                    if let Some((width, height)) = raw.raw_dimensions {
-                        ui.small(format!("原片 {width} × {height}；当前显示预览 {w} × {h}"));
-                    } else {
-                        ui.small("原片尺寸未提供；当前尺寸仅为内嵌预览");
-                    }
-                    ui.small("复制、贴图、编辑与导出仅处理预览，原片未解码");
-                }
-                self.icon_size_selector(ui);
-                self.tiff_page_selector(ui);
-                ui.separator();
-                self.ai_details(ui);
-                ui.separator();
-                if let Some(image) = &self.loaded {
-                    ui.label(format!(
-                        "{} · {:.2} MiB",
-                        tiff_ui::image_format_label(image),
-                        image.file_bytes as f64 / 1048576.0
-                    ));
-                }
-                ui.label(
-                    if self
-                        .loaded
-                        .as_ref()
-                        .is_some_and(|image| image.format == image::ImageFormat::Jpeg)
-                    {
-                        "透明度不适用（JPEG 不含 alpha）"
-                    } else if self.current_has_alpha {
-                        "含透明像素"
-                    } else {
-                        "无透明像素"
-                    },
-                );
-                if let Some(image) = &self.loaded {
-                    ui.label(format!("EXIF 方向：{}（已应用）", image.orientation));
-                    ui.label(&image.color_status);
-                    for warning in &image.warnings {
-                        ui.colored_label(app_theme::palette(ui.ctx()).warning, warning);
-                    }
-                } else {
-                    ui.label(&self.temporary_color_status);
-                    ui.small("临时像素没有可信原文件字节、EXIF 或 C2PA；复制不继承有效签名。");
-                }
-                ui.separator();
-            }
             if self.editing {
                 ui.add_enabled_ui(self.work.is_none() && !self.loading, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add(
-                                CompactAction::new(Icon::Crop, "裁剪参数")
-                                    .selected(!self.resize_tool),
-                            )
-                            .clicked()
-                        {
-                            self.resize_tool = false;
-                        }
-                        if ui
-                            .add(
-                                CompactAction::new(Icon::ResizeApply, "缩放参数")
-                                    .selected(self.resize_tool),
-                            )
-                            .clicked()
-                        {
-                            self.resize_tool = true;
-                            self.crop_selecting = false;
-                            self.crop_anchor = None;
-                        }
-                        if ui
-                            .add(
-                                CompactAction::new(Icon::Rotate, "顺时针旋转 90°")
-                                    .help("顺时针旋转 90° · R"),
-                            )
-                            .clicked()
-                        {
-                            self.start_edit(EditOp::Rotate90, &ctx);
-                        }
-                        if ui
-                            .add(
-                                CompactAction::new(Icon::RotateLeft, "逆时针旋转 90°")
-                                    .help("逆时针旋转 90° · Shift+R"),
-                            )
-                            .clicked()
-                        {
-                            self.start_edit(EditOp::Rotate270, &ctx);
-                        }
-                        if ui.add(CompactAction::new(Icon::Flip, "水平翻转")).clicked() {
-                            self.start_edit(EditOp::FlipHorizontal, &ctx);
-                        }
-                    });
-                    if !self.resize_tool {
-                        if ui
-                            .add(
-                                CompactAction::new(Icon::Crop, "拖拽选择裁剪")
-                                    .selected(self.crop_selecting)
-                                    .help("拖拽选择裁剪：左键选择，右键平移。Esc 返回浏览平移。"),
-                            )
-                            .clicked()
-                        {
-                            self.crop_selecting = !self.crop_selecting;
-                            self.crop_anchor = None;
-                        }
-                        if self.crop_selecting {
-                            ui.label("左键框选 · 右键平移 · 应用后才裁剪");
-                        }
-                        ui.label("裁剪（当前图片像素坐标）");
-                        egui::Grid::new("crop").num_columns(2).show(ui, |ui| {
-                            for (i, label) in ["左 X", "上 Y", "宽", "高"].iter().enumerate() {
-                                ui.label(*label);
-                                ui.add(egui::DragValue::new(&mut self.crop[i]).range(0..=32768));
-                                ui.end_row();
-                            }
-                        });
-                        if !self.crop_selecting
-                            && ui
-                                .add(CompactAction::new(Icon::CropApply, "应用裁剪"))
-                                .clicked()
-                        {
-                            self.apply_crop(&ctx);
-                        }
-                    } else {
-                        ui.label("缩放尺寸");
-                        ui.checkbox(&mut self.keep_ratio, "锁定宽高比");
-                        let before = self.resize;
-                        ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut self.resize[0]).range(1..=32768));
-                            ui.label("×");
-                            ui.add(egui::DragValue::new(&mut self.resize[1]).range(1..=32768));
-                        });
-                        if self.keep_ratio {
-                            if before[0] != self.resize[0] {
-                                self.resize[1] = (self.resize[0] as f64 * h as f64 / w as f64)
-                                    .round()
-                                    .max(1.0)
-                                    as u32;
-                            } else if before[1] != self.resize[1] {
-                                self.resize[0] = (self.resize[1] as f64 * w as f64 / h as f64)
-                                    .round()
-                                    .max(1.0)
-                                    as u32;
-                            }
-                        }
-                        if ui
-                            .add(CompactAction::new(Icon::ResizeApply, "应用缩放"))
-                            .clicked()
-                        {
-                            self.start_edit(
-                                EditOp::Resize {
-                                    width: self.resize[0],
-                                    height: self.resize[1],
-                                },
-                                &ctx,
-                            );
-                        }
-                    }
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                !self.undo.is_empty(),
-                                CompactAction::new(Icon::Undo, "撤销")
-                                    .help("撤销上一次编辑 · Ctrl+Z"),
-                            )
-                            .clicked()
-                        {
-                            self.undo_edit(&ctx);
-                        }
-                        if ui
-                            .add(
-                                CompactAction::new(Icon::Restore, "恢复原图")
-                                    .help("恢复原图：清除本次会话编辑和撤销记录"),
-                            )
-                            .clicked()
-                        {
-                            self.request_intent(PendingIntent::Restore, &ctx);
-                        }
-                    });
+                    self.editor_contents(ui)
                 });
                 ui.separator();
-            }
-            if !self.editing {
-                ui.heading("来源证据");
-                if self.edited {
-                    ui.colored_label(
-                        app_theme::palette(ui.ctx()).warning,
-                        "编辑副本：原图签名不适用于当前像素",
-                    );
+                if ui
+                    .add(ActionButton::new(Icon::Info, "信息与来源").menu())
+                    .clicked()
+                {
+                    self.toggle_info_panel();
                 }
-                if matches!(self.source, DocumentSource::File) {
-                    self.evidence_ui(ui);
-                }
-                ui.separator();
-            } else if ui
-                .add(ActionButton::new(Icon::Info, "信息与来源").menu())
-                .clicked()
-            {
-                self.editing = false;
-                self.info_open = true;
+                return;
             }
-            ui.small("仅本地处理 · 无图片上传 · 无遥测");
+            self.file_info(ui);
+            ui.small("仅在本地处理 · 无上传或遥测");
             ui.small(concat!("未签名测试版 ", env!("CARGO_PKG_VERSION")));
             ui.collapsing("运行信息", |ui| {
                 ui.small(&self.adapter);
@@ -3463,8 +3198,8 @@ impl ImageApp {
         } else {
             ui.label("打开一张本地图片后，在这里核对尺寸、透明度与来源。");
             ui.separator();
-            ui.small("支持 JPEG / PNG / APNG / GIF / WebP / BMP / ICO / TIFF / AVIF / HEIC，以及 DNG / NEF / ARW / CR2 内嵌预览");
-            ui.small("单图最多 1600 万像素、64 MiB");
+            ui.small("支持 JPEG / PNG / APNG / GIF / WebP / BMP / ICO / TIFF / AVIF / HEIC / HEIF、RAW 内嵌预览和 PDF。");
+            ui.small("文件上限 64 MiB。超过 1600 万像素的 JPEG 和非隔行静态 PNG 可按缩小预览打开，最高 1 亿像素。");
         }
     }
 
@@ -3483,6 +3218,7 @@ impl ImageApp {
     fn canvas(&mut self, ui: &mut egui::Ui) {
         self.canvas_image_rect = None;
         if !self.editing {
+            self.marks.close();
             self.crop_selecting = false;
             self.crop_anchor = None;
         }
@@ -3515,7 +3251,10 @@ impl ImageApp {
         } else {
             response.context_menu(|ui| self.canvas_context_menu(ui));
         }
-        let canvas_input = !menu_was_open && !egui::Popup::is_any_open(ui.ctx());
+        let canvas_input = !menu_was_open
+            && !egui::Popup::is_any_open(ui.ctx())
+            && !self.dialog_open()
+            && !self.more_open;
         let painter = ui.painter_at(area);
         let colors = app_theme::palette(ui.ctx());
         let (background, checker) = self.canvas_colors(ui.ctx());
@@ -3598,13 +3337,13 @@ impl ImageApp {
                 .min((area.height() - 40.0) / base.y)
                 .clamp(0.01, 1.0);
         }
-        self.sync_display_level(ui.ctx());
         if canvas_input && response.dragged_by(egui::PointerButton::Secondary) {
             self.crop_anchor = None;
         }
         if canvas_input
             && response.dragged()
-            && (!self.crop_selecting || response.dragged_by(egui::PointerButton::Secondary))
+            && ((!self.crop_selecting && !self.marks.enabled)
+                || response.dragged_by(egui::PointerButton::Secondary))
         {
             let delta = ui.input(|i| i.pointer.delta());
             if self.long_image {
@@ -3615,8 +3354,8 @@ impl ImageApp {
             }
             self.fit = false;
         }
-        if canvas_input && response.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if canvas_input && response.hovered() && !self.browse_wheel(ui) {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y + i.zoom_delta().ln() * 500.0);
             if scroll.abs() > 0.01 {
                 if self.long_image && !ui.input(|i| i.modifiers.ctrl) {
                     self.long_scroll -= scroll;
@@ -3643,10 +3382,12 @@ impl ImageApp {
         if canvas_input
             && response.double_clicked()
             && !self.crop_selecting
+            && !self.marks.enabled
             && !self.inspector.is_enabled()
         {
             self.fit_window();
         }
+        self.sync_display_level(ui.ctx());
         let size = base * self.zoom;
         let max_scroll = (size.y - area.height() + 24.0).max(0.0);
         if self.long_to_bottom {
@@ -3695,11 +3436,7 @@ impl ImageApp {
             .as_ref()
             .is_some_and(|pixels| self.inspector.draw_alpha(&painter, rect, area, pixels));
         for tile in self.tiles.iter().filter(|_| !alpha_drawn) {
-            // Tile coordinates are in level pixels, so the level scale folds into the
-            // points-per-pixel step rather than into the tile geometry.
-            let step = self.zoom * tile.scale / ppp;
-            let min = top + Vec2::new(tile.x as f32, tile.y as f32) * step;
-            let dest = Rect::from_min_size(min, Vec2::new(tile.w as f32, tile.h as f32) * step);
+            let dest = tile.destination(rect);
             if dest.intersects(area) {
                 painter.image(
                     tile.texture.id(),
@@ -3709,6 +3446,7 @@ impl ImageApp {
                 );
             }
         }
+        self.paint_annotation(ui, &response, rect, canvas_input);
         if let Some(pixels) = &self.pixels {
             self.inspector.overlay(
                 ui,
@@ -3716,7 +3454,11 @@ impl ImageApp {
                 rect,
                 area,
                 pixels,
-                canvas_input && !self.loading && !self.crop_selecting && self.work.is_none(),
+                canvas_input
+                    && !self.loading
+                    && !self.crop_selecting
+                    && !self.marks.enabled
+                    && self.work.is_none(),
             );
         }
         if self.long_image {
@@ -4044,183 +3786,167 @@ impl ImageApp {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        self.ai_clear_dialog(ctx);
-        if self.extract_dialog {
-            let mut visible = true;
-            let mut extract = false;
-            egui::Window::new("提取当前帧为静态副本")
-                .open(&mut visible)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .max_width((ctx.viewport_rect().width() - 40.0).max(240.0))
-                .show(ctx, |ui| {
-                    ui.label(
-                        "只提取当前合成画面。随后编辑或导出 PNG / JPEG 静态副本，不保留动画。",
-                    );
-                    ui.small("动画原件保持只读，副本不继承原有效签名。");
-                    extract = ui.button("提取当前帧并编辑").clicked();
+        use dialog_ui::{Dialog, Tone, action};
+        // A native close request or a worker error can arrive while a form is open.
+        // Draw one layer, in the same order as Escape, and keep other drafts intact.
+        if self.batch.is_some() {
+            self.batch_dialog(ctx);
+            return;
+        }
+        if self.rename.blocks_document() {
+            self.rename_dialog(ctx);
+            return;
+        }
+        if let Some(error) = self.error.clone() {
+            let outcome = Dialog::new("image-error", Icon::Info, "操作未完成", 466.)
+                .danger()
+                .show(ctx, |ui, layout| {
+                    layout.body(ui, "error-body", |ui| {
+                        ui.label(&error);
+                        dialog_ui::note(ui, "请检查文件、访问权限与可用空间。");
+                    });
+                    layout.footer(ui);
+                    dialog_ui::right(ui, |ui| action(ui, Tone::Primary, "知道了", true).clicked())
                 });
-            self.extract_dialog = visible;
+            if outcome.dismissed || outcome.inner {
+                self.error = None;
+            }
+            return;
+        }
+        if self.ai_view.confirm.is_some() {
+            self.ai_clear_dialog(ctx);
+            return;
+        }
+        if self.settings_page.is_some() {
+            self.settings_dialog(ctx);
+            return;
+        }
+        if self.extract_dialog {
+            let mut extract = false;
+            let outcome = Dialog::new("extract-frame", Icon::Step, "提取当前帧", 462.).show(
+                ctx,
+                |ui, layout| {
+                    layout.body(ui, "extract-body", |ui| {
+                        ui.label("把当前画面作为静态图片编辑，可导出为 PNG 或 JPEG。");
+                        dialog_ui::note(ui, "保留原动画。静态副本不包含动画和原文件签名。");
+                    });
+                    layout.footer(ui);
+                    dialog_ui::right(ui, |ui| {
+                        extract = action(ui, Tone::Primary, "提取并编辑", true).clicked();
+                        action(ui, Tone::Secondary, "取消", true).clicked()
+                    })
+                },
+            );
+            self.extract_dialog = !outcome.dismissed && !outcome.inner;
             if extract {
                 self.extract_current_frame(ctx);
             }
+            return;
         }
-        if self.path_dialog {
-            let mut visible = true;
+        if self.pending_intent.is_some() && !self.pending_export {
+            self.unsaved_dialog(ctx);
+            return;
+        }
+        if self.path_dialog && !self.pending_export {
             let mut open = false;
-            egui::Window::new("打开本地路径")
-                .open(&mut visible)
-                .resizable(false)
-                .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .default_width(480.0)
-                .max_width((ctx.viewport_rect().width() - 32.0).max(200.0))
-                .show(ctx, |ui| {
-                    ui.label("粘贴或输入 JPEG / PNG / APNG / GIF / WebP / BMP / ICO / TIFF 的本地完整路径");
-                    accessible_path_input(
-                        ui,
-                        &mut self.open_path,
-                        "open-path-input",
-                        ui.available_width(),
-                    );
-                    open = ui.add(ActionButton::new(Icon::Open, "打开")).clicked();
-                });
-            self.path_dialog = visible;
-            if open {
-                self.open(PathBuf::from(self.open_path.trim().trim_matches('"')));
-                self.path_dialog = false;
-            }
-        }
-        if self.export_dialog {
-            let mut visible = true;
-            let mut save = false;
-            let raw_preview = self
-                .loaded
-                .as_ref()
-                .is_some_and(|image| image.raw.is_some());
-            egui::Window::new(if raw_preview {
-                "导出 RAW 预览副本"
-            } else {
-                "导出新副本"
-            })
-            .open(&mut visible)
-            .resizable(false)
-            .collapsible(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(480.0)
-            .max_width((ctx.viewport_rect().width() - 32.0).max(200.0))
-            .max_height((ctx.viewport_rect().height() - 60.0).max(120.0))
-            .show(ctx, |ui| {
-                ui.label("原图保持不变。已存在的文件绝不会被覆盖。");
-                if raw_preview {
-                    ui.label("仅导出当前内嵌预览及其编辑结果；不输出完整 RAW 原片。");
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("export-dialog-options")
-                    .max_height((ctx.viewport_rect().height() - 200.0).max(80.0))
-                    .show(ui, |ui| {
-                        let mut selected_format = self.format;
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(
-                                &mut selected_format,
-                                ExportFormat::Png,
-                                "PNG（保留透明度）",
-                            );
-                            ui.selectable_value(&mut selected_format, ExportFormat::Jpeg, "JPEG");
-                        });
-                        if selected_format != self.format {
-                            self.set_export_format(selected_format);
-                        }
-                        if self.format == ExportFormat::Jpeg {
-                            ui.add(egui::Slider::new(&mut self.quality, 1..=100).text("质量"));
-                            if self.current_has_alpha {
-                                ui.horizontal(|ui| {
-                                    ui.label("透明区域背景（缩略预览）");
-                                    ui.color_edit_button_srgb(&mut self.matte);
-                                });
-                            }
-                        }
-                        ui.label("新文件完整路径");
-                        accessible_path_input(
+            let outcome = Dialog::new("open-local", Icon::Open, "通过路径打开", 548.).show(
+                ctx,
+                |ui, layout| {
+                    let mut enter = false;
+                    layout.body(ui, "open-body", |ui| {
+                        dialog_ui::field_label(ui, "本地文件路径");
+                        let input = accessible_path_input(
                             ui,
-                            &mut self.export_name,
-                            "export-path-input",
+                            &mut self.open_path,
+                            "open-path-input",
                             ui.available_width(),
                         );
-                        if ui
-                            .add(ActionButton::new(Icon::Open, "选择保存位置…"))
-                            .clicked()
-                        {
-                            let ext = if self.format == ExportFormat::Png {
-                                "png"
-                            } else {
-                                "jpg"
-                            };
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_title("gloamere-image · 导出新副本")
-                                .set_file_name(
-                                    PathBuf::from(&self.export_name)
-                                        .file_name()
-                                        .unwrap_or_default()
-                                        .to_string_lossy(),
-                                )
-                                .add_filter(ext, &[ext])
-                                .save_file()
-                            {
-                                self.export_name = path.to_string_lossy().into();
-                            }
+                        if ui.is_sizing_pass() {
+                            input.request_focus();
                         }
-                        if self.format == ExportFormat::Jpeg && self.current_has_alpha {
-                            if let Some(texture) = &self.preview_texture {
-                                ui.add(egui::Image::new(texture).max_size(Vec2::new(360.0, 180.0)));
-                                ui.small("取样预览，仅展示底色合成；不模拟 JPEG 压缩");
-                            } else {
-                                ui.small("正在生成底色预览…");
-                            }
-                        }
-                        ui.small("副本不继承原 EXIF、位置隐私或 C2PA 有效签名。当前按 sRGB 输出。");
+                        enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        dialog_ui::note(ui, "粘贴图片或 PDF 的完整路径，可以包含双引号。");
                     });
-                ui.separator();
-                save = ui
-                    .add_enabled(
-                        self.work.is_none(),
-                        ActionButton::new(Icon::Export, "导出副本"),
-                    )
-                    .clicked();
-            });
-            self.export_dialog = visible;
-            if !visible {
+                    let ready = !self.open_path.trim().trim_matches('"').trim().is_empty();
+                    layout.footer(ui);
+                    dialog_ui::right(ui, |ui| {
+                        open =
+                            (ready && enter) || action(ui, Tone::Primary, "打开", ready).clicked();
+                        action(ui, Tone::Secondary, "取消", true).clicked()
+                    })
+                },
+            );
+            self.path_dialog = !outcome.dismissed && !outcome.inner && !open;
+            if open {
+                self.open(PathBuf::from(self.open_path.trim().trim_matches('"')));
+            }
+            return;
+        }
+        if self.export_dialog {
+            let title = if self.pdf_page().is_some() {
+                "导出 PDF 当前页"
+            } else if self
+                .loaded
+                .as_ref()
+                .is_some_and(|image| image.preview_source.is_some())
+            {
+                "导出缩小预览副本"
+            } else if self
+                .loaded
+                .as_ref()
+                .is_some_and(|image| image.raw.is_some())
+            {
+                "导出 RAW 预览副本"
+            } else {
+                "导出副本"
+            };
+            let outcome = Dialog::new("export-image", Icon::Export, title, 752.)
+                .show(ctx, |ui, layout| self.export_content(ui, layout));
+            let (save, cancel) = outcome.inner;
+            if outcome.dismissed || cancel {
                 self.close_export();
                 self.pending_intent = None;
                 self.pending_export = false;
-            }
-            if save {
+            } else if save {
                 self.start_export(ctx);
-            }
-        }
-        if let Some(error) = self.error.clone() {
-            let mut visible = true;
-            egui::Window::new("操作未完成")
-                .open(&mut visible)
-                .resizable(false)
-                .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .default_width(440.0)
-                .max_width((ctx.viewport_rect().width() - 32.0).max(200.0))
-                .show(ctx, |ui| {
-                    ui.label(error);
-                    ui.small("原文件未被修改。请检查路径、文件格式与可用空间。");
-                });
-            if !visible {
-                self.error = None;
             }
         }
     }
 }
 
+fn capture_viewport(ctx: &egui::Context, frame: &eframe::Frame) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+    if let Some(state) = frame.wgpu_render_state() {
+        let device = state.device.clone();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let result = device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(2)),
+            });
+            log::info!("one-shot screenshot GPU poll: {result:?}");
+            wake.request_repaint();
+        });
+    }
+}
+
 impl eframe::App for ImageApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self
+            .smoke
+            .as_ref()
+            .is_some_and(|smoke| smoke.isolated_input)
+        {
+            // A diagnostic window must not receive a desktop user's editing or
+            // clipboard shortcuts. Keep capture replies and inject probe events last.
+            input
+                .events
+                .retain(|event| matches!(event, egui::Event::Screenshot { .. }));
+            input.dropped_files.clear();
+            input.hovered_files.clear();
+            input.focused = true;
+        }
         #[cfg(windows)]
         self.probe_raw_input(ctx, input);
         #[cfg(not(windows))]
@@ -4316,7 +4042,10 @@ impl eframe::App for ImageApp {
         {
             smoke.idle_lost_focus = true;
         }
-        if let Some(smoke) = &self.smoke {
+        // A manual probe screenshot must not complete an unrelated smoke capture.
+        if let Some(smoke) = &self.smoke
+            && smoke.requested
+        {
             let screenshots = ctx.input(|i| {
                 i.events
                     .iter()
@@ -4364,6 +4093,15 @@ impl eframe::App for ImageApp {
                     report["icon"] = self.loaded.as_ref().and_then(|image| image.icon.as_ref()).map(|icon| serde_json::json!({"selected_index":icon.selected_index,"entries":icon.entries.iter().map(|entry| serde_json::json!({"index":entry.index,"width":entry.width,"height":entry.height,"bit_depth":entry.bit_depth,"encoding":entry.encoding.label()})).collect::<Vec<_>>()})).into();
                     report["tiff"] = self.loaded.as_ref().and_then(|image| image.tiff.as_ref()).map(|tiff| serde_json::json!({"selected_index":tiff.selected_index,"big_tiff":tiff.big_tiff,"entries":tiff.entries.iter().map(|page| serde_json::json!({"index":page.index,"width":page.width,"height":page.height,"bit_depth":page.bit_depth,"samples":page.samples,"orientation":page.orientation,"has_alpha":page.has_alpha})).collect::<Vec<_>>()})).into();
                     report["raw"] = self.raw_preview_metadata().into();
+                    report["pdf"] = self
+                        .pdf_page()
+                        .map(|pdf| serde_json::json!({"page":pdf.page,"pages":pdf.pages}))
+                        .into();
+                    report["preview_source"] = self
+                        .loaded
+                        .as_ref()
+                        .and_then(|image| image.preview_source)
+                        .into();
                     report["playback"] = self.playback.as_ref().map(|playback| serde_json::json!({"frame_index":playback.frame_index,"traversal":playback.traversal,"elapsed_ms":playback.elapsed.as_millis(),"frame_delay_ms":playback.frame_delay.as_millis(),"ended":playback.ended,"manual_paused":playback.manual_paused,"suspended":playback.suspended,"warning":playback.warning,"loop_policy":format!("{:?}",playback.source.loops)})).into();
                     report["window_chrome"] = serde_json::json!({"custom_frame":true,"height":chrome_ui::HEIGHT,"pin_hit_size":chrome_ui::BUTTON,"pin_glyph_size":16,"document_name":self.document_name(),"file_path":self.current_file_path(),"rename_open":self.rename.is_open(),"rename_busy":self.rename.is_busy()});
                     report["memory_breakdown"] = self.memory_breakdown();
@@ -4414,17 +4152,24 @@ impl eframe::App for ImageApp {
             );
         }
         let ctx = ui.ctx().clone();
+        #[cfg(windows)]
+        if let Some(probe) = &mut self.probe
+            && std::mem::take(&mut probe.capture_next_frame)
+        {
+            capture_viewport(&ctx, frame);
+        }
         self.update_modal_open = ctx.memory(|m| m.top_modal_layer().is_some());
         let colors = app_theme::palette(&ctx);
         self.updater.poll(
             self.start.elapsed().as_secs(),
-            self.work.is_some() || self.ai.is_busy() || self.rename.blocks_document(),
+            self.work.is_some() || self.ai.is_busy() || self.document_blocked(),
         );
+        let blocked = self.document_blocked();
         self.model_updater.poll(
             &self.updater,
             &mut self.ai,
             self.start.elapsed().as_secs(),
-            self.work.is_some() || self.rename.blocks_document(),
+            self.work.is_some() || blocked,
         );
         if let Some(notice) = self.updater.take_completion_notice() {
             self.status = notice;
@@ -4438,14 +4183,23 @@ impl eframe::App for ImageApp {
         {
             ctx.request_repaint_after(std::time::Duration::from_secs(30));
         }
-        if ctx.input(|i| i.viewport().close_requested()) && self.rename.blocks_document() {
+        if self.settings_page.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+            self.ai_view.confirm = None;
+            self.dismiss_settings();
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.document_blocked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.status = "请先完成或取消重命名，再关闭窗口".into();
+            self.status = if self.batch.is_some() {
+                "请先完成或取消批量处理，再关闭窗口"
+            } else {
+                "请先完成或取消重命名，再关闭窗口"
+            }
+            .into();
         } else if ctx.input(|i| i.viewport().close_requested()) && !self.unsaved() {
             self.update_normal_exit = true;
         }
         if ctx.input(|i| i.viewport().close_requested())
-            && !self.rename.blocks_document()
+            && !self.document_blocked()
             && !self.close_approved
             && self.unsaved()
         {
@@ -4463,7 +4217,7 @@ impl eframe::App for ImageApp {
             ctx.memory_mut(|memory| memory.request_focus(viewer_ui::icon_id(Icon::More)));
             self.restore_more_focus = false;
         }
-        if !self.rename.blocks_document() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !self.document_blocked() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if egui::Popup::is_any_open(&ctx) {
                 egui::Popup::close_all(&ctx);
             } else if self.more_open {
@@ -4473,6 +4227,8 @@ impl eframe::App for ImageApp {
                 self.error = None;
             } else if self.ai_view.confirm.is_some() {
                 self.ai_view.confirm = None;
+            } else if self.settings_page.is_some() {
+                self.dismiss_settings();
             } else if self.extract_dialog {
                 self.extract_dialog = false;
             } else if self.pending_intent.is_some() && !self.pending_export {
@@ -4483,6 +4239,10 @@ impl eframe::App for ImageApp {
                 self.close_export();
                 self.pending_intent = None;
                 self.pending_export = false;
+            } else if self.browse.running {
+                self.toggle_slideshow();
+            } else if self.marks.enabled {
+                self.marks.close();
             } else if self.crop_selecting {
                 self.crop_selecting = false;
                 self.crop_anchor = None;
@@ -4503,14 +4263,8 @@ impl eframe::App for ImageApp {
         let viewer_keyboard = root_keyboard
             && (!ctx.egui_wants_keyboard_input() || viewer_ui::command_has_focus(&ctx));
         if root_keyboard
-            && !self.rename.blocks_document()
+            && !self.dialog_open()
             && (viewer_keyboard || self.more_open || egui::Popup::is_any_open(&ctx))
-            && !self.path_dialog
-            && !self.export_dialog
-            && self.error.is_none()
-            && self.pending_intent.is_none()
-            && !self.extract_dialog
-            && self.ai_view.confirm.is_none()
             && ctx.input(|i| i.key_pressed(egui::Key::F10))
         {
             egui::Popup::close_all(&ctx);
@@ -4528,16 +4282,19 @@ impl eframe::App for ImageApp {
             });
         }
         if viewer_keyboard
-            && !self.rename.blocks_document()
+            && !self.dialog_open()
             && !egui::Popup::is_any_open(&ctx)
             && !self.more_open
-            && !self.path_dialog
-            && !self.export_dialog
-            && self.error.is_none()
-            && self.pending_intent.is_none()
-            && !self.extract_dialog
-            && self.ai_view.confirm.is_none()
         {
+            if ctx.input(|i| i.modifiers.is_none()) {
+                if ctx.input(|i| i.key_pressed(egui::Key::I)) {
+                    self.toggle_info_panel();
+                } else if ctx.input(|i| i.key_pressed(egui::Key::E)) {
+                    self.toggle_edit_panel();
+                } else if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
+                    self.begin_rename();
+                }
+            }
             if self.playback.is_some()
                 && ctx.input(|i| i.key_pressed(egui::Key::Space))
                 && !ctx.memory(|m| m.focused().is_some())
@@ -4570,14 +4327,18 @@ impl eframe::App for ImageApp {
                 self.start_edit(operation, &ctx);
             }
             if ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
-                if self.long_image {
+                if let Some(pdf) = self.pdf_page() {
+                    self.select_pdf_page(pdf.page.saturating_add(1));
+                } else if self.long_image {
                     self.long_scroll += self.canvas_viewport.map_or(200.0, |r| r.height() * 0.9);
                 } else {
                     self.navigate(1);
                 }
             }
             if ctx.input(|i| i.key_pressed(egui::Key::PageUp)) {
-                if self.long_image {
+                if let Some(pdf) = self.pdf_page() {
+                    self.select_pdf_page(pdf.page.saturating_sub(1));
+                } else if self.long_image {
                     self.long_scroll -= self.canvas_viewport.map_or(200.0, |r| r.height() * 0.9);
                 } else {
                     self.navigate(-1);
@@ -4627,6 +4388,14 @@ impl eframe::App for ImageApp {
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y)) {
                 self.redo_edit(&ctx);
             }
+            if ctx
+                .input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::B))
+            {
+                self.begin_batch(&ctx);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::F6)) {
+                self.toggle_slideshow();
+            }
             if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
                 self.reload_current();
             }
@@ -4634,21 +4403,16 @@ impl eframe::App for ImageApp {
                 self.toggle_fullscreen(&ctx);
             }
         }
-        if self.ai_view.confirm.is_none()
+        if !self.dialog_open()
             && let Some(path) =
                 ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
         {
             self.open(path);
         }
         self.update_preview(&ctx);
-        let dialog_open = self.path_dialog
-            || self.rename.blocks_document()
-            || self.export_dialog
-            || self.error.is_some()
-            || self.pending_intent.is_some()
-            || self.extract_dialog
-            || self.ai_view.confirm.is_some();
+        let dialog_open = self.dialog_open();
         let now = ctx.input(|i| i.time);
+        self.update_browsing(&ctx, now, dialog_open);
         let viewport_bottom = ctx.viewport_rect().bottom();
         let interacting = ctx.input(|i| {
             i.pointer.delta() != Vec2::ZERO
@@ -4676,74 +4440,7 @@ impl eframe::App for ImageApp {
             ));
         }
         self.window_chrome(ui);
-        let width = ctx.viewport_rect().width();
-        let panel_open = self.info_open || self.editing;
-        let list_visible = self.preferences.list_visible
-            && width >= 640.0
-            && !self.siblings.is_empty()
-            && (!panel_open || width >= 1100.0);
-        if list_visible {
-            egui::Panel::left("image-list")
-                .default_size(240.0)
-                .min_size(200.0)
-                .max_size(300.0)
-                .resizable(true)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(colors.panel)
-                        .inner_margin(egui::Margin::same(12))
-                        .stroke(egui::Stroke::new(1.0, colors.separator)),
-                )
-                .show(ui, |ui| {
-                    if dialog_open {
-                        ui.disable();
-                    }
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    self.image_list(ui);
-                });
-        } else {
-            self.list_viewport_rect = None;
-            self.selected_list_row_rect = None;
-            self.thumbnail_worker.cancel();
-            self.thumbnail_busy = None;
-        }
-        let bottom_drawer = panel_open && width < 800.0;
-        if bottom_drawer {
-            self.bottom_controls(ui);
-        }
-        if panel_open {
-            if width < 800.0 {
-                let chrome_height = if self.fullscreen {
-                    0.0
-                } else {
-                    chrome_ui::HEIGHT
-                };
-                let height =
-                    (ctx.viewport_rect().height() - 132.0 - chrome_height).clamp(120.0, 260.0);
-                egui::Panel::bottom("inspector-drawer")
-                    .exact_size(height)
-                    .show(ui, |ui| {
-                        if dialog_open {
-                            ui.disable();
-                        }
-                        self.inspector_panel(ui);
-                    });
-            } else {
-                egui::Panel::right("inspector")
-                    .default_size(264.0)
-                    .min_size(248.0)
-                    .max_size(320.0)
-                    .show(ui, |ui| {
-                        if dialog_open {
-                            ui.disable();
-                        }
-                        self.inspector_panel(ui);
-                    });
-            }
-        }
-        if !bottom_drawer {
-            self.bottom_controls(ui);
-        }
+        self.viewer_panes(ui, dialog_open);
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -4799,13 +4496,10 @@ impl eframe::App for ImageApp {
             });
         self.more_menu(&ctx);
         if more_was_open && !self.more_open {
-            self.restore_more_focus =
-                !self.path_dialog && !self.export_dialog && self.error.is_none();
+            self.restore_more_focus = !self.dialog_open();
             ctx.request_repaint();
         }
         self.dialogs(&ctx);
-        self.unsaved_dialog(&ctx);
-        self.rename_dialog(&ctx);
         self.window_edges(&ctx);
         for tile in self.stickers.show(self.frames) {
             self.retired_texture_reservations
@@ -4849,6 +4543,7 @@ impl eframe::App for ImageApp {
             let sources_ready = sources_ready
                 && (!smoke.jpeg_preview || self.preview_texture.is_some())
                 && !self.directory_scanning
+                && self.levels.pending.is_none()
                 && self.thumbnail_busy.is_none()
                 && (!smoke.alpha_view
                     || self.inspector.alpha_ready()
@@ -4902,20 +4597,7 @@ impl eframe::App for ImageApp {
                 && (smoke.workflow_image.is_none() || smoke.workflow_result.is_some())
             {
                 smoke.requested = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-                if let Some(state) = frame.wgpu_render_state() {
-                    let device = state.device.clone();
-                    let wake = ctx.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                        let result = device.poll(wgpu::PollType::Wait {
-                            submission_index: None,
-                            timeout: Some(std::time::Duration::from_secs(2)),
-                        });
-                        log::info!("smoke one-shot screenshot GPU poll: {result:?}");
-                        wake.request_repaint();
-                    });
-                }
+                capture_viewport(&ctx, frame);
             }
         }
         if self.ai.is_busy() {
@@ -4928,8 +4610,9 @@ impl eframe::App for ImageApp {
         let conditions = light_image_tool::updater::client::ExitConditions {
             unsaved: self.unsaved() && !self.close_approved,
             exporting: self.work.is_some(),
-            modal: self.pending_intent.is_some()
-                || self.rename.blocks_document()
+            modal: self.settings_page.is_some()
+                || self.pending_intent.is_some()
+                || self.document_blocked()
                 || self.export_dialog
                 || self.extract_dialog
                 || self.ai_view.confirm.is_some()
@@ -5191,6 +4874,85 @@ mod tests {
             0
         );
         assert_eq!(std::fs::read(source).unwrap(), original);
+    }
+    #[test]
+    fn narrow_inspector_keeps_its_width_when_a_long_status_or_details_are_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inspection.png");
+        fixture(&path, false);
+        let (mut app, ctx) = app_with(&path);
+        configure(&ctx);
+        app.evidence_attempted = true;
+        app.info_open = true;
+        let size = Vec2::new(360., 640.);
+        for stage in [
+            EvidenceStage::Failed,
+            EvidenceStage::Cancelled,
+            EvidenceStage::Running,
+            EvidenceStage::Complete,
+        ] {
+            app.evidence_stage = stage;
+            for _ in 0..4 {
+                pointer_ui_size(&mut app, &ctx, vec![], size);
+            }
+            let area = app.canvas_viewport.unwrap();
+            assert!(
+                (175.0..=181.0).contains(&area.width()),
+                "{} should leave half the width for the inspector: {area:?}",
+                evidence_stage_label(stage)
+            );
+        }
+        app.ai_view.details_requested = true;
+        for _ in 0..5 {
+            pointer_ui_size(&mut app, &ctx, vec![], size);
+        }
+        assert!(app.canvas_viewport.unwrap().right() <= 181.);
+        app.toggle_edit_panel();
+        for _ in 0..5 {
+            pointer_ui_size(&mut app, &ctx, vec![], size);
+        }
+        assert!(app.canvas_viewport.unwrap().right() <= 181.);
+        app.enable_annotation();
+        for _ in 0..5 {
+            pointer_ui_size(&mut app, &ctx, vec![], size);
+        }
+        assert!(app.canvas_viewport.unwrap().right() <= 181.);
+    }
+
+    #[test]
+    fn edited_pdf_remembers_exact_page_or_reload_until_the_user_decides() {
+        use light_image_tool::pipeline::{InputFormat, PdfPage};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.png");
+        fixture(&path, false);
+        let (mut app, ctx) = app_with(&path);
+        let image = app.loaded.as_mut().unwrap();
+        image.format = InputFormat::Pdf;
+        image.pdf = Some(PdfPage { page: 2, pages: 3 });
+        app.start_edit(EditOp::Rotate90, &ctx);
+        wait(&mut app, &ctx);
+        let edited = app.pixels.clone().unwrap();
+        for page in [0, 2, 4] {
+            app.select_pdf_page(page);
+            assert!(app.pending_intent.is_none());
+        }
+        app.select_pdf_page(3);
+        app.select_pdf_page(1);
+        app.reload_current();
+        assert_eq!(
+            app.pending_intent,
+            Some(PendingIntent::OpenPdfPage(path.clone(), 3, false))
+        );
+        app.resolve_pending_choice(3, &ctx);
+        app.reload_current();
+        assert_eq!(
+            app.pending_intent,
+            Some(PendingIntent::OpenPdfPage(path, 2, true))
+        );
+        app.resolve_pending_choice(3, &ctx);
+        assert!(app.pending_intent.is_none() && !app.loading && app.unsaved());
+        assert_eq!(app.pdf_page().unwrap().page, 2);
+        assert!(Arc::ptr_eq(&edited, app.pixels.as_ref().unwrap()));
     }
     #[test]
     fn ico_size_switch_preserves_unsaved_guard_and_default_cache_identity() {
@@ -6477,6 +6239,33 @@ mod tests {
         assert_eq!(app.dimensions(), [3, 4]);
     }
     #[test]
+    fn jpeg_preview_follows_quality_for_opaque_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opaque.png");
+        image::RgbaImage::from_fn(128, 96, |x, y| {
+            image::Rgba([(x * 19) as u8, (y * 97) as u8, (x * y) as u8, 255])
+        })
+        .save(&path)
+        .unwrap();
+        let (mut app, ctx) = app_with(&path);
+        app.format = ExportFormat::Jpeg;
+        app.current_has_alpha = false;
+        app.quality = 12;
+        app.begin_export();
+        app.update_preview(&ctx);
+        wait(&mut app, &ctx);
+        let first = app
+            .preview_texture
+            .as_ref()
+            .expect("opaque JPEG preview")
+            .id();
+        app.quality = 95;
+        app.update_preview(&ctx);
+        wait(&mut app, &ctx);
+        assert_ne!(app.preview_texture.as_ref().unwrap().id(), first);
+        assert!(app.error.is_none(), "{:?}", app.error);
+    }
+    #[test]
     fn jpeg_preview_does_not_rebuild_canvas_and_uses_current_matte() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("A.png");
@@ -6492,7 +6281,7 @@ mod tests {
         wait(&mut app, &ctx);
         app.update_preview(&ctx);
         wait(&mut app, &ctx);
-        assert_eq!(app.preview_matte, Some([10, 20, 30]));
+        assert_eq!(app.preview_key.unwrap().matte, [10, 20, 30]);
         assert!(app.preview_texture.is_some());
         assert_eq!(
             ids,
@@ -7050,6 +6839,139 @@ mod tests {
         assert_eq!(app.loaded.as_ref().unwrap().path, b);
     }
     #[test]
+    fn dialog_geometry_keeps_actions_on_screen_across_ui_scales() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("示例图.png");
+        fixture(&path, false);
+        let (mut app, ctx) = app_with(&path);
+        configure(&ctx);
+        let mut problems = Vec::new();
+        let mut check = |app: &mut ImageApp, id: &str| {
+            for (width, height) in [
+                (1180., 780.),
+                (944., 624.),
+                (590., 390.),
+                (400., 275.),
+                (360., 320.),
+                (288., 256.),
+            ] {
+                let size = Vec2::new(width, height);
+                let key = egui::Id::new(id).with("bounds");
+                ctx.data_mut(|d| d.remove::<Rect>(key));
+                for _ in 0..3 {
+                    pointer_ui_size(app, &ctx, vec![], size);
+                }
+                let rect = ctx
+                    .data(|d| d.get_temp::<Rect>(key))
+                    .unwrap_or_else(|| panic!("missing dialog {id}"));
+                if !Rect::from_min_size(Pos2::ZERO, size)
+                    .expand(1.)
+                    .contains_rect(rect)
+                {
+                    problems.push(format!("{id} at {size:?} overflowed: {rect:?}"));
+                }
+            }
+        };
+        app.path_dialog = true;
+        check(&mut app, "open-local");
+        app.path_dialog = false;
+        app.begin_rename();
+        check(&mut app, "rename-current-image");
+        app.rename.cancel_dialog();
+        app.error = Some("无法打开这个文件。".repeat(70));
+        check(&mut app, "image-error");
+        app.error = None;
+        app.extract_dialog = true;
+        check(&mut app, "extract-frame");
+        app.extract_dialog = false;
+        app.ai_view.confirm = Some(ai_ui::ClearRecords::Manual);
+        check(&mut app, "ai-clear-confirmation");
+        app.ai_view.confirm = None;
+        app.pending_intent = Some(PendingIntent::Close);
+        check(&mut app, "unsaved-image");
+        app.pending_intent = None;
+        app.settings_page = Some(settings_ui::Page::Appearance);
+        check(&mut app, "viewer-settings");
+        app.settings_page = None;
+        app.begin_batch(&ctx);
+        check(&mut app, "batch-images");
+        app.batch = None;
+        app.format = ExportFormat::Jpeg;
+        app.current_has_alpha = true;
+        app.begin_export();
+        check(&mut app, "export-image");
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+    #[test]
+    fn close_request_and_error_do_not_stack_on_the_export_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("原图.png");
+        fixture(&path, false);
+        let (mut app, ctx) = app_with(&path);
+        app.edited = true;
+        app.begin_export();
+        let draft = dir.path().join("保留这份草稿.png");
+        app.export_draft.reset(&draft.to_string_lossy());
+        app.request_intent(PendingIntent::Close, &ctx);
+        app.error = Some("暂时无法读取文件".into());
+        let mut check = |key, expected| {
+            let dialogs = ["image-error", "unsaved-image", "export-image"];
+            let bounds = |id: &str| egui::Id::new(id).with("bounds");
+            for id in dialogs {
+                ctx.data_mut(|data| data.remove::<Rect>(bounds(id)));
+            }
+            raw_ui(&mut app, &ctx, key, egui::Modifiers::NONE);
+            let shown = dialogs
+                .into_iter()
+                .filter(|id| ctx.data(|data| data.get_temp::<Rect>(bounds(id)).is_some()))
+                .collect::<Vec<_>>();
+            assert_eq!(shown, [expected]);
+        };
+        check(None, "image-error");
+        check(Some(egui::Key::Escape), "unsaved-image");
+        check(Some(egui::Key::Escape), "export-image");
+        assert!(app.pending_intent.is_none() && app.unsaved());
+        assert_eq!(PathBuf::from(&app.export_name), draft);
+        app.request_intent(PendingIntent::Close, &ctx);
+        app.resolve_pending_choice(1, &ctx);
+        raw_ui(&mut app, &ctx, None, egui::Modifiers::NONE);
+        assert!(app.pending_export && app.export_dialog);
+        assert_eq!(PathBuf::from(&app.export_name), draft);
+    }
+
+    #[test]
+    fn isolated_smoke_filters_desktop_events_before_automated_input() {
+        #[derive(Debug)]
+        struct SampleDrop(PathBuf);
+        impl egui::DroppedFile for SampleDrop {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn bytes(&self) -> std::result::Result<Vec<u8>, String> {
+                panic!("desktop drop must not be read")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("image.png");
+        fixture(&file, false);
+        let (mut app, ctx) = app_with(&file);
+        let mut input = egui::RawInput {
+            focused: false,
+            events: vec![egui::Event::Copy, egui::Event::Paste("sample".into())],
+            dropped_files: vec![Arc::new(SampleDrop(file))],
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+        assert_eq!(input.events.len(), 2);
+        assert!(!input.focused);
+        let mut smoke = Smoke::new(dir.path().to_path_buf(), 1., false);
+        smoke.isolated_input = true;
+        app.smoke = Some(smoke);
+        eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+        assert!(input.events.is_empty() && input.dropped_files.is_empty());
+        assert!(input.focused);
+    }
+    #[test]
     fn raw_escape_closes_top_modal_before_editing_and_fullscreen() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("A.png");
@@ -7087,6 +7009,49 @@ mod tests {
             egui::Modifiers::NONE,
         );
         assert!(!app.fullscreen);
+    }
+    #[test]
+    fn idle_export_fields_elide_without_editing_the_file_or_directory() {
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        for (name, source) in [
+            (
+                "export-name-input",
+                "非常长的文件名会在窄窗口被省略但不会被写入省略号",
+            ),
+            (
+                "export-path-input",
+                r"F:\工作\旅行照片\二〇二六年\未整理文件\山谷",
+            ),
+        ] {
+            let mut value = source.to_owned();
+            for editing in [false, true] {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    if editing {
+                        ui.memory_mut(|m| m.request_focus(egui::Id::new(name)));
+                    }
+                    accessible_path_input(ui, &mut value, name, 148.);
+                });
+                output.textures_delta.clear();
+                let galley = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) => Some(&t.galley),
+                        _ => None,
+                    })
+                    .expect("visible field");
+                if editing {
+                    assert_eq!(galley.text(), source);
+                    assert!(!galley.elided);
+                } else if name == "export-path-input" {
+                    assert!(galley.text().starts_with(r"F:\…\") && galley.text().ends_with("山谷"));
+                } else {
+                    assert!(galley.elided);
+                }
+                assert_eq!(value, source);
+            }
+        }
     }
     #[test]
     fn accessible_path_set_value_is_scoped_bounded_and_ignores_closed_modal() {
@@ -7254,7 +7219,7 @@ mod tests {
         let (tx, receiver) = mpsc::sync_channel(1);
         app.preview_task = Some(PreviewTask {
             generation: app.generation,
-            matte: app.matte,
+            key: app.preview_key(),
             cancel: cancel.clone(),
             receiver,
             thread: None,
@@ -7266,7 +7231,7 @@ mod tests {
             .unwrap();
         cancel.cancel();
         app.poll_preview(&ctx);
-        assert!(app.preview_texture.is_none() && app.preview_matte.is_none());
+        assert!(app.preview_texture.is_none() && app.preview_key.is_none());
     }
     #[test]
     fn loading_feedback_waits_for_threshold_and_resets_for_latest_request() {
@@ -7669,7 +7634,7 @@ mod tests {
         let (_tx, receiver) = mpsc::sync_channel(1);
         app.preview_task = Some(PreviewTask {
             generation: app.generation,
-            matte: [255; 3],
+            key: app.preview_key(),
             cancel: preview.clone(),
             receiver,
             thread: None,
@@ -7884,7 +7849,7 @@ mod tests {
         });
         app.preview_task = Some(PreviewTask {
             generation: 0,
-            matte: [255; 3],
+            key: app.preview_key(),
             cancel: Cancellation::default(),
             receiver,
             thread: Some(thread),
@@ -8068,6 +8033,149 @@ mod tests {
         assert!(app.long_image && !app.fit_width && app.zoom == 1.0);
         app.fit_window();
         assert!(!app.long_image && app.fit);
+    }
+    #[test]
+    fn compact_list_preserves_the_selected_row_after_a_dpi_layout_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("last.png");
+        fixture(&source, false);
+        let (mut app, ctx) = app_with(&source);
+        configure(&ctx);
+        app.siblings = (0..10)
+            .map(|i| directory.path().join(format!("{i}.png")))
+            .chain(std::iter::once(source.clone()))
+            .collect();
+        app.position = 10;
+        app.requested_path = Some(source);
+        app.preferences.list_visible = true;
+        app.locate_current = true;
+        for size in [
+            Vec2::new(800., 550.),
+            Vec2::new(533., 367.),
+            Vec2::new(400., 275.),
+        ] {
+            for _ in 0..3 {
+                pointer_ui_size(&mut app, &ctx, vec![], size);
+            }
+            let viewport = app.list_viewport_rect.unwrap();
+            let row = app
+                .selected_list_row_rect
+                .expect("selected row must remain visible");
+            assert!(
+                viewport.expand(1.).contains_rect(row),
+                "{size:?} {viewport:?} {row:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pointer_annotation_preserves_view_history_and_exports_only_the_marked_copy() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("sample.png");
+        image::RgbaImage::from_pixel(480, 320, image::Rgba([8, 12, 16, 255]))
+            .save(&source)
+            .unwrap();
+        let original = std::fs::read(&source).unwrap();
+        let (mut app, ctx) = app_with(&source);
+        configure(&ctx);
+        let pixels = app.pixels.clone().unwrap();
+        app.upload_pixels(&pixels, &ctx, &Cancellation::default())
+            .unwrap();
+        app.toggle_edit_panel();
+        app.zoom_preset(1.25);
+        app.enable_annotation();
+        for _ in 0..2 {
+            pointer_ui(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            (app.zoom - 1.25).abs() < 0.01,
+            "activating marks changed zoom"
+        );
+        let rect = app.canvas_image_rect.unwrap();
+        let start = rect.center() - Vec2::new(100., 60.);
+        let end = rect.center() + Vec2::new(100., 60.);
+        drag(&mut app, &ctx, start, end, egui::PointerButton::Primary);
+        wait(&mut app, &ctx);
+        assert!(
+            app.edited && app.unsaved() && app.undo.len() == 1,
+            "{:?}",
+            app.error
+        );
+        assert!((app.zoom - 1.25).abs() < 0.01);
+        let marked = app.pixels.clone().unwrap();
+        assert_ne!(marked.as_raw(), pixels.as_raw());
+        app.undo_edit(&ctx);
+        wait(&mut app, &ctx);
+        assert_eq!(app.pixels.as_ref().unwrap().as_raw(), pixels.as_raw());
+        app.redo_edit(&ctx);
+        wait(&mut app, &ctx);
+        assert_eq!(app.pixels.as_ref().unwrap().as_raw(), marked.as_raw());
+        app.begin_export();
+        let copy = directory.path().join("marked.png");
+        app.export_name = copy.to_string_lossy().into_owned();
+        app.start_export(&ctx);
+        wait(&mut app, &ctx);
+        assert_eq!(
+            image::open(copy).unwrap().to_rgba8().as_raw(),
+            marked.as_raw()
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+    }
+
+    #[test]
+    fn compact_layout_keeps_list_reachable_and_a_useful_editor_canvas() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("compact.png");
+        fixture(&source, false);
+        let (mut app, ctx) = app_with(&source);
+        configure(&ctx);
+        app.siblings = vec![source];
+        app.preferences.list_visible = true;
+        for size in [Vec2::new(533.0, 367.0), Vec2::new(400.0, 320.0)] {
+            app.editing = false;
+            pointer_ui_size(&mut app, &ctx, vec![], size);
+            assert!(
+                app.list_viewport_rect.is_some(),
+                "list unavailable at {size:?}"
+            );
+            let list = app.list_viewport_rect.unwrap();
+            assert!(
+                list.height() > 64.0 && list.right() <= size.x - 144.0,
+                "{list:?}"
+            );
+            app.editing = true;
+            app.crop_selecting = true;
+            pointer_ui_size(&mut app, &ctx, vec![], size);
+            assert!(app.list_viewport_rect.is_none() && app.preferences.list_visible);
+            let area = app.canvas_viewport.unwrap();
+            assert!(
+                area.height() >= 185. && area.width() >= size.x * 0.43,
+                "{area:?}"
+            );
+            let toolbar = app.toolbar_layout.as_ref().unwrap();
+            assert!(app.crop_apply_rect.unwrap().bottom() < toolbar.island.top());
+            assert!((toolbar.island.center().x - size.x / 2.).abs() < 1.0);
+        }
+    }
+    #[test]
+    fn viewer_panel_shortcuts_respect_modifiers_dialogs_and_editor_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("quick.png");
+        fixture(&source, false);
+        let (mut app, ctx) = app_with(&source);
+        configure(&ctx);
+        raw_ui(&mut app, &ctx, Some(egui::Key::E), egui::Modifiers::CTRL);
+        assert!(!app.editing);
+        raw_ui(&mut app, &ctx, Some(egui::Key::E), egui::Modifiers::NONE);
+        assert!(app.editing && !app.info_open);
+        app.crop_selecting = true;
+        raw_ui(&mut app, &ctx, Some(egui::Key::I), egui::Modifiers::NONE);
+        assert!(app.info_open && !app.editing && !app.crop_selecting);
+        raw_ui(&mut app, &ctx, Some(egui::Key::I), egui::Modifiers::NONE);
+        assert!(!app.info_open && !app.editing);
+        app.begin_export();
+        raw_ui(&mut app, &ctx, Some(egui::Key::E), egui::Modifiers::NONE);
+        assert!(app.export_dialog && !app.editing);
     }
     #[test]
     fn narrow_drawer_keeps_toolbar_and_restores_user_list_preference() {
