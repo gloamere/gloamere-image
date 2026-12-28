@@ -76,6 +76,10 @@ pub enum Icon {
     Settings,
     Rename,
     Theme,
+    ReadText,
+    Region,
+    Qr,
+    Fold,
 }
 impl Icon {
     pub const ALL: [Self; BUTTON_COUNT] = [
@@ -131,6 +135,10 @@ impl Icon {
             Self::Settings => "设置",
             Self::Rename => "重命名 · F2",
             Self::Theme => "外观",
+            Self::ReadText => "提取文字 · Shift+C",
+            Self::Region => "框选区域 · Shift+X",
+            Self::Qr => "二维码与条码 · Shift+D",
+            Self::Fold => "收起侧栏",
         }
     }
 }
@@ -659,6 +667,51 @@ pub(crate) fn paint_icon(painter: &egui::Painter, center: Pos2, icon: Icon, colo
         ));
     };
     match icon {
+        Icon::ReadText | Icon::Region => {
+            for a in [-1., 1.] {
+                for b in [-1., 1.] {
+                    line(&[
+                        (4. * a, 8. * b),
+                        (7. * a, 8. * b),
+                        (8. * a, 7. * b),
+                        (8. * a, 4. * b),
+                    ]);
+                }
+            }
+            if icon == Icon::ReadText {
+                line(&[(-3.8, -2.), (-3.8, -4.), (3.8, -4.), (3.8, -2.)]);
+                line(&[(0., -4.), (0., 4.)]);
+                line(&[(-2., 4.), (2., 4.)]);
+            } else {
+                line(&[(-4., 0.), (4., 0.)]);
+                line(&[(0., -4.), (0., 4.)]);
+            }
+        }
+        Icon::Qr => {
+            for (x, y) in [(-5., -5.), (5., -5.), (-5., 5.)] {
+                painter.rect_stroke(
+                    Rect::from_center_size(p(x, y), Vec2::splat(6.)),
+                    1.,
+                    stroke,
+                    egui::StrokeKind::Middle,
+                );
+                painter.circle_filled(p(x, y), 1., color);
+            }
+            line(&[(2., 5.), (2., 2.), (5., 2.)]);
+            line(&[(5., 5.), (8., 5.), (8., 8.)]);
+            line(&[(2., 8.), (5., 8.)]);
+            painter.circle_filled(p(8., 2.), 1., color);
+        }
+        Icon::Fold => {
+            painter.rect_stroke(
+                Rect::from_center_size(center, Vec2::new(17., 15.)),
+                2.,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            line(&[(3., -7.), (3., 7.)]);
+            line(&[(-4., -3.), (-1., 0.), (-4., 3.)]);
+        }
         Icon::Theme => {
             painter.circle_stroke(center, 3.6, stroke);
             for i in 0..8 {

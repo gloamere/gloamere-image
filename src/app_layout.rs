@@ -3,11 +3,12 @@ use super::*;
 
 impl ImageApp {
     pub(super) fn list_selected(&self, width: f32) -> bool {
-        self.preferences.list_visible && (width >= 1100.0 || !(self.editing || self.info_open))
+        self.preferences.list_visible
+            && (width >= 1100.0 || !(self.editing || self.info_open || self.reader.panel_open()))
     }
 
     pub(super) fn toggle_visible_list(&mut self, width: f32) {
-        if width < 1100.0 && (self.editing || self.info_open) {
+        if width < 1100.0 && (self.editing || self.info_open || self.reader.panel_open()) {
             self.close_inspector();
             if self.preferences.list_visible {
                 self.locate_current = true;
@@ -18,6 +19,7 @@ impl ImageApp {
     }
 
     pub(super) fn close_inspector(&mut self) {
+        self.reader.close();
         self.editing = false;
         self.info_open = false;
         self.crop_selecting = false;
@@ -86,7 +88,9 @@ impl ImageApp {
             self.thumbnail_worker.cancel();
             self.thumbnail_busy = None;
         }
-        if self.info_open || self.editing {
+        if self.reader.panel_open() {
+            self.reader.side(ui, disabled);
+        } else if self.info_open || self.editing {
             // A bottom sheet can leave less than a thumbnail of the canvas at high DPI.
             let panel = if compact {
                 egui::Panel::right("inspector-compact")
@@ -178,6 +182,7 @@ impl ImageApp {
                 }
             }
         });
+        let read = slot(52.);
         let edit = self.browse.options.quick_edit.then(|| slot(52.)).flatten();
         let info = slot(52.);
         let compare = self
@@ -186,6 +191,25 @@ impl ImageApp {
             .quick_compare
             .then(|| slot(52.))
             .flatten();
+        if let Some(rect) = read
+            && viewer_ui::edge_action(
+                ui,
+                rect,
+                "quick_read",
+                "识别",
+                !modal && ready,
+                self.reader.active(),
+                false,
+            )
+            .on_hover_text("提取文字 · Shift+C\n框选复制 · Shift+X\n二维码与条码 · Shift+D")
+            .clicked()
+        {
+            if self.reader.active() {
+                self.reader.close();
+            } else {
+                self.begin_reading(recognition_ui::Action::Text, ui.ctx());
+            }
+        }
         if let Some(rect) = compare {
             let active = self.comparison.active();
             let can_compare = ready && self.playback.is_none() && !self.canvas_unavailable;

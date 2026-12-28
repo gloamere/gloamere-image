@@ -16,6 +16,7 @@ pub mod pixel_cache;
 pub mod provenance;
 pub mod pyramid;
 pub mod raw_preview;
+pub mod recognition;
 pub mod resample;
 pub mod settings;
 pub mod thumbnail;

@@ -25,6 +25,7 @@ pub enum Command {
     Key(String),
     Type(String),
     MoveTo(f32, f32),
+    Pointer { x: f32, y: f32, pressed: bool },
     MenuPath(Vec<usize>),
     State(String),
     Screenshot(String),
@@ -109,12 +110,18 @@ pub fn parse(line: &str) -> Result<Command, ParseError> {
             expect_none(&args)?;
             Ok(Command::MenuPath(parse_path(&path)?))
         }
-        "click_at" | "move" => {
+        "click_at" | "move" | "press" | "release" => {
             let x = number(&mut args, "x")?;
             let y = number(&mut args, "y")?;
             expect_none(&args)?;
             Ok(if verb == "click_at" {
                 Command::ClickAt(x, y)
+            } else if matches!(verb, "press" | "release") {
+                Command::Pointer {
+                    x,
+                    y,
+                    pressed: verb == "press",
+                }
             } else {
                 Command::MoveTo(x, y)
             })

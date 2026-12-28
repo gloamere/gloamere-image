@@ -65,6 +65,7 @@ class PackagingFixture(unittest.TestCase):
             self.addCleanup(patch.stop)
         self.codecs = self.root / "codec-distribution"
         PackagingFixture.make_codec_fixture(self)
+        PackagingFixture.make_recognition_fixture(self)
         codec_records, copies = build.codec_inventory(self.codecs, self.project)
         for original, relative in copies:
             destination = self.licenses / relative
@@ -76,6 +77,25 @@ class PackagingFixture(unittest.TestCase):
 
     def write_inventory(self):
         (self.licenses / "inventory.json").write_text(json.dumps(self.inventory), "utf-8")
+
+    def make_recognition_fixture(self):
+        source = self.project / "src/recognition"
+        source.mkdir(parents=True)
+        (source / "NOTICE.md").write_text("Recognition fixture", "utf-8")
+        root = self.release / "third-party-notices/recognition"
+        (root / "runtime").mkdir(parents=True)
+        (root / "NOTICE.md").write_bytes((source / "NOTICE.md").read_bytes())
+        (root / "LICENSE-APACHE").write_bytes((self.project / "LICENSE-APACHE").read_bytes())
+        lock = {"schema": 1, "files": {}, "notices": {}}
+        for name in ("det.onnx", "rec.onnx", "onnxruntime.dll", "onnxruntime_providers_shared.dll"):
+            file = root / "runtime" / name
+            file.write_bytes(b"synthetic recognition " + name.encode())
+            lock["files"][name] = build.sha256(file)
+        for name in ("LICENSE", "ThirdPartyNotices.txt"):
+            file = root / name
+            file.write_text("fixture", "utf-8")
+            lock["notices"][name] = build.sha256(file)
+        (source / "runtime-lock.json").write_text(json.dumps(lock), "utf-8")
 
     def make_codec_fixture(self):
         pins, materials, packages = {}, {}, []
@@ -147,6 +167,18 @@ class PackagingFixture(unittest.TestCase):
             self.assertEqual(list(entry), ["path", "size_bytes", "sha256"])
         bundled = json.loads((self.payload / "third-party-notices/inventory.json").read_text())
         self.assertIn("payload_path", bundled["packages"][0]["bundled_notices"][0])
+
+    def test_ocr_models_and_runtime_are_pinned_separately_from_the_manifest(self):
+        self.make_payload()
+        manifest = self.read_manifest()
+        path = "third-party-notices/recognition/runtime/rec.onnx"
+        record = next(item for item in manifest["files"] if item["path"] == path)
+        model = self.payload / path
+        model.write_bytes(b"other")
+        record.update(size_bytes=model.stat().st_size, sha256=build.sha256(model))
+        self.write_manifest(manifest)
+        with self.assertRaisesRegex(ValueError, "recognition component hash mismatch"):
+            build.validate_payload(self.payload)
 
     def test_hash_and_size_tampering_fail(self):
         self.make_payload()

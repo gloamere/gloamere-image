@@ -37,6 +37,8 @@ mod pdf_ui;
 #[cfg(windows)]
 #[path = "app_probe.rs"]
 pub(crate) mod probe_ui;
+#[path = "app_recognition.rs"]
+mod recognition_ui;
 #[path = "app_file_rename.rs"]
 mod rename_fs;
 #[path = "app_rename.rs"]
@@ -367,6 +369,7 @@ pub struct Smoke {
     pub show_context_menu: bool,
     pub show_rename: bool,
     pub sticker_zoom_smoke: bool,
+    pub sticker_read_smoke: bool,
     context_menu_started: Option<Instant>,
     feature_stage: u8,
     pub destroy_device: bool,
@@ -419,6 +422,7 @@ impl Smoke {
             show_context_menu: false,
             show_rename: false,
             sticker_zoom_smoke: false,
+            sticker_read_smoke: false,
             context_menu_started: None,
             feature_stage: 0,
             destroy_device: false,
@@ -481,6 +485,8 @@ pub struct ImageApp {
     undo: Vec<Arc<light_image_tool::memory::Pixels>>,
     redo: Vec<Arc<light_image_tool::memory::Pixels>>,
     inspector: inspector_ui::Inspector,
+    reader: recognition_ui::Reader,
+    read_startup: bool,
     comparison: comparison_ui::Comparison,
     reference_on_top: bool,
     stickers: stickers_ui::Stickers,
@@ -753,6 +759,7 @@ impl ImageApp {
         self.directory_worker.shutdown();
         self.thumbnail_worker.shutdown();
         self.ai.shutdown();
+        self.reader.close();
         self.inspector.shutdown();
         self.comparison.clear();
         self.stickers.shutdown();
@@ -800,6 +807,8 @@ impl ImageApp {
             undo: Vec::new(),
             redo: Vec::new(),
             inspector: inspector_ui::Inspector::default(),
+            reader: recognition_ui::Reader::default(),
+            read_startup: false,
             comparison: comparison_ui::Comparison::default(),
             reference_on_top: false,
             stickers: stickers_ui::Stickers::new(ctx.clone()),
@@ -1993,9 +2002,12 @@ impl ImageApp {
         if !self.ensure_full_resolution(ctx) {
             return;
         }
+        let Some(pixels) = self.pixels.clone() else {
+            return;
+        };
         self.status = match self.stickers.push(
             self.document_name(),
-            self.dimensions(),
+            pixels,
             self.tiles.clone(),
             self.preferences.background,
         ) {
@@ -2371,6 +2383,7 @@ impl ImageApp {
         }
     }
     fn toggle_playback(&mut self) {
+        self.reader.close();
         if let Some(playback) = &mut self.playback {
             if playback.ended || playback.requires_restart {
                 self.restart_animation();
@@ -2385,6 +2398,7 @@ impl ImageApp {
         }
     }
     fn step_animation(&mut self) {
+        self.reader.close();
         if let Some(playback) = &mut self.playback {
             if playback.ended || playback.requires_restart {
                 return;
@@ -2395,6 +2409,7 @@ impl ImageApp {
         }
     }
     fn restart_animation(&mut self) {
+        self.reader.close();
         let Some(playback) = &mut self.playback else {
             return;
         };
@@ -3342,6 +3357,9 @@ impl ImageApp {
         }
         if canvas_input
             && response.dragged()
+            && (!self.reader.active()
+                || ui.input(|i| i.modifiers.alt)
+                || response.dragged_by(egui::PointerButton::Secondary))
             && ((!self.crop_selecting && !self.marks.enabled)
                 || response.dragged_by(egui::PointerButton::Secondary))
         {
@@ -3354,7 +3372,7 @@ impl ImageApp {
             }
             self.fit = false;
         }
-        if canvas_input && response.hovered() && !self.browse_wheel(ui) {
+        if canvas_input && response.hovered() && (self.reader.active() || !self.browse_wheel(ui)) {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y + i.zoom_delta().ln() * 500.0);
             if scroll.abs() > 0.01 {
                 if self.long_image && !ui.input(|i| i.modifiers.ctrl) {
@@ -3384,6 +3402,7 @@ impl ImageApp {
             && !self.crop_selecting
             && !self.marks.enabled
             && !self.inspector.is_enabled()
+            && !self.reader.active()
         {
             self.fit_window();
         }
@@ -3447,6 +3466,10 @@ impl ImageApp {
             }
         }
         self.paint_annotation(ui, &response, rect, canvas_input);
+        if self.reader.active() {
+            self.reader
+                .overlay(ui, &response, rect, area, canvas_input, false);
+        }
         if let Some(pixels) = &self.pixels {
             self.inspector.overlay(
                 ui,
@@ -3458,10 +3481,11 @@ impl ImageApp {
                     && !self.loading
                     && !self.crop_selecting
                     && !self.marks.enabled
+                    && !self.reader.active()
                     && self.work.is_none(),
             );
         }
-        if self.long_image {
+        if self.long_image && !self.reader.active() {
             let label = if self.fit_width {
                 "长图 · 适应宽度"
             } else {
@@ -3972,6 +3996,7 @@ impl eframe::App for ImageApp {
             self.stickers.handle_smoke_screenshots(&screenshots);
         }
         self.poll(ctx);
+        self.update_reader(ctx);
         self.prepare_feature_smoke(ctx);
         if self.loading
             || self.rename.is_busy()
@@ -4239,6 +4264,8 @@ impl eframe::App for ImageApp {
                 self.close_export();
                 self.pending_intent = None;
                 self.pending_export = false;
+            } else if self.reader.active() {
+                self.reader.escape();
             } else if self.browse.running {
                 self.toggle_slideshow();
             } else if self.marks.enabled {
@@ -4286,6 +4313,10 @@ impl eframe::App for ImageApp {
             && !egui::Popup::is_any_open(&ctx)
             && !self.more_open
         {
+            if let Some(action) = recognition_ui::Action::shortcut(&ctx) {
+                self.begin_reading(action, &ctx);
+            }
+            self.reader.key(&ctx);
             if ctx.input(|i| i.modifiers.is_none()) {
                 if ctx.input(|i| i.key_pressed(egui::Key::I)) {
                     self.toggle_info_panel();
@@ -4312,6 +4343,8 @@ impl eframe::App for ImageApp {
                 });
                 if paste {
                     self.request_intent(PendingIntent::Clipboard, &ctx);
+                } else if copy && self.reader.active() {
+                    self.reader.copy();
                 } else if copy {
                     self.copy_image(&ctx);
                 }
@@ -4449,7 +4482,9 @@ impl eframe::App for ImageApp {
                     self.canvas(ui);
                 }
                 let current_area = self.canvas_viewport.unwrap_or(area);
-                self.ai_canvas_overlay(ui, current_area);
+                if !self.reader.active() {
+                    self.ai_canvas_overlay(ui, current_area);
+                }
                 self.reference_badge(ui, area);
                 let load_feedback = self.load_feedback(Instant::now());
                 let busy = load_feedback.is_some() || !self.loading && self.work.is_some();

@@ -1,4 +1,4 @@
-# gloamere-image 0.7.0 开发候选
+# gloamere-image 0.8.0 开发候选
 
 Windows 优先的本地看图与轻编辑工具，Rust + egui/eframe + wgpu。当前开发版采用按需 AI 检测，并实现可信更新、稳定入口及持久恢复路径。云端测试不代表 Windows 原生安装或模型准确率验收通过。
 
@@ -25,6 +25,21 @@ Windows 优先的本地看图与轻编辑工具，Rust + egui/eframe + wgpu。�
 当前没有已配置的生产可信根或 IP HTTPS 仓库，因此该源码候选不联网自动更新。用户选择的无 Authenticode 方案仍要求 TUF 发布签名与有效 HTTPS，不能绕过 Windows 保护。测试仓库不代表生产服务已上线。
 
 [更新实现与限制](docs/v07/updater.md)与[实施附录](docs/v07/implementation-addendum.md)说明代码边界；主程序仍仅使用最终原生验收的 Setup EXE 分发，源码 ZIP 不是安装包。源码提交与推送不代表安装包已通过最终原生验收或已正式发布。
+
+## 图片识别与局部复制
+
+在底栏点“识别”，或在图片和独立贴图上点右键。普通浏览时 Ctrl+C 保持复制完整图片的行为。
+
+| 操作 | 入口与快捷键 |
+| --- | --- |
+| 中英文离线识别 | Shift+C 提取当前图像中的文字，支持剪贴板图片、PDF 当前页和动画当前帧。动画自动暂停 |
+| 在图上选字 | 拖动跨字或跨行选择，双击选中文字块，用浮动工具栏或 Ctrl+C 复制。Ctrl+A 全选，Alt 拖动移图 |
+| 选区识别 | Shift+X 拖出矩形，点“提取文字”或“识码”。可拖角点调整，点“全图”恢复整图识别 |
+| 复制图片局部 | 框选后点“复制图片”或按 Ctrl+C，按当前源像素尺寸复制，保留透明度和原图 |
+| 二维码与一维条码 | Shift+D 查找并定位可读内容，逐项复制。链接不会自动打开 |
+| 整理与导出 | 可在侧栏校正文字，保留换行、去除换行或智能分段，切换中英文标点，导出 TXT 或 Markdown |
+
+收起侧栏仍可选字。Esc 逐层取消选区、退出识别。小窗口的排版选项在“…”中。识别仅在本机按需进行，关闭识别或切换图片将清空临时结果。详见[使用与验收说明](docs/v08/recognition.md)。
 
 ## 查看与阅读
 
@@ -114,7 +129,7 @@ settings.json 仍为 schema 1；未知/损坏/未来版本文件保留且拒绝�
 
 凭据存在、签名、资产绑定、信任及离线缺失分别陈述。签名有效不等于画面真实，无凭据不代表非 AI；编辑/复制/提取的像素不继承原有效签名。
 
-第三阶段已接入 AVIF、HEIC/HEIF 静态 SDR 查看，固定版本解码器随安装包分发，并由有界子进程运行；动画序列及 PQ/HLG HDR 明确拒绝。DNG/NEF/ARW/CR2 支持读取容器明确登记的内嵌 JPEG 预览，界面区分原片与预览尺寸，导出明确为预览副本；无兼容预览时提示不支持，不进行完整 RAW 冲印。详细范围见 [图片格式兼容](docs/format-support.md)。像素 AI 检测仍仅接受符合既有条件的静态 8 位不透明 JPEG/PNG，不因新增查看格式而自动扩大输入范围。本版不包含完整 RAW 解码、CR3/RAF/SVG/压缩包、OCR、云端 AI、批量套用标注或裁剪、自动图像对齐/差异计算、动画编码、TIFF 编码或 macOS 正式分发。
+第三阶段已接入 AVIF、HEIC/HEIF 静态 SDR 查看，固定版本解码器随安装包分发，并由有界子进程运行；动画序列及 PQ/HLG HDR 明确拒绝。DNG/NEF/ARW/CR2 支持读取容器明确登记的内嵌 JPEG 预览，界面区分原片与预览尺寸，导出明确为预览副本；无兼容预览时提示不支持，不进行完整 RAW 冲印。详细范围见 [图片格式兼容](docs/format-support.md)。像素 AI 检测仍仅接受符合既有条件的静态 8 位不透明 JPEG/PNG，不因新增查看格式而自动扩大输入范围。本版不包含完整 RAW 解码、CR3/RAF/SVG/压缩包、云端 AI、批量套用标注或裁剪、自动图像对齐/差异计算、动画编码、TIFF 编码或 macOS 正式分发。
 
 生产更新地址预留为 `https://image.gloamere.cn`。当前客户端尚未嵌入正式公开信任根，自动更新保持关闭；服务器仅部署独立回环文件服务。DNS、备案、公开 TLS、用户本地签名密钥与正式发布分别验收，见 [更新站点部署](docs/update-site-deployment.md) 和 [离线签名工具](tools/release-key-provisioner/README.md)。
 
@@ -122,9 +137,9 @@ settings.json 仍为 schema 1；未知/损坏/未来版本文件保留且拒绝�
 
 沿用官方 Rust stable（MSRV 1.96）、Visual Studio C++ Build Tools、Windows SDK 和官方 Inno Setup 6.7.3。Windows 图标资源编译必须成功。统一原生入口：
 
-    powershell -NoProfile -File scripts/build-release.ps1 -Compiler "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" -ArtifactRoot "F:\CodexData\gloamere-image\release-task\artifacts" -BuildTarget "F:\CodexData\gloamere-image\shared\build\target" -CodecsRoot "F:\CodexData\gloamere-image\release-task\artifacts\codec-distribution"
+    powershell -NoProfile -File scripts/build-release.ps1 -Compiler "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" -ArtifactRoot "F:\CodexData\gloamere-image\release-task\artifacts" -BuildTarget "F:\CodexData\gloamere-image\shared\build\target" -CodecsRoot "F:\CodexData\gloamere-image\release-task\artifacts\codec-distribution" -RecognitionRoot "F:\CodexData\gloamere-image\release-task\artifacts\recognition"
 
-先按 `src/modern_formats/REBUILD.md` 准备并核验固定解码器及分发材料；缺失、哈希不符或目录经链接逃逸时停止打包。`BuildTarget` 应指向既有共享缓存，运行前依照资源守卫要求核对目标卷并持有重型构建互斥锁。
+先按[离线文字组件说明](docs/v08/recognition.md)准备 RecognitionRoot，并按 `src/modern_formats/REBUILD.md` 准备并核验固定解码器及分发材料；缺失、哈希不符或目录经链接逃逸时停止打包。`BuildTarget` 应指向既有共享缓存，运行前依照资源守卫要求核对目标卷并持有重型构建互斥锁。
 
 质量门禁：fmt、workspace/all-targets 严格 clippy、Debug/Release 配对构建/测试、当前 profile worker 集成、实际 PE 资源检查和安装 payload/manifest 验证。`GLOAMERE_WINDOWS_RESOURCE_CHECK_ONLY=1` 只用于非 Windows debug 目标源码检查，刻意不产生可链接的 Windows EXE，不能作为原生通过。
 

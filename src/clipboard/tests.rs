@@ -443,6 +443,27 @@ fn all_supported_paths_keep_local_single_file_contract() {
 }
 
 #[test]
+fn recognized_text_is_multiline_unicode_beyond_path_limits_without_relaxing_path_reads() {
+    let raw = format!("中文\n🌙\r\n{}\r结尾", "A".repeat(MAX_PATH_UNITS + 1));
+    let selection = SelectionText::new(&raw).unwrap();
+    let words: Vec<u16> = selection
+        .bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit))
+        .collect();
+    assert_eq!(words.last(), Some(&0));
+    assert_eq!(
+        String::from_utf16(&words[..words.len() - 1]).unwrap(),
+        format!("中文\r\n🌙\r\n{}\r\n结尾", "A".repeat(MAX_PATH_UNITS + 1))
+    );
+    assert!(decode_unicode_text(&selection.bytes).is_err());
+    assert!(SelectionText::new("unsafe\0suffix").is_err());
+    assert!(SelectionText::new(&"图".repeat(120_001)).is_err());
+}
+
+#[test]
 fn unicode_text_requires_terminator_valid_pairs_and_bounded_size() {
     let expected = "C:\\图片\\🌙.png";
     assert_eq!(

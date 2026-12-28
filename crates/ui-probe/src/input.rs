@@ -25,6 +25,18 @@ pub fn events(command: &Command, position: Option<Pos2>) -> Result<Vec<Event>, S
         Command::Click(_) | Command::MenuPath(_) => {
             Ok(click(position.ok_or("控件不可见或已禁用")?))
         }
+        Command::Pointer { x, y, pressed } => {
+            let pos = Pos2::new(*x, *y);
+            Ok(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: *pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ])
+        }
         Command::MoveTo(x, y) => Ok(vec![Event::PointerMoved(Pos2::new(*x, *y))]),
         Command::Type(text) => Ok(vec![Event::Text(text.clone())]),
         Command::Wheel { delta, .. } => Ok(vec![
@@ -81,6 +93,16 @@ pub fn events(command: &Command, position: Option<Pos2>) -> Result<Vec<Event>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_drag_spans_frames_without_a_second_click() {
+        for (verb, down) in [("press", true), ("release", false)] {
+            let cmd = crate::parse(&format!("{verb} 72 18")).unwrap();
+            assert!(matches!(events(&cmd,None).unwrap().as_slice(),
+                [Event::PointerMoved(_),Event::PointerButton{pressed,..}] if *pressed==down));
+        }
+        assert!(crate::parse("press NaN 1").is_err());
+    }
 
     #[test]
     fn translated_click_activates_a_real_egui_button() {

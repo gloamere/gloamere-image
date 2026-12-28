@@ -376,15 +376,21 @@ pub(super) fn copy_pixels(pixels: &RgbaImage, cancel: &crate::Cancellation) -> C
 }
 
 pub(super) fn copy_text(text: &str) -> ClipboardResult<()> {
-    let _serial = serial()?;
     let _reservation = crate::memory::reserve(MAX_TEXT_BYTES as u64 * 2).map_err(admission)?;
     let text = codec::encode_text(text)?;
-    let memory = OwnedMemory::from_bytes(&text)?;
+    publish_text(&text, &crate::Cancellation::default())
+}
+pub(super) fn publish_text(bytes: &[u8], cancel: &crate::Cancellation) -> ClipboardResult<()> {
+    cancel.check().map_err(cancellation_error)?;
+    let _serial = serial()?;
+    let memory = OwnedMemory::from_bytes(bytes)?;
     let owner = OwnerWindow::new()?;
     let open = OpenGuard::open(owner.0)?;
-    if unsafe { EmptyClipboard() } == 0 {
-        return Err(write_error("EmptyClipboard"));
-    }
-    memory.transfer(CF_UNICODETEXT as u32, &open)?;
-    open.close(true)
+    publish_copy(cancel, || {
+        if unsafe { EmptyClipboard() } == 0 {
+            return Err(write_error("EmptyClipboard"));
+        }
+        memory.transfer(CF_UNICODETEXT as u32, &open)?;
+        open.close(true)
+    })
 }

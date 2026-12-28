@@ -79,6 +79,42 @@ pub enum ClipboardError {
 }
 pub type ClipboardResult<T> = std::result::Result<T, ClipboardError>;
 
+/// Prepared CF_UNICODETEXT. Recognition output can be longer than a Windows
+/// path, but never increases the limit for reading a path from the clipboard.
+pub struct SelectionText {
+    bytes: Vec<u8>,
+    _reservation: crate::memory::Reservation,
+}
+impl SelectionText {
+    pub const MAX_CHARS: usize = 120_000;
+    pub fn new(text: &str) -> ClipboardResult<Self> {
+        let count = text.chars().take(Self::MAX_CHARS + 1).count();
+        if count > Self::MAX_CHARS {
+            return Err(ClipboardError::TooLarge("识别文字超过长度限制"));
+        }
+        if text.contains('\0') {
+            return Err(ClipboardError::Invalid("文本含有空字符".into()));
+        }
+        let cap = count * 4 + 2;
+        let reservation = crate::memory::reserve((cap * 2) as u64).map_err(admission)?;
+        let mut bytes = Vec::with_capacity(cap);
+        let mut previous_cr = false;
+        for unit in text.encode_utf16() {
+            match unit {
+                10 if previous_cr => {}
+                10 | 13 => bytes.extend_from_slice(&[13, 0, 10, 0]),
+                _ => bytes.extend_from_slice(&unit.to_le_bytes()),
+            }
+            previous_cr = unit == 13;
+        }
+        bytes.extend_from_slice(&[0, 0]);
+        Ok(Self {
+            bytes,
+            _reservation: reservation,
+        })
+    }
+}
+
 /// All instances share a process-wide, nonblocking operation lock on Windows.
 /// A call never waits/retries the OS clipboard lock, steals it, or polls changes.
 #[derive(Default)]
@@ -122,6 +158,22 @@ impl ClipboardAdapter {
         }
     }
 
+    pub fn copy_selection(
+        &mut self,
+        selection: &SelectionText,
+        cancel: &crate::Cancellation,
+    ) -> ClipboardResult<()> {
+        #[cfg(windows)]
+        {
+            windows::publish_text(&selection.bytes, cancel)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (&selection.bytes, cancel);
+            Err(ClipboardError::UnsupportedPlatform)
+        }
+    }
+
     /// Used for the separately named Copy Path action; never reads or executes text.
     pub fn copy_text(&mut self, text: &str) -> ClipboardResult<()> {
         #[cfg(windows)]
@@ -136,7 +188,6 @@ impl ClipboardAdapter {
     }
 }
 
-#[cfg(any(windows, test))]
 fn admission(error: crate::ToolError) -> ClipboardError {
     ClipboardError::Resource(error.to_string())
 }

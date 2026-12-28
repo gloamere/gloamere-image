@@ -23,7 +23,7 @@ def notice_sources(record: dict, licenses: Path) -> list[tuple[Path, str]]:
     result = []
     if record.get("bundled_notices"):
         notices = list(record["bundled_notices"])
-        if record.get("external_codec"):
+        if record.get("external_codec") or record.get("external_recognition"):
             notices.extend(record.get("bundled_runtime", []))
         for notice in notices:
             relative = notice.get("payload_path", notice.get("portable_path"))
@@ -53,7 +53,7 @@ def notice_sources(record: dict, licenses: Path) -> list[tuple[Path, str]]:
 
 def stage_payload(release: Path, licenses: Path, output: Path, commit: str,
                   report: Path, project: Path = PROJECT, provenance: dict | None = None,
-                  artifact_root: Path | None = None) -> dict:
+                  artifact_root: Path | None = None, recognition_root: Path | None = None) -> dict:
     output = packaging.ensure_under_artifact_root(output, project, artifact_root)
     if output.exists():
         raise ValueError("Use a fresh staging directory; no existing files are replaced")
@@ -94,6 +94,11 @@ def stage_payload(release: Path, licenses: Path, output: Path, commit: str,
             bundled.append({"original_published_path": original, "payload_path": destination,
                             "sha256": packaging.sha256(source)})
         record["bundled_notices"] = bundled
+    recognition_root = recognition_root or release / "third-party-notices/recognition"
+    recognition = packaging.recognition_inventory(recognition_root, project)
+    for item in recognition["bundled_notices"] + recognition["bundled_runtime"]:
+        copies.append((recognition_root / item["original_published_path"], item["payload_path"]))
+    inventory["packages"].append(recognition)
     packaging.check_path_collisions([relative for _, relative in copies] + ["third-party-notices/inventory.json", "MANIFEST.json"])
     for source, _ in copies:
         packaging.require_plain_ancestors(source)
@@ -143,10 +148,12 @@ def main(argv=None) -> int:
     parser.add_argument("--commit", required=True)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--provenance", type=Path)
+    parser.add_argument("--recognition-root", type=Path)
     args = parser.parse_args(argv)
     provenance = packaging.load_json(args.provenance) if args.provenance else None
     print(json.dumps(stage_payload(args.release, args.licenses, args.output, args.commit, args.report,
-                                   provenance=provenance, artifact_root=args.artifact_root), ensure_ascii=False, indent=2))
+                                   provenance=provenance, artifact_root=args.artifact_root,
+                                   recognition_root=args.recognition_root), ensure_ascii=False, indent=2))
     return 0
 
 

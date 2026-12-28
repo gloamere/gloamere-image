@@ -3,7 +3,7 @@ name = "light-image-tool"
 # Keep the library/package identity for source compatibility; ship only the branded binary.
 autobins = false
 description = "gloamere-image: bounded local image and animation viewer with safe static-copy editing"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
@@ -47,6 +47,7 @@ sha2 = "0.10.9"
 libloading = "=0.9.0"
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-24"] }
 rusqlite = { version = "=0.37.0", features = ["bundled", "hooks", "limits"] }
+rxing = { version = "=0.9.4", default-features = false, features = ["decoders", "qrcode", "oned", "multi_barcode_readers", "encoding_rs"] }
 flate2 = "1"
 crc32fast = "1"
 kamadak-exif = "0.6"

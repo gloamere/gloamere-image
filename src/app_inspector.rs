@@ -183,6 +183,11 @@ impl Inspector {
             "error": self.error,
         })
     }
+    pub(super) fn stop_sampling(&mut self) {
+        self.enabled = false;
+        self.alpha_requested = false;
+        self.cancel();
+    }
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }

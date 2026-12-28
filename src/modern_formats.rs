@@ -374,6 +374,9 @@ pub(crate) mod windows_job {
     pub struct Job(HANDLE);
     impl Job {
         pub fn assign(child: &Child) -> std::io::Result<Self> {
+            Self::with_limit(child, 512 * 1024 * 1024)
+        }
+        pub fn with_limit(child: &Child, bytes: usize) -> std::io::Result<Self> {
             unsafe {
                 let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
                 if handle.is_null() {
@@ -385,7 +388,7 @@ pub(crate) mod windows_job {
                     | JOB_OBJECT_LIMIT_PROCESS_MEMORY
                     | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
                 limits.BasicLimitInformation.ActiveProcessLimit = 1;
-                limits.ProcessMemoryLimit = 512 * 1024 * 1024;
+                limits.ProcessMemoryLimit = bytes;
                 if SetInformationJobObject(
                     handle,
                     JobObjectExtendedLimitInformation,

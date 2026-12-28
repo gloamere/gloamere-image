@@ -67,7 +67,9 @@ impl ImageApp {
                 ready,
                 ActionButton::new(
                     Icon::Copy,
-                    if self.playback.is_some() {
+                    if self.reader.active() {
+                        "复制完整图像"
+                    } else if self.playback.is_some() {
                         "复制当前帧 · Ctrl+C"
                     } else {
                         "复制图像 · Ctrl+C"
@@ -79,6 +81,9 @@ impl ImageApp {
         {
             ui.close();
             self.copy_image(&ctx);
+        }
+        if self.reader_menu(ui, ready) {
+            ui.close();
         }
         if ui
             .add_enabled(

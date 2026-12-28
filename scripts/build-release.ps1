@@ -2,7 +2,7 @@
 Build the only end-user install/update artifact: gloamere-image Setup EXE.
 Prerequisites are supplied locally: Python 3.11+, locked Rust/MSVC + Windows SDK,
 and official Inno Setup 6.7.3. Nothing is downloaded or installed by this script.
-Example: powershell -NoProfile -File scripts/build-release.ps1 -Compiler 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' -ArtifactRoot 'F:\CodexData\gloamere-image\finish-20261022\artifacts' -BuildTarget 'F:\CodexData\gloamere-image\ui-implementation-20261021\build\target' -CodecsRoot 'F:\CodexData\gloamere-image\finish-20261022\artifacts\codec-distribution'
+Example: powershell -NoProfile -File scripts/build-release.ps1 -Compiler 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' -ArtifactRoot 'F:\CodexData\gloamere-image\finish-20261022\artifacts' -BuildTarget 'F:\CodexData\gloamere-image\ui-implementation-20261021\build\target' -CodecsRoot 'F:\CodexData\gloamere-image\finish-20261022\artifacts\codec-distribution' -RecognitionRoot 'F:\CodexData\gloamere-image\finish-20261022\artifacts\recognition'
 Use the resource-guard build wrapper for this command. For a short smoke only,
 set GLOAMERE_ANIMATION_SOAK_SECONDS=1; the report preserves that reduced scope.
 Output has internal evidence/staging and a release folder containing EXE, SHA256,
@@ -15,6 +15,7 @@ param(
     [string]$BuildTarget,
     [Parameter(Mandatory=$true)][string]$ArtifactRoot,
     [Parameter(Mandatory=$true)][string]$CodecsRoot,
+    [Parameter(Mandatory=$true)][string]$RecognitionRoot,
     [string]$ToolchainRoot,
     [string]$Output,
     [string]$PythonCommand = 'python',
@@ -36,7 +37,7 @@ $targetRoot = [IO.Path]::GetFullPath($BuildTarget)
 $temporaryRoot = Join-Path (Split-Path -Parent $targetRoot) 'tmp'
 if (-not $targetRoot.StartsWith($dataRoot, [StringComparison]::OrdinalIgnoreCase)) { throw 'BuildTarget must remain beneath F:\CodexData\gloamere-image.' }
 if (Test-Path -LiteralPath $outputRoot) { throw 'Use a fresh output directory; previous evidence is never replaced.' }
-foreach ($protectedPath in @($outputRoot, $targetRoot, $temporaryRoot, [IO.Path]::GetFullPath($CodecsRoot))) {
+foreach ($protectedPath in @($outputRoot, $targetRoot, $temporaryRoot, [IO.Path]::GetFullPath($CodecsRoot), [IO.Path]::GetFullPath($RecognitionRoot))) {
     $ancestor = [IO.DirectoryInfo]$protectedPath
     while ($null -ne $ancestor) {
         if ((Test-Path -LiteralPath $ancestor.FullName) -and ((Get-Item -LiteralPath $ancestor.FullName -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -205,7 +206,7 @@ try {
     $validationText += "`nStatic CRT requested for x86_64-pc-windows-msvc. Unsigned test build.`nWindows installation, upgrade, rollback, uninstall and visual QA: NOT RUN by this command.`nInno compile outcome and artifact hash appear in the accompanying installer-build.json.`n"
     [IO.File]::WriteAllText($validation, $validationText, $utf8)
     $payload = Join-Path $internal 'payload'
-    Invoke-Gate 'stage_payload' $python @((Join-Path $PSScriptRoot 'stage-installer-payload.py'), '--release', $binaryRoot, '--licenses', $licenseRoot, '--output', $payload, '--commit', $provenance.source_commit, '--report', $validation, '--provenance', $provenanceFile, '--artifact-root', $artifactAnchor)
+    Invoke-Gate 'stage_payload' $python @((Join-Path $PSScriptRoot 'stage-installer-payload.py'), '--release', $binaryRoot, '--licenses', $licenseRoot, '--output', $payload, '--commit', $provenance.source_commit, '--report', $validation, '--recognition-root', $RecognitionRoot, '--provenance', $provenanceFile, '--artifact-root', $artifactAnchor)
     Invoke-Gate 'validate_payload' $python @((Join-Path $PSScriptRoot 'build-installer.py'), '--payload', $payload, '--validate-only', '--artifact-root', $artifactAnchor)
     Invoke-Gate 'compile_setup' $python @((Join-Path $PSScriptRoot 'build-installer.py'), '--compiler', $compilerPath, '--payload', $payload, '--output', $release, '--artifact-root', $artifactAnchor)
     $report['status'] = 'passed'

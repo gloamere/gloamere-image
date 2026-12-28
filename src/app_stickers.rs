@@ -16,6 +16,7 @@ const WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 struct Snapshot {
     name: String,
     dimensions: [u32; 2],
+    pixels: light_image_tool::recognition::Source,
     tiles: Vec<Tile>,
     background: (settings::Rgb, Option<settings::CheckerColors>),
     canvas: Rect,
@@ -87,6 +88,7 @@ struct MotionCapture {
 #[derive(Default)]
 struct Controls {
     view: View,
+    reader: recognition_ui::Reader,
     draws: u64,
     native: bool,
     pixels_per_point: Option<f32>,
@@ -157,11 +159,11 @@ impl Stickers {
     pub(super) fn push(
         &mut self,
         name: String,
-        dimensions: [u32; 2],
+        pixels: Arc<memory::Pixels>,
         tiles: Vec<Tile>,
         background: CanvasBackground,
     ) -> light_image_tool::Result<()> {
-        let result = self.push_inner(name, dimensions, tiles, background);
+        let result = self.push_inner(name, pixels, tiles, background);
         if self.smoke_directory.is_some()
             && let Err(error) = &result
         {
@@ -173,7 +175,7 @@ impl Stickers {
     fn push_inner(
         &mut self,
         name: String,
-        dimensions: [u32; 2],
+        pixels: Arc<memory::Pixels>,
         tiles: Vec<Tile>,
         background: CanvasBackground,
     ) -> light_image_tool::Result<()> {
@@ -188,9 +190,12 @@ impl Stickers {
                 "最多同时保留 3 张贴图，请关闭一张后重试".into(),
             ));
         }
+        let dimensions: [u32; 2] = pixels.dimensions().into();
         if dimensions.contains(&0) || tiles.is_empty() {
             return Err(ToolError::Invalid("当前图片没有可固定的显示内容".into()));
         }
+        let pixels =
+            light_image_tool::recognition::Source::frozen(&pixels, tiles[0]._display.clone())?;
         let ppp = self.ctx.pixels_per_point();
         let parent = self.ctx.input(|input| input.viewport().outer_rect);
         let canvas = native_work_area(parent, ppp)
@@ -222,6 +227,7 @@ impl Stickers {
                 window_title: format!("贴图 · {name} · {serial}"),
                 name,
                 dimensions,
+                pixels,
                 tiles,
                 background,
                 canvas,
@@ -362,6 +368,18 @@ impl Stickers {
         }
     }
 
+    pub(super) fn read_latest_for_smoke(&self) {
+        if let Some(sticker) = self.stickers.last() {
+            lock(&sticker.controls).reader.start(
+                sticker.snapshot.pixels.clone(),
+                recognition_ui::Action::Text,
+                false,
+                true,
+            );
+            self.ctx.request_repaint_of(sticker.id);
+        }
+    }
+
     pub(super) fn configure_zoom_smoke(&mut self, enabled: bool) {
         self.zoom_smoke = enabled;
         for sticker in &self.stickers {
@@ -457,6 +475,7 @@ impl Stickers {
                         .map(|smoke| smoke.directory.join(format!("sticker-{}.png", sticker.serial))),
                     "error": controls.native_error.as_ref().or_else(|| controls.smoke.as_ref().and_then(|smoke| smoke.error.as_ref())),
                 });
+                window["reader"]=controls.reader.diagnostics();
                 window["zoom_smoke_inputs"] = controls.zoom_smoke_inputs.into();
                 let [count, total_us, max_us] = controls.region.presentation_waits();
                 window["presentation_waits"] = serde_json::json!({"count":count,"total_us":total_us,"max_us":max_us});
@@ -709,12 +728,16 @@ fn draw_sticker(
         close_sticker(&ctx, id, closed, controls);
         return;
     };
-    if ctx.input(|input| input.viewport().close_requested())
-        || ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-    {
+    let mut reader = std::mem::take(&mut lock(controls).reader);
+    let escape = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if ctx.input(|input| input.viewport().close_requested()) || (escape && !reader.active()) {
         close_sticker(&ctx, id, closed, controls);
         return;
     }
+    if escape {
+        reader.escape();
+    }
+    reader.poll(&ctx);
     let area = ui.max_rect();
     let (now, actual, pointer) = ctx.input(|input| {
         (
@@ -781,6 +804,21 @@ fn draw_sticker(
         egui::Sense::click_and_drag(),
     );
     let menu_was_open = response.context_menu_opened();
+    let isolated = lock(controls).smoke.is_some();
+    if !menu_was_open && ctx.input(|input| input.raw.focused) && !ctx.text_edit_focused() {
+        if let Some(action) = recognition_ui::Action::shortcut(&ctx) {
+            reader.start(snapshot.pixels.clone(), action, true, isolated);
+        }
+        reader.key(&ctx);
+        if reader.active()
+            && ctx.input(|i| {
+                i.modifiers.command && i.key_pressed(egui::Key::C)
+                    || i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+            })
+        {
+            reader.copy();
+        }
+    }
     let was_on_top = view.on_top;
     let mut close = false;
     let mut restore = false;
@@ -788,6 +826,23 @@ fn draw_sticker(
         ui.label("冻结快照 · 主窗口可继续看图");
         ui.separator();
         if ui.checkbox(&mut view.on_top, "窗口置顶").changed() {
+            ui.close();
+        }
+        for (icon, action) in [
+            (Icon::ReadText, recognition_ui::Action::Text),
+            (Icon::Region, recognition_ui::Action::Region),
+            (Icon::Qr, recognition_ui::Action::Codes),
+        ] {
+            if ui
+                .add(ActionButton::new(icon, icon.label()).menu())
+                .clicked()
+            {
+                reader.start(snapshot.pixels.clone(), action, true, isolated);
+                ui.close();
+            }
+        }
+        if reader.active() && ui.button("退出识别 · Esc").clicked() {
+            reader.close();
             ui.close();
         }
         if ui.button("恢复初始大小").clicked() {
@@ -807,8 +862,10 @@ fn draw_sticker(
         }
     });
     let menu_open = response.context_menu_opened();
-    let move_window =
-        !menu_was_open && !menu_open && response.drag_started_by(egui::PointerButton::Primary);
+    let move_window = !menu_was_open
+        && !menu_open
+        && (!reader.active() || ui.input(|i| i.modifiers.alt))
+        && response.drag_started_by(egui::PointerButton::Primary);
     if move_window || menu_open && !restore {
         zoom.lose_focus(now);
     }
@@ -877,6 +934,21 @@ fn draw_sticker(
             );
         }
     }
+    if reader.active() {
+        let visible = native_work_area(Some(actual), ppp)
+            .map(local)
+            .map(|r| area.intersect(r))
+            .filter(|r| r.intersects(image_rect))
+            .unwrap_or(area);
+        reader.overlay(
+            ui,
+            &response,
+            image_rect,
+            visible,
+            !menu_was_open && !menu_open,
+            true,
+        );
+    }
     if move_window {
         ctx.send_viewport_cmd_to(id, egui::ViewportCommand::StartDrag);
     }
@@ -906,7 +978,9 @@ fn draw_sticker(
         match controls.region.update(
             &snapshot.window_title,
             image_rect,
-            menu.as_ref().map(|menu| menu.response.rect),
+            menu.as_ref()
+                .map(|menu| menu.response.rect)
+                .or(reader.popup),
             ppp,
             ctx.cumulative_frame_nr(),
         ) {
@@ -932,6 +1006,7 @@ fn draw_sticker(
             controls.native_error = Some("无法初始化贴图窗口区域，请重试".into());
             close = true;
         }
+        controls.reader = reader;
         controls.view = view;
         controls.native = true;
         controls.draws += 1;
@@ -1017,6 +1092,7 @@ fn draw_sticker(
                 .as_ref()
                 .is_none_or(|smoke| smoke.motion.iter().all(|capture| capture.saved));
         let ready = region_ready
+            && !controls.reader.busy()
             && !controls.region.needs_repaint()
             && controls.draws >= 2
             && !plan.active
@@ -1239,11 +1315,14 @@ mod tests {
         let stickers = Stickers::new(ctx.clone());
         (ctx, stickers, tile, budget)
     }
+    fn frozen_pixels() -> Arc<memory::Pixels> {
+        Arc::new(memory::Pixels::from_image(image::RgbaImage::new(2, 2)).unwrap())
+    }
     fn push(stickers: &mut Stickers, tile: &Tile) {
         stickers
             .push(
                 "frozen.png".into(),
-                [2, 2],
+                frozen_pixels(),
                 vec![tile.clone()],
                 CanvasBackground::CheckerLight,
             )
@@ -1314,7 +1393,7 @@ mod tests {
             stickers
                 .push(
                     "automatic.png".into(),
-                    [2, 2],
+                    frozen_pixels(),
                     vec![tile.clone()],
                     CanvasBackground::Automatic,
                 )
@@ -1360,7 +1439,7 @@ mod tests {
             stickers
                 .push(
                     "fourth".into(),
-                    [2, 2],
+                    frozen_pixels(),
                     vec![tile.clone()],
                     CanvasBackground::Light
                 )
@@ -1639,6 +1718,39 @@ mod tests {
     }
 
     #[test]
+    fn detached_sticker_region_shortcut_selects_without_moving_and_escape_returns_to_viewing() {
+        let (ctx, mut stickers, tile, _) = setup();
+        push(&mut stickers, &tile);
+        let id = stickers.stickers[0].id;
+        let output = root_pass(&ctx, &mut stickers, 1);
+        child_pass(&ctx, &output, id, vec![], false);
+        let key = |name: &str| {
+            gloamere_ui_probe::input::events(&gloamere_ui_probe::Command::Key(name.into()), None)
+                .unwrap()
+        };
+        child_pass(&ctx, &output, id, key("shift+x"), false);
+        assert!(lock(&stickers.stickers[0].controls).reader.active());
+        for cmd in ["press 115 119", "move 180 190", "release 180 190"] {
+            let events =
+                gloamere_ui_probe::input::events(&gloamere_ui_probe::parse(cmd).unwrap(), None)
+                    .unwrap();
+            let draw = child_pass(&ctx, &output, id, events, false);
+            assert!(
+                !draw.viewport_output[&id]
+                    .commands
+                    .contains(&egui::ViewportCommand::StartDrag)
+            );
+        }
+        let item = &stickers.stickers[0];
+        assert!(lock(&item.controls).reader.diagnostics()["bounds"].is_object());
+        for _ in 0..2 {
+            child_pass(&ctx, &output, id, key("escape"), false);
+        }
+        assert!(!lock(&item.controls).reader.active());
+        assert!(!item.closed.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn right_click_opens_close_menu_without_starting_window_move() {
         fn find(shape: &egui::Shape, label: &str) -> Option<Pos2> {
             match shape {
@@ -1820,7 +1932,7 @@ mod tests {
         app.stickers
             .push(
                 "frozen".into(),
-                [2, 2],
+                first.clone(),
                 app.tiles.clone(),
                 CanvasBackground::CheckerLight,
             )
@@ -2030,7 +2142,7 @@ mod tests {
             stickers
                 .push(
                     "embedded".into(),
-                    [2, 2],
+                    frozen_pixels(),
                     vec![tile],
                     CanvasBackground::Light
                 )

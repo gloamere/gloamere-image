@@ -151,6 +151,43 @@ def ensure_under_artifact_root(path: Path, project: Path = PROJECT,
     return result
 
 
+def recognition_pins(project: Path | None = None) -> dict[str, str]:
+    project = PROJECT if project is None else project
+    lock = load_json(project / "src/recognition/runtime-lock.json")
+    files, notices = lock.get("files", {}), lock.get("notices", {})
+    expected = {"det.onnx", "rec.onnx", "onnxruntime.dll", "onnxruntime_providers_shared.dll"}
+    if lock.get("schema") != 1 or set(files) != expected or set(notices) != {"LICENSE", "ThirdPartyNotices.txt"}:
+        raise ValueError("Incomplete offline recognition component lock")
+    pins = {"runtime/" + name: digest for name, digest in files.items()}
+    pins.update(notices)
+    pins["NOTICE.md"] = sha256(project / "src/recognition/NOTICE.md")
+    pins["LICENSE-APACHE"] = sha256(project / "LICENSE-APACHE")
+    if any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in pins.values()):
+        raise ValueError("Invalid recognition component hash")
+    return pins
+
+
+def recognition_inventory(root: Path, project: Path | None = None) -> dict:
+    pins = recognition_pins(project)
+    require_plain_ancestors(root)
+    if {path.relative_to(root).as_posix() for path in regular_tree(root)} != set(pins):
+        raise ValueError("Unexpected or missing offline recognition files")
+    record = {"name": "PP-OCRv5-mobile-ONNXRuntime", "version": "1.24.4",
+              "license": "Apache-2.0 AND MIT", "external_recognition": True,
+              "repository": "https://github.com/RapidAI/RapidOCR",
+              "bundled_notices": [], "bundled_runtime": []}
+    for name, digest in sorted(pins.items()):
+        path = root / name
+        require_plain_ancestors(path)
+        require_regular_file(path)
+        if sha256(path) != digest:
+            raise ValueError("Offline recognition component hash mismatch: " + name)
+        group = "bundled_runtime" if name.startswith("runtime/") else "bundled_notices"
+        record[group].append({"original_published_path": name,
+                              "payload_path": "third-party-notices/recognition/" + name, "sha256": digest})
+    return record
+
+
 def codec_runtime_lock(project: Path | None = None) -> dict[str, str]:
     project = PROJECT if project is None else project
     lock = load_json(project / "src/modern_formats/codecs-lock.json")
@@ -391,6 +428,10 @@ def validate_payload(payload: Path, project: Path | None = None) -> dict:
             if stream.read(2) != b"MZ":
                 raise ValueError(f"Expected Windows executable: {name}")
     validate_codec_payload(payload, project)
+    recognition = recognition_inventory(payload / "third-party-notices/recognition", project)
+    inventory = load_json(payload / "third-party-notices/inventory.json")
+    if [item for item in inventory["packages"] if item.get("external_recognition")] != [recognition]:
+        raise ValueError("Offline recognition component inventory mismatch")
     return manifest
 
 

@@ -28,6 +28,7 @@ impl ImageApp {
         });
         ui.separator();
         close |= self.ai_detection_menu_entry(ui);
+        close |= self.reader_menu(ui, ready);
         let path = ui.add(ActionButton::new(Icon::Open, "通过路径打开…").menu());
         if newly_opened {
             path.request_focus();
@@ -112,7 +113,9 @@ impl ImageApp {
                     ready,
                     ActionButton::new(
                         Icon::Copy,
-                        if self.playback.is_some() {
+                        if self.reader.active() {
+                            "复制完整图像"
+                        } else if self.playback.is_some() {
                             "复制当前帧 · Ctrl+C"
                         } else {
                             "复制图像 · Ctrl+C"

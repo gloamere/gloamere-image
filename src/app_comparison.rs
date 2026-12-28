@@ -342,7 +342,8 @@ impl ImageApp {
         let alpha = smoke.alpha_view;
         let nearest = smoke.nearest_pixels;
         let reference = smoke.reference_on_top;
-        let show_sticker = smoke.show_sticker || smoke.sticker_image.is_some();
+        let read_sticker = smoke.sticker_read_smoke;
+        let show_sticker = smoke.show_sticker || smoke.sticker_image.is_some() || read_sticker;
         let sticker_image = smoke.sticker_image.clone();
         let sticker_directory = smoke.directory.clone();
         let zoom_smoke = smoke.sticker_zoom_smoke;
@@ -351,6 +352,9 @@ impl ImageApp {
             self.stickers.configure_smoke(sticker_directory);
             self.stickers.configure_zoom_smoke(zoom_smoke);
             self.create_sticker(ctx);
+            if read_sticker {
+                self.stickers.read_latest_for_smoke();
+            }
             if let Some(path) = sticker_image {
                 self.smoke.as_mut().unwrap().feature_stage = 1;
                 self.open(path);

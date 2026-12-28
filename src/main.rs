@@ -39,7 +39,7 @@ fn main() {
         Err(error) => {
             if worker_args
                 .first()
-                .is_some_and(|a| a == "--ai-pixel-worker")
+                .is_some_and(|a| a == "--ai-pixel-worker" || a == "--recognition-worker")
             {
                 std::process::exit(2);
             }
@@ -51,6 +51,15 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if worker_args
+        .first()
+        .is_some_and(|a| a == "--recognition-worker")
+    {
+        if worker_args.len() != 1 || light_image_tool::recognition::worker_main().is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
     if worker_args
         .first()
         .is_some_and(|a| a == "--ai-pixel-worker")
@@ -78,6 +87,8 @@ fn main() {
     let args = &args[usize::from(software)..];
     #[cfg(not(windows))]
     let args = args.as_slice();
+    let read_text = args.len() == 2 && args[0] == "--recognize";
+    let args = &args[usize::from(read_text)..];
     let is_smoke = args.first().is_some_and(|a| a == "--smoke");
     let initial = if is_smoke {
         args.get(2).map(std::path::PathBuf::from)
@@ -122,6 +133,8 @@ fn main() {
             smoke.show_context_menu = args.iter().any(|v| v == "--show-context-menu");
             smoke.show_rename = args.iter().any(|v| v == "--show-rename");
             smoke.sticker_zoom_smoke = args.iter().any(|v| v == "--sticker-zoom-smoke");
+            smoke.sticker_read_smoke =
+                smoke.isolated_input && args.iter().any(|v| v == "--sticker-read-smoke");
             smoke.sticker_image = args
                 .iter()
                 .position(|v| v == "--sticker-image")
@@ -279,6 +292,9 @@ fn main() {
                         .take()
                         .ok_or_else(|| std::io::Error::other("窗口已经创建"))?;
                     let mut app = app::ImageApp::new(cc, initial, smoke);
+                    if read_text {
+                        app.recognize_on_open();
+                    }
                     #[cfg(windows)]
                     if probe_enabled {
                         app.enable_probe(&cc.egui_ctx)?;

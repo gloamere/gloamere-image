@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "notices": {
+    "LICENSE": "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674",
+    "ThirdPartyNotices.txt": "fb0af774b4d7cffc5b9d046f2aaeade2f37df2f80abf8033c95dfffcc77a8866"
+  },
+  "files": {
+    "det.onnx": "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae",
+    "rec.onnx": "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5",
+    "onnxruntime.dll": "e1aeee1eeb0b1ed9c0360979fcfa67f3105923f9c6c5ea30cc1027d82933816e",
+    "onnxruntime_providers_shared.dll": "6bc1e9e3367a556089623de6adfce8829acbf5e99ca42f9982ca6e9ddcaa871c"
+  }
+}
