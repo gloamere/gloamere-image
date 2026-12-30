@@ -441,7 +441,7 @@ pub struct Smoke {
     workflow_records: Vec<serde_json::Value>,
     workflow_result: Option<serde_json::Value>,
     state_prepared: bool,
-    requested: bool,
+    root_reply: Option<mpsc::Receiver<Arc<egui::ColorImage>>>,
     pub idle_seconds: u64,
     idle_start: Option<(Instant, u64)>,
     idle_frames: Option<u64>,
@@ -497,7 +497,7 @@ impl Smoke {
             workflow_records: Vec::new(),
             workflow_result: None,
             state_prepared: false,
-            requested: false,
+            root_reply: None,
             idle_seconds: 0,
             idle_start: None,
             idle_frames: None,
@@ -2783,8 +2783,31 @@ impl ImageApp {
     }
 }
 
-fn capture_viewport(ctx: &egui::Context, frame: &eframe::Frame) {
-    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+// wgpu may deliver a root capture to the sticker being redrawn. Pass a
+// single-use reply channel with the request so either viewport can return it.
+struct RootCapture(mpsc::SyncSender<Arc<egui::ColorImage>>);
+fn route_root_capture(event: &egui::Event) -> bool {
+    if let egui::Event::Screenshot {
+        viewport_id,
+        user_data,
+        image,
+    } = event
+        && *viewport_id == egui::ViewportId::ROOT
+        && let Some(channel) = user_data
+            .data
+            .as_ref()
+            .and_then(|data| data.downcast_ref::<RootCapture>())
+    {
+        return channel.0.try_send(image.clone()).is_ok();
+    }
+    false
+}
+
+fn capture_viewport(ctx: &egui::Context, frame: &eframe::Frame, token: egui::UserData) {
+    ctx.send_viewport_cmd_to(
+        egui::ViewportId::ROOT,
+        egui::ViewportCommand::Screenshot(token),
+    );
     if let Some(state) = frame.wgpu_render_state() {
         let device = state.device.clone();
         let wake = ctx.clone();
@@ -2795,7 +2818,7 @@ fn capture_viewport(ctx: &egui::Context, frame: &eframe::Frame) {
                 timeout: Some(std::time::Duration::from_secs(2)),
             });
             log::info!("one-shot screenshot GPU poll: {result:?}");
-            wake.request_repaint();
+            wake.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
 }
@@ -2838,6 +2861,9 @@ impl eframe::App for ImageApp {
                     .cloned()
                     .collect::<Vec<_>>()
             });
+            for event in &screenshots {
+                route_root_capture(event);
+            }
             self.stickers.handle_smoke_screenshots(&screenshots);
         }
         self.poll(ctx);
@@ -2919,25 +2945,9 @@ impl eframe::App for ImageApp {
         }
         // A manual probe screenshot must not complete an unrelated smoke capture.
         if let Some(smoke) = &self.smoke
-            && smoke.requested
+            && let Some(reply) = &smoke.root_reply
         {
-            let screenshots = ctx.input(|i| {
-                i.events
-                    .iter()
-                    .filter_map(|e| {
-                        if let egui::Event::Screenshot {
-                            image, viewport_id, ..
-                        } = e
-                            && *viewport_id == egui::ViewportId::ROOT
-                        {
-                            Some(image.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            });
-            for screenshot in screenshots {
+            if let Ok(screenshot) = reply.try_recv() {
                 let result = (|| -> std::result::Result<(), Box<dyn std::error::Error>> {
                     std::fs::create_dir_all(&smoke.directory)?;
                     let bytes: Vec<u8> = screenshot
@@ -3072,7 +3082,7 @@ impl eframe::App for ImageApp {
         if let Some(probe) = &mut self.probe
             && std::mem::take(&mut probe.capture_next_frame)
         {
-            capture_viewport(&ctx, frame);
+            capture_viewport(&ctx, frame, egui::UserData::default());
         }
         self.update_modal_open = ctx.memory(|m| m.top_modal_layer().is_some());
         let colors = app_theme::palette(&ctx);
@@ -3458,12 +3468,16 @@ impl eframe::App for ImageApp {
                 && self.frames >= 2
                 && sources_ready
                 && idle_ready
-                && !smoke.requested
+                && smoke.root_reply.is_none()
                 && !smoke.destroy_device
                 && (smoke.workflow_image.is_none() || smoke.workflow_result.is_some())
             {
-                smoke.requested = true;
-                capture_viewport(&ctx, frame);
+                let (tx, rx) = mpsc::sync_channel(1);
+                smoke.root_reply = Some(rx);
+                capture_viewport(&ctx, frame, egui::UserData::new(RootCapture(tx)));
+            }
+            if smoke.show_sticker && !self.loading {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
         if self.ai.is_busy() {

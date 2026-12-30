@@ -799,7 +799,8 @@ fn draw_sticker(
 ) {
     let ctx = ui.ctx().clone();
     let events = ctx.input(|input| input.events.clone());
-    if save_smoke_screenshot(id, serial, controls, &events) {
+    let forwarded = events.iter().any(route_root_capture);
+    if save_smoke_screenshot(id, serial, controls, &events) || forwarded {
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
     if closed.load(Ordering::Acquire) {
@@ -2368,6 +2369,33 @@ mod tests {
         }]);
         assert!(stickers.smoke_ready());
         assert!(directory.path().join("sticker-1.png").exists());
+    }
+
+    #[test]
+    fn sticker_can_forward_a_root_frame_but_never_its_own_or_a_manual_capture() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let token = egui::UserData::new(RootCapture(tx));
+        let image = Arc::new(egui::ColorImage::new([1, 1], vec![Color32::WHITE]));
+        let event = |viewport_id, user_data| egui::Event::Screenshot {
+            viewport_id,
+            user_data,
+            image: image.clone(),
+        };
+        assert!(!route_root_capture(&event(
+            egui::ViewportId::from_hash_of(2),
+            token.clone()
+        )));
+        assert!(!route_root_capture(&event(
+            egui::ViewportId::ROOT,
+            egui::UserData::default()
+        )));
+        assert!(rx.try_recv().is_err());
+        assert!(route_root_capture(&event(
+            egui::ViewportId::ROOT,
+            token.clone()
+        )));
+        assert!(!route_root_capture(&event(egui::ViewportId::ROOT, token)));
+        assert!(Arc::ptr_eq(&rx.try_recv().unwrap(), &image));
     }
 
     #[test]
