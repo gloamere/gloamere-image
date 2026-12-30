@@ -11,16 +11,20 @@ pub(super) enum Page {
     #[cfg(windows)]
     Shell,
     Updates,
+    Keyboard,
+    Help,
 }
 
 impl Page {
     const ALL: &'static [(Self, Icon, &'static str, &'static str)] = &[
         (Self::Appearance, Icon::Theme, "外观与画布", "appearance"),
         (Self::Browse, Icon::List, "浏览与缓存", "browse"),
+        (Self::Keyboard, Icon::List, "快捷键", "keys"),
         (Self::Ai, Icon::AiDetect, "AI 检测", "ai"),
         #[cfg(windows)]
         (Self::Shell, Icon::Open, "资源管理器", "shell"),
         (Self::Updates, Icon::Refresh, "应用更新", "updates"),
+        (Self::Help, Icon::Info, "帮助与诊断", "help"),
     ];
 }
 
@@ -173,6 +177,8 @@ impl ImageApp {
         ui.spacing_mut().item_spacing.y = if ui.available_height() < 245. { 5. } else { 8. };
         match page {
             Page::Appearance => self.appearance_controls(ui),
+            Page::Keyboard => self.keyboard_options(ui),
+            Page::Help => self.help_page(ui),
             Page::Browse => {
                 section(ui, "翻图与预读");
                 self.browse_preferences(ui);
@@ -203,6 +209,7 @@ impl ImageApp {
         {
             self.shell_settings = shell_ui::Settings::default();
         }
+        self.commands.recording = None;
         self.settings_page = None;
         self.restore_more_focus = true;
     }
@@ -213,7 +220,8 @@ impl ImageApp {
         };
         let result =
             Dialog::new("viewer-settings", Icon::Settings, "设置", 782.).show(ctx, |ui, layout| {
-                let narrow = ui.available_width() < 592. || layout.short;
+                let narrow =
+                    ui.available_width() < 592. || layout.short || layout.body_limit < 306.;
                 let height = layout.body_limit.min(382.);
                 if narrow {
                     let before = ui.cursor().top();
@@ -302,6 +310,9 @@ impl ImageApp {
         if result.inner || result.dismissed {
             self.dismiss_settings();
         } else {
+            if page != Page::Keyboard {
+                self.commands.recording = None;
+            }
             self.settings_page = Some(page);
         }
     }

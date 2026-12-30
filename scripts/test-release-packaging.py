@@ -50,6 +50,8 @@ class PackagingFixture(unittest.TestCase):
             (self.release / name).write_bytes(b"MZfixture")
         for name in ("README.md", "LICENSE-MIT", "LICENSE-APACHE"):
             (self.project / name).write_text("fixture\n", "utf-8")
+        (self.project / "docs/v1").mkdir(parents=True)
+        (self.project / "docs/v1/guide.md").write_text("viewer help\n", "utf-8")
         (self.project / "assets").mkdir()
         (self.project / "assets/gloamere-image.ico").write_bytes(b"\0\0\1\0\1\0fixture")
         self.report = self.root / "VALIDATION.md"
@@ -167,6 +169,13 @@ class PackagingFixture(unittest.TestCase):
             self.assertEqual(list(entry), ["path", "size_bytes", "sha256"])
         bundled = json.loads((self.payload / "third-party-notices/inventory.json").read_text())
         self.assertIn("payload_path", bundled["packages"][0]["bundled_notices"][0])
+
+    def test_readme_is_the_standalone_viewer_guide(self):
+        self.make_payload()
+        self.assertEqual((self.payload / "README.md").read_bytes(),
+                         (self.project / "docs/v1/guide.md").read_bytes())
+        self.assertNotEqual((self.payload / "README.md").read_bytes(),
+                            (self.project / "README.md").read_bytes())
 
     def test_ocr_models_and_runtime_are_pinned_separately_from_the_manifest(self):
         self.make_payload()

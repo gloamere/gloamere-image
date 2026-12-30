@@ -1,4 +1,8 @@
+mod avif;
+mod screen;
+mod target;
 use crate::{Cancellation, Result, ToolError};
+pub use avif::worker_main as avif_worker;
 use image::{
     ImageDecoder, ImageEncoder, ImageFormat, ImageReader, RgbImage, RgbaImage,
     codecs::{jpeg::JpegEncoder, png::PngEncoder},
@@ -12,6 +16,22 @@ use std::{
 pub enum ExportFormat {
     Png,
     Jpeg,
+    Webp,
+    Avif,
+    Target(u32),
+}
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg | Self::Target(_) => "jpg",
+            Self::Webp => "webp",
+            Self::Avif => "avif",
+        }
+    }
+    pub fn is_jpeg(self) -> bool {
+        matches!(self, Self::Jpeg | Self::Target(_))
+    }
 }
 #[derive(Clone)]
 pub struct ExportOptions {
@@ -67,6 +87,9 @@ pub fn save_new(
     options: &ExportOptions,
     cancel: &Cancellation,
 ) -> Result<PathBuf> {
+    if let ExportFormat::Target(kib) = options.format {
+        return target::save(image, Some(original), options, kib, cancel);
+    }
     save_new_using(image, original, options, cancel, |file, icc| {
         encode(file, image, options, icc, cancel)
     })
@@ -78,6 +101,12 @@ pub fn save_temporary(
     options: &ExportOptions,
     cancel: &Cancellation,
 ) -> Result<PathBuf> {
+    if u64::from(image.width()) * u64::from(image.height()) > crate::pipeline::MAX_PIXELS {
+        return screen::save(image, options, cancel);
+    }
+    if let ExportFormat::Target(kib) = options.format {
+        return target::save(image, None, options, kib, cancel);
+    }
     save_using(image, None, options, cancel, |file, icc| {
         encode(file, image, options, icc, cancel)
     })
@@ -128,7 +157,23 @@ fn save_using(
     encoded?;
     temp.as_file_mut().sync_all()?;
     cancel.check()?;
-    validate_encoded(temp.path(), image, options.format, &icc)?;
+    if options.format == ExportFormat::Avif {
+        if temp.as_file().metadata()?.len() > crate::pipeline::MAX_INPUT_BYTES {
+            return Err(ToolError::Invalid("AVIF 超过 64 MiB，未发布".into()));
+        }
+        let decoded = crate::modern_formats::decode(&std::fs::read(temp.path())?, cancel)?;
+        if decoded.image.dimensions() != image.dimensions()
+            || decoded.info.format != crate::modern_formats::ModernFormat::Avif
+            || decoded.orientation != image::metadata::Orientation::NoTransforms
+            || image.pixels().any(|p| p[3] < 220) && decoded.image.pixels().all(|p| p[3] == 255)
+        {
+            return Err(ToolError::Invalid(
+                "AVIF 回读尺寸、方向或透明通道不符，未发布".into(),
+            ));
+        }
+    } else {
+        validate_encoded(temp.path(), image, options.format, &icc)?;
+    }
     publish_validated(temp, destination, cancel)
 }
 
@@ -172,6 +217,9 @@ pub fn encoded_size(
     crate::pipeline::validate_dimensions(image.width(), image.height())?;
     let _reservation =
         crate::memory::reserve(image.as_raw().len() as u64 * 2 + crate::memory::OVERHEAD)?;
+    if let ExportFormat::Target(kib) = options.format {
+        return target::fit(image, options, kib, cancel).map(|v| v.2);
+    }
     let mut count = CountBytes::default();
     let result = encode(&mut count, image, options, &srgb_profile()?, cancel);
     cancel.check()?;
@@ -226,6 +274,20 @@ fn encode(
                 image::ExtendedColorType::Rgba8,
             )
         }
+        ExportFormat::Webp => {
+            let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(writer);
+            encoder
+                .set_icc_profile(icc.to_vec())
+                .map_err(image::ImageError::Unsupported)?;
+            encoder.write_image(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+        }
+        ExportFormat::Avif => return avif::encode(writer, image, options.quality, cancel),
+        ExportFormat::Target(_) => return Err(ToolError::Invalid("尚未匹配目标大小".into())),
         ExportFormat::Jpeg => {
             let rgb = flatten_rows(image, options.matte, || cancel.check())?;
             cancel.check()?;
@@ -251,10 +313,11 @@ fn validate_encoded(
     icc: &[u8],
 ) -> Result<()> {
     let reader = ImageReader::open(path)?.with_guessed_format()?;
-    let expected = if format == ExportFormat::Png {
-        ImageFormat::Png
-    } else {
-        ImageFormat::Jpeg
+    let expected = match format {
+        ExportFormat::Png => ImageFormat::Png,
+        ExportFormat::Webp => ImageFormat::WebP,
+        ExportFormat::Avif => ImageFormat::Avif,
+        _ => ImageFormat::Jpeg,
     };
     if reader.format() != Some(expected) {
         return Err(ToolError::Invalid("导出回读格式不符，未发布文件".into()));
@@ -271,18 +334,16 @@ fn validate_encoded(
         ));
     }
     let decoded = image::DynamicImage::from_decoder(decoder)?;
-    if format == ExportFormat::Png && decoded.to_rgba8() != *source {
-        return Err(ToolError::Invalid("PNG 回读像素不符，未发布文件".into()));
+    if matches!(format, ExportFormat::Png | ExportFormat::Webp) && decoded.to_rgba8() != *source {
+        return Err(ToolError::Invalid(
+            "无损格式回读像素不符，未发布文件".into(),
+        ));
     }
     Ok(())
 }
 
 pub fn suggest_path(original: &Path, format: ExportFormat) -> PathBuf {
-    let ext = if format == ExportFormat::Png {
-        "png"
-    } else {
-        "jpg"
-    };
+    let ext = format.extension();
     let stem = original.file_stem().unwrap_or_default().to_string_lossy();
     let parent = original.parent().unwrap_or(Path::new("."));
     for i in 0..10_000 {
@@ -299,6 +360,42 @@ pub fn suggest_path(original: &Path, format: ExportFormat) -> PathBuf {
     parent.join(format!("{stem}-edited-{}.{}", std::process::id(), ext))
 }
 
+#[cfg(test)]
+mod extended_tests {
+    use super::*;
+    #[test]
+    fn webp_preserves_colors_and_avif_is_a_real_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = RgbaImage::from_fn(89, 92, |x, y| {
+            image::Rgba([x as u8 * 2, y as u8, 224, if y < 2 { 0 } else { 176 }])
+        });
+        let mut options = ExportOptions {
+            format: ExportFormat::Webp,
+            quality: 78,
+            matte: [255; 3],
+            destination: dir.path().join("test.webp"),
+        };
+        save_temporary(&src, &options, &Cancellation::default()).unwrap();
+        assert_eq!(image::open(&options.destination).unwrap().to_rgba8(), src);
+        options.format = ExportFormat::Avif;
+        options.destination = dir.path().join("test.avif");
+        let mut data = Vec::new();
+        let t = Cancellation::default();
+        encode(&mut data, &src, &options, &srgb_profile().unwrap(), &t).unwrap();
+        let info = crate::modern_formats::inspect(&data, &t).unwrap().unwrap();
+        assert_eq!((info.width, info.height), src.dimensions());
+        if std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .skip(1)
+            .take(2)
+            .any(crate::modern_formats::component_files_present)
+        {
+            save_temporary(&src, &options, &t).unwrap();
+            assert!(options.destination.is_file());
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

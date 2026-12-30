@@ -73,7 +73,19 @@ impl ImageApp {
             }
         });
         ui.horizontal(|ui| {
-            ui.weak("历史");
+            if ui
+                .add(
+                    egui::Label::new(
+                        egui::RichText::new("历史").color(app_theme::palette(&ctx).accent),
+                    )
+                    .sense(egui::Sense::click()),
+                )
+                .on_hover_text("查看编辑记录并跳转")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.show_desk(&ctx, desk_ui::Page::History);
+            }
             if ui
                 .add_enabled(
                     !self.undo.is_empty(),

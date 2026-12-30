@@ -66,7 +66,13 @@ fn session(root: &Path, name: &str) -> Result<Session> {
         .map_err(failed)
 }
 
-pub fn read(img: &RgbaImage) -> Result<Document> {
+pub(super) struct Engines {
+    det: Session,
+    rec: Session,
+    dictionary: Vec<String>,
+    _libraries: (File, File),
+}
+pub(super) fn runtime() -> Result<(std::path::PathBuf, File, File)> {
     let exe = std::env::current_exe()?;
     let parent = exe.parent().ok_or_else(|| invalid("无法定位离线组件"))?;
     let dir = if parent.ends_with("runtime") {
@@ -82,47 +88,142 @@ pub fn read(img: &RgbaImage) -> Result<Document> {
         .map_err(failed)?
         .with_telemetry(false)
         .commit();
-    let mut det = session(&root, "det.onnx")?;
-    let mut boxes = Vec::new();
-    let mut doc = Document::default();
-    for tile in tiles(img.width(), img.height()) {
-        detect(&mut det, img, tile, &mut boxes)?;
-        if boxes.len() >= MAX_BOXES {
-            doc.truncated = true;
-            break;
+    Ok((root, runtime, providers))
+}
+impl Engines {
+    pub(super) fn load() -> Result<Self> {
+        let (root, runtime, providers) = runtime()?;
+        let det = session(&root, "det.onnx")?;
+        let rec = session(&root, "rec.onnx")?;
+        let dictionary = rec
+            .metadata()
+            .map_err(failed)?
+            .custom("character")
+            .ok_or_else(|| invalid("识别字典缺失"))?
+            .split('\n')
+            .map(str::to_owned)
+            .collect();
+        Ok(Self {
+            det,
+            rec,
+            dictionary,
+            _libraries: (runtime, providers),
+        })
+    }
+
+    pub(super) fn read(&mut self, img: &RgbaImage) -> Result<Document> {
+        // Estimate on a sparse projection. Keep the original for unskewed
+        // images, then project every box back to source coordinates.
+        use crate::studio::scan::{Rotation, estimate};
+        let skew = if img.width() >= 120 && img.height() >= 60 && img.as_raw().len() <= 64_000_000 {
+            estimate(img)
+        } else {
+            0.
+        };
+        if skew == 0. {
+            return self.read_aligned(img);
+        }
+        let map = Rotation::new(img, skew);
+        let rotated = map.apply(img, &crate::Cancellation::default())?;
+        let mut doc = self.read_aligned(&rotated)?;
+        if doc.lines.is_empty() {
+            return self.read_aligned(img);
+        }
+        for line in &mut doc.lines {
+            line.bounds = source_box(map, line.bounds, img.dimensions());
+            for glyph in &mut line.glyphs {
+                *glyph = source_box(map, *glyph, img.dimensions());
+            }
+        }
+        Ok(doc)
+    }
+    fn read_aligned(&mut self, img: &RgbaImage) -> Result<Document> {
+        let det = &mut self.det;
+        let mut boxes = Vec::new();
+        let mut doc = Document::default();
+        for tile in tiles(img.width(), img.height()) {
+            detect(det, img, tile, &mut boxes)?;
+            if boxes.len() >= MAX_BOXES {
+                doc.truncated = true;
+                break;
+            }
+        }
+        let mut boxes = order(boxes);
+        separate_cells(img, &mut boxes);
+        if boxes.is_empty() && img.width() >= img.height() * 2 && img.height() <= 180 {
+            boxes.push(Zone::new(0, 0, img.width(), img.height()));
+        }
+        if boxes.is_empty() {
+            return Ok(doc);
+        }
+        let rec = &mut self.rec;
+        let dictionary: Vec<&str> = std::iter::once("")
+            .chain(self.dictionary.iter().map(String::as_str))
+            .chain([" "])
+            .collect();
+        let mut chars = 0;
+        for (index, r) in boxes.into_iter().enumerate() {
+            if index >= MAX_LINES || chars >= MAX_CHARS {
+                doc.truncated = true;
+                break;
+            }
+            if let Some(line) = recognize(rec, img, r, &dictionary)? {
+                chars += line.glyphs.len();
+                doc.lines.push(line);
+            }
+        }
+        Ok(doc)
+    }
+}
+
+fn source_box(map: crate::studio::scan::Rotation, r: Zone, (w, h): (u32, u32)) -> Zone {
+    let corners = [
+        (r.x, r.y),
+        (r.right(), r.y),
+        (r.x, r.bottom()),
+        (r.right(), r.bottom()),
+    ]
+    .map(|(x, y)| map.to_source(x as f32, y as f32));
+    let (mut left, mut top, mut right, mut bottom) = (w - 1, h - 1, 0, 0);
+    for (x, y) in corners {
+        left = left.min(x.floor() as u32);
+        top = top.min(y.floor() as u32);
+        right = right.max(x.ceil() as u32);
+        bottom = bottom.max(y.ceil() as u32);
+    }
+    Zone::new(
+        left,
+        top,
+        right.min(w).saturating_sub(left).max(1),
+        bottom.min(h).saturating_sub(top).max(1),
+    )
+}
+
+/// Stretch a narrow range only, so ordinary screenshots retain their colors.
+fn stretch(input: &mut RgbaImage) {
+    let mut bins = [0usize; 256];
+    for p in input.pixels() {
+        bins[((p[0] as usize * 54 + p[1] as usize * 183 + p[2] as usize * 19) >> 8).min(255)] += 1;
+    }
+    let quantile = |amount: usize| {
+        let mut seen = 0usize;
+        bins.iter()
+            .position(|&count| {
+                seen += count;
+                seen > amount
+            })
+            .unwrap_or(255)
+    };
+    let total = input.as_raw().len() / 4;
+    let (a, b) = (quantile(total / 200), quantile(total - total / 200 - 1));
+    if !(10..151).contains(&(b - a)) {
+        return;
+    }
+    for p in input.pixels_mut() {
+        for c in &mut p.0[..3] {
+            *c = (((*c as usize).saturating_sub(a) * 226 / (b - a)).min(226) + 14) as u8;
         }
     }
-    drop(det);
-    let mut boxes = order(boxes);
-    if boxes.is_empty() && img.width() >= img.height() * 2 && img.height() <= 180 {
-        boxes.push(Zone::new(0, 0, img.width(), img.height()));
-    }
-    if boxes.is_empty() {
-        return Ok(doc);
-    }
-    let mut rec = session(&root, "rec.onnx")?;
-    let dict = rec
-        .metadata()
-        .map_err(failed)?
-        .custom("character")
-        .ok_or_else(|| invalid("识别字典缺失"))?;
-    let dictionary: Vec<&str> = std::iter::once("")
-        .chain(dict.split('\n'))
-        .chain([" "])
-        .collect();
-    let mut chars = 0;
-    for (index, r) in boxes.into_iter().enumerate() {
-        if index >= MAX_LINES || chars >= MAX_CHARS {
-            doc.truncated = true;
-            break;
-        }
-        if let Some(line) = recognize(&mut rec, img, r, &dictionary)? {
-            chars += line.glyphs.len();
-            doc.lines.push(line);
-        }
-    }
-    drop((rec, providers, runtime));
-    Ok(doc)
 }
 
 fn tiles(w: u32, h: u32) -> Vec<Zone> {
@@ -168,7 +269,8 @@ fn detect(session: &mut Session, img: &RgbaImage, tile: Zone, out: &mut Vec<Zone
     let side = |n: u32| ((n as f32 * scale / 32.).round() as u32).max(1) * 32;
     let (w, h) = (side(tile.w), side(tile.h));
     let view = imageops::crop_imm(img, tile.x, tile.y, tile.w, tile.h);
-    let input = imageops::resize(&*view, w, h, imageops::FilterType::Triangle);
+    let mut input = imageops::resize(&*view, w, h, imageops::FilterType::Triangle);
+    stretch(&mut input);
     let outputs = session
         .run(ort::inputs!["x"=>tensor(&input,w,true)?])
         .map_err(failed)?;
@@ -272,6 +374,45 @@ fn order(mut boxes: Vec<Zone>) -> Vec<Zone> {
     unique
 }
 
+// Expanding two text kernels can include the first letter of a neighbouring
+// cell in both crops. Only cut a shallow overlap at a visible blank gutter.
+fn separate_cells(img: &RgbaImage, boxes: &mut [Zone]) {
+    for i in 1..boxes.len() {
+        let (left, right) = (boxes[i - 1], boxes[i]);
+        let overlap = left.right().saturating_sub(right.x);
+        let top = left.y.max(right.y);
+        let bottom = left.bottom().min(right.bottom());
+        let height = bottom.saturating_sub(top);
+        if !(8..=512).contains(&height)
+            || !(3..=height.min(96)).contains(&overlap)
+            || overlap * 3 > left.w.min(right.w)
+            || 3 * height < 2 * left.h.max(right.h)
+            || left.w < left.h
+            || right.w < right.h
+        {
+            continue;
+        }
+        let (mut run, mut widest, mut boundary) = (0, 0, 0);
+        for x in right.x..left.right() {
+            let base = img.get_pixel(x, top);
+            let blank = (top + 1..bottom).all(|y| {
+                let c = img.get_pixel(x, y);
+                (0..3).all(|k| c[k].abs_diff(base[k]) <= 6)
+            });
+            run = if blank { run + 1 } else { 0 };
+            if run > widest {
+                widest = run;
+                boundary = x + 1 - run / 2;
+            }
+        }
+        if widest >= (height / 7).max(3) && widest < overlap {
+            boxes[i - 1].w = boundary - left.x;
+            boxes[i].x = boundary;
+            boxes[i].w = right.right() - boundary;
+        }
+    }
+}
+
 fn recognize(
     rec: &mut Session,
     img: &RgbaImage,
@@ -283,9 +424,48 @@ fn recognize(
     if vertical {
         crop = imageops::rotate270(&crop);
     }
+    let mut line = recognize_strip(rec, &crop, area, vertical, dict)?;
+    if vertical
+        && line.as_ref().is_none_or(|l| l.score < 0.88)
+        && area.w >= 8
+        && area.h <= area.w * 32
+    {
+        // Upright vertical Chinese is different from a rotated horizontal line.
+        let count = (area.h + area.w / 2) / area.w;
+        let size = area.w.clamp(12, 80);
+        let mut strip = RgbaImage::new(size * count, size);
+        for i in 0..count {
+            let begin = i * area.h / count;
+            let end = (i + 1) * area.h / count;
+            let view = imageops::crop_imm(img, area.x, area.y + begin, area.w, end - begin);
+            let upright = imageops::resize(&*view, size, size, imageops::FilterType::Triangle);
+            imageops::replace(&mut strip, &upright, (i * size) as i64, 0);
+        }
+        if let Some(mut alt) = recognize_strip(rec, &strip, area, true, dict)?
+            && alt.text.chars().count().abs_diff(count as usize) <= 1
+            && line.as_ref().is_none_or(|l| alt.score > l.score + 0.03)
+        {
+            alt.glyphs = Line::plain(&alt.text, Zone::new(0, 0, area.h, area.w))
+                .glyphs
+                .into_iter()
+                .map(|r| Zone::new(area.x, area.y + r.x, area.w, r.w))
+                .collect();
+            line = Some(alt);
+        }
+    }
+    Ok(line)
+}
+fn recognize_strip(
+    rec: &mut Session,
+    crop: &RgbaImage,
+    area: Zone,
+    vertical: bool,
+    dict: &[&str],
+) -> Result<Option<Line>> {
     let width = (crop.width() * 48).div_ceil(crop.height()).clamp(12, 1920);
     let padded = width.next_multiple_of(8).max(48);
-    let resized = imageops::resize(&crop, width, 48, imageops::FilterType::Triangle);
+    let mut resized = imageops::resize(crop, width, 48, imageops::FilterType::Triangle);
+    stretch(&mut resized);
     let outputs = rec
         .run(ort::inputs!["x"=>tensor(&resized,padded,false)?])
         .map_err(failed)?;
@@ -379,6 +559,58 @@ fn restore_spaces(tokens: &[(char, f32, f32)], height: f32) -> Vec<(char, f32, f
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn contrast_and_projected_boxes_stay_bounded() {
+        let mut image = RgbaImage::from_fn(320, 110, |x, _| {
+            image::Rgba([if x > 45 { 188 } else { 150 }; 4])
+        });
+        stretch(&mut image);
+        assert!(image.get_pixel(0, 0)[0] < 20 && image.get_pixel(300, 0)[0] > 215);
+        for angle in [-8., 2., 8.] {
+            let map = crate::studio::scan::Rotation::new(&image, angle);
+            let r = source_box(map, Zone::new(298, 0, 22, 12), image.dimensions());
+            assert_eq!(r.clipped([320, 110]), Some(r));
+        }
+    }
+    #[test]
+    fn overlap_is_split_at_a_gutter_without_cutting_adjacent_glyphs() {
+        for (paper, ink) in [(250, 34), (20, 228)] {
+            let image = RgbaImage::from_fn(320, 80, |x, y| {
+                let in_text =
+                    ((45..127).contains(&x) || (158..290).contains(&x)) && (33..53).contains(&y);
+                image::Rgba([if in_text { ink } else { paper }; 4])
+            });
+            let mut boxes = [Zone::new(39, 27, 130, 33), Zone::new(152, 29, 146, 28)];
+            separate_cells(&image, &mut boxes);
+            assert_eq!(boxes[0], Zone::new(39, 27, 116, 33));
+            assert_eq!(boxes[1], Zone::new(155, 29, 143, 28));
+            assert_eq!(boxes[0].right(), boxes[1].x);
+        }
+    }
+
+    #[test]
+    fn solid_strokes_vertical_text_or_different_rows_are_never_split() {
+        let img = RgbaImage::from_fn(300, 95, |x, y| {
+            image::Rgba(
+                [if x >= 156 && (5..76).contains(&y) {
+                    0
+                } else {
+                    248
+                }; 4],
+            )
+        });
+        for originals in [
+            [Zone::new(12, 0, 158, 30), Zone::new(157, 0, 120, 30)],
+            [Zone::new(12, 0, 158, 30), Zone::new(150, 0, 21, 70)],
+            [Zone::new(12, 0, 158, 30), Zone::new(150, 26, 112, 30)],
+            [Zone::new(12, 0, 158, 30), Zone::new(120, 0, 146, 30)],
+        ] {
+            let mut cells = originals;
+            separate_cells(&img, &mut cells);
+            assert_eq!(cells, originals);
+        }
+    }
+
     #[test]
     fn reassembles_overlapping_tiles_in_reading_order() {
         let a = Zone::new(50, 10, 60, 12);

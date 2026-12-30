@@ -1,111 +1,5 @@
 use super::*;
-use egui::{Align, FontId, Frame, Margin, RichText, Stroke, StrokeKind, Ui};
-
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Style {
-    Main,
-    Border,
-    Quiet,
-    Active,
-}
-
-pub(super) fn button(
-    ui: &mut Ui,
-    id: &str,
-    label: &str,
-    icon: Option<Icon>,
-    style: Style,
-    width: f32,
-) -> egui::Response {
-    let colors = app_theme::palette(ui.ctx());
-    let h = ui.spacing().interact_size.y;
-    let (rect, mut res) = ui.allocate_exact_size(Vec2::new(width, h), egui::Sense::click());
-    let name = if label.is_empty() {
-        icon.map_or("", Icon::label)
-    } else {
-        label
-    };
-    res.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
-    if ui.is_enabled() {
-        res = res.on_hover_cursor(egui::CursorIcon::PointingHand);
-    }
-    let main = style == Style::Main;
-    let active = style == Style::Active;
-    let has_focus = res.has_focus();
-    let over = res.hovered() || has_focus;
-    let mut bg = if main {
-        colors.accent
-    } else if active {
-        colors.selected
-    } else if style == Style::Border {
-        colors.input
-    } else {
-        Color32::TRANSPARENT
-    };
-    let mut fg = if main {
-        colors.on_accent
-    } else if active {
-        colors.accent
-    } else {
-        colors.text
-    };
-    if !ui.is_enabled() {
-        bg = colors.hover;
-        fg = colors.disabled;
-    } else if main {
-        if res.is_pointer_button_down_on() {
-            bg = bg.gamma_multiply(0.75);
-        } else if over {
-            bg = bg.gamma_multiply(0.9);
-        }
-    } else if res.is_pointer_button_down_on() {
-        bg = colors.pressed;
-    } else if over {
-        bg = colors.hover;
-        fg = colors.accent;
-    }
-    let stroke = if has_focus {
-        Stroke::new(1.5, colors.accent)
-    } else if style == Style::Border {
-        Stroke::new(1., colors.border)
-    } else {
-        Stroke::NONE
-    };
-    let painter = ui.painter_at(rect);
-    painter.rect(rect, 7., bg, stroke, StrokeKind::Inside);
-    let font = if main {
-        app_theme::emphasis(ui.ctx(), 14.)
-    } else {
-        FontId::proportional(13.5)
-    };
-    let galley = painter.layout_no_wrap(label.to_owned(), font, fg);
-    let mut center = rect.center();
-    if let Some(icon) = icon {
-        let gap = if label.is_empty() { 0. } else { 7. };
-        viewer_ui::paint_icon(
-            &painter,
-            center - Vec2::new((galley.size().x + gap) * 0.5, 0.),
-            icon,
-            fg,
-        );
-        center.x += (17. + gap) * 0.5;
-    }
-    if !label.is_empty() {
-        painter.galley(center - galley.size() * 0.5, galley, fg);
-    }
-    #[cfg(windows)]
-    probe_ui::record(
-        ui.ctx(),
-        format!("reader_{id}"),
-        name,
-        &res,
-        false,
-        ui.is_enabled(),
-    );
-    #[cfg(not(windows))]
-    let _ = id;
-    res
-}
+use egui::{Align, FontId, Frame, Margin, RichText, Stroke, Ui};
 
 fn note(ui: &mut Ui, label: impl Into<String>) {
     ui.label(
@@ -175,6 +69,26 @@ impl Reader {
                     closed = button(ui, "close", "", Some(Icon::Close), Style::Quiet, 30.)
                         .on_hover_text("退出识别 · Esc")
                         .clicked();
+                    if self.mode == Some(Mode::Text)
+                        && self.has_text()
+                        && w > 212.
+                        && button(
+                            ui,
+                            "search",
+                            "查找",
+                            None,
+                            if self.find.open {
+                                Style::Active
+                            } else {
+                                Style::Quiet
+                            },
+                            46.,
+                        )
+                        .on_hover_text("在识别文字中查找 · Ctrl+F")
+                        .clicked()
+                    {
+                        self.open_find();
+                    }
                     if button(ui, "fold", "", Some(Icon::Fold), Style::Quiet, 30.)
                         .on_hover_text("收起侧栏，留在图上选字")
                         .clicked()
@@ -271,6 +185,9 @@ impl Reader {
         {
             self.empty(ui, codes);
             return;
+        }
+        if self.find.open && !codes {
+            self.search_field(ui);
         }
         let short = ui.available_height() < 232.;
         let controls = if codes {
@@ -479,6 +396,7 @@ impl Reader {
                         );
                         if edit.response.changed() {
                             self.flow.correct(&self.edited);
+                            self.refresh_matches();
                         }
                         if edit.response.has_focus() {
                             self.selection = edit

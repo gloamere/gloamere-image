@@ -37,10 +37,14 @@ fn main() {
     let _runtime_guard = match light_image_tool::updater::launch::RuntimeGuard::acquire() {
         Ok(guard) => guard,
         Err(error) => {
-            if worker_args
-                .first()
-                .is_some_and(|a| a == "--ai-pixel-worker" || a == "--recognition-worker")
-            {
+            if worker_args.first().is_some_and(|a| {
+                a == "--ai-pixel-worker"
+                    || a == "--recognition-worker"
+                    || a == "--recognition-stream"
+                    || a == "--local-model-worker"
+                    || a == "--avif-encoder"
+                    || a == "--jpeg-region"
+            }) {
                 std::process::exit(2);
             }
             rfd::MessageDialog::new()
@@ -51,6 +55,36 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if worker_args.first().is_some_and(|a| a == "--jpeg-region") {
+        if worker_args.len() != 1 || light_image_tool::pipeline::detail::worker_main().is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
+    if worker_args.first().is_some_and(|a| a == "--avif-encoder") {
+        if worker_args.len() != 1 || light_image_tool::export::avif_worker().is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
+    if worker_args
+        .first()
+        .is_some_and(|a| a == "--local-model-worker")
+    {
+        if worker_args.len() != 1 || light_image_tool::recognition::models::worker_main().is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
+    if worker_args
+        .first()
+        .is_some_and(|a| a == "--recognition-stream")
+    {
+        if worker_args.len() != 1 || light_image_tool::recognition::stream_main().is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
     if worker_args
         .first()
         .is_some_and(|a| a == "--recognition-worker")
@@ -132,7 +166,15 @@ fn main() {
             smoke.show_sticker = args.iter().any(|v| v == "--show-sticker");
             smoke.show_context_menu = args.iter().any(|v| v == "--show-context-menu");
             smoke.show_rename = args.iter().any(|v| v == "--show-rename");
-            smoke.sticker_zoom_smoke = args.iter().any(|v| v == "--sticker-zoom-smoke");
+            if let Some(i) = args.iter().position(|v| v == "--sticker-zoom-smoke") {
+                smoke.sticker_zoom_smoke = Some(match args.get(i + 1).and_then(|s| s.to_str()) {
+                    Some("nw") => egui::Align2::LEFT_TOP,
+                    Some("ne") => egui::Align2::RIGHT_TOP,
+                    Some("sw") => egui::Align2::LEFT_BOTTOM,
+                    Some("se") => egui::Align2::RIGHT_BOTTOM,
+                    _ => egui::Align2::CENTER_CENTER,
+                });
+            }
             smoke.sticker_read_smoke =
                 smoke.isolated_input && args.iter().any(|v| v == "--sticker-read-smoke");
             smoke.sticker_image = args
@@ -145,6 +187,14 @@ fn main() {
                 .position(|v| v == "--compare-image")
                 .and_then(|index| args.get(index + 1))
                 .map(std::path::PathBuf::from);
+            if smoke.isolated_input {
+                smoke.tool = args
+                    .iter()
+                    .position(|v| v == "--show-tool")
+                    .and_then(|i| args.get(i + 1))
+                    .and_then(|v| v.to_str())
+                    .map(str::to_owned);
+            }
             smoke.show_edit = args.iter().any(|v| v == "--show-edit");
             smoke.show_export = args.iter().any(|v| v == "--show-export");
             smoke.show_error = args.iter().any(|v| v == "--show-error");

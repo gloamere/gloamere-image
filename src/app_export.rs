@@ -151,7 +151,8 @@ pub(super) fn jpeg_quality(ui: &mut egui::Ui, quality: &mut u8, extra: f32) {
             ui.spacing_mut().slider_rail_height = 5.;
             ui.visuals_mut().widgets.inactive.bg_fill = colors.border;
             ui.visuals_mut().selection.bg_fill = colors.accent;
-            ui.add(
+            controls::slider(
+                ui,
                 egui::Slider::new(quality, 1..=100)
                     .show_value(false)
                     .trailing_fill(true),
@@ -159,9 +160,77 @@ pub(super) fn jpeg_quality(ui: &mut egui::Ui, quality: &mut u8, extra: f32) {
         });
     }
     ui.add(egui::DragValue::new(quality).range(1..=100))
-        .on_hover_text("JPEG 质量 · 1 至 100");
+        .on_hover_text("图像质量 · 1 至 100");
 }
 
+pub(super) fn formats(ui: &mut egui::Ui, format: ExportFormat, scope: &str) -> ExportFormat {
+    let items = [
+        ExportFormat::Png,
+        ExportFormat::Jpeg,
+        ExportFormat::Webp,
+        ExportFormat::Avif,
+    ];
+    let index = if format.is_jpeg() {
+        1
+    } else {
+        items.iter().position(|f| *f == format).unwrap_or_default()
+    };
+    let labels = ["PNG", "JPEG", "WebP", "AVIF"];
+    let mut result = format;
+    let responses = dialog_ui::segments(ui, ui.available_width(), labels, index, [true; 4]);
+    for (i, response) in responses.into_iter().enumerate() {
+        #[cfg(windows)]
+        probe_ui::record(
+            ui.ctx(),
+            format!("{scope}_{}", labels[i].to_lowercase()),
+            labels[i],
+            &response,
+            false,
+            true,
+        );
+        if response.clicked() && index != i {
+            result = items[i];
+        }
+        response.on_hover_text(
+            [
+                "无损，保留透明像素",
+                "可限制文件大小，透明区域合并到底色",
+                "无损 WebP，保留透明像素",
+                "有损 AVIF，保留透明通道，编码需要更长时间",
+            ][i],
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = scope;
+    result
+}
+pub(super) fn limit_ui(ui: &mut egui::Ui, format: ExportFormat) -> ExportFormat {
+    if !format.is_jpeg() {
+        return format;
+    }
+    let mut limit = matches!(format, ExportFormat::Target(_));
+    let mut kb = if let ExportFormat::Target(n) = format {
+        n
+    } else {
+        200
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut limit, "限制文件大小");
+        if limit {
+            ui.add(
+                egui::DragValue::new(&mut kb)
+                    .range(4..=65536)
+                    .suffix(" KiB"),
+            );
+        }
+    });
+    if limit {
+        dialog_ui::note(ui, "优先保留原尺寸，必要时等比缩小。");
+        ExportFormat::Target(kb)
+    } else {
+        ExportFormat::Jpeg
+    }
+}
 impl ImageApp {
     pub(super) fn preview_key(&self) -> PreviewKey {
         PreviewKey {
@@ -180,6 +249,10 @@ impl ImageApp {
     }
 
     fn update_size_hint(&mut self, ctx: &egui::Context) {
+        if self.format == ExportFormat::Avif {
+            self.export_draft.size = Some("保存时编码并回读".into());
+            return;
+        }
         let options = self.export_options();
         let key = self.preview_key();
         let draft = &mut self.export_draft;
@@ -231,22 +304,7 @@ impl ImageApp {
     }
 
     fn export_format(&mut self, ui: &mut egui::Ui) {
-        let mut jpeg = self.format == ExportFormat::Jpeg;
-        let [png_button, jpeg_button] =
-            dialog_ui::choices(ui, ui.available_width(), ["PNG · 无损", "JPEG"], &mut jpeg);
-        #[cfg(windows)]
-        for (name, button) in [("export_png", &png_button), ("export_jpeg", &jpeg_button)] {
-            probe_ui::record(ui.ctx(), name.into(), name, button, false, true);
-        }
-        if self.current_has_alpha {
-            png_button.on_hover_text("保留透明像素");
-            jpeg_button.on_hover_text("透明区域将合并到所选底色");
-        }
-        let format = if jpeg {
-            ExportFormat::Jpeg
-        } else {
-            ExportFormat::Png
-        };
+        let format = formats(ui, self.format, "export");
         if format != self.format {
             self.set_export_format(format);
         }
@@ -255,12 +313,11 @@ impl ImageApp {
     fn export_quality(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.;
-            jpeg_quality(
-                ui,
-                &mut self.quality,
-                if self.current_has_alpha { 90. } else { 0. },
-            );
-            if self.current_has_alpha {
+            let matte = self.current_has_alpha && self.format.is_jpeg();
+            if !matches!(self.format, ExportFormat::Target(_)) {
+                jpeg_quality(ui, &mut self.quality, if matte { 90. } else { 0. });
+            }
+            if matte {
                 dialog_ui::right(ui, |ui| {
                     color_button(ui, &mut self.matte).on_hover_text("为透明区域选择填充色");
                     ui.label("底色");
@@ -282,11 +339,7 @@ impl ImageApp {
             if name {
                 accessible_path_input(ui, &mut self.export_draft.stem, "export-name-input", width)
                     .on_hover_text(&self.export_draft.stem);
-                ui.weak(if self.format == ExportFormat::Jpeg {
-                    ".jpg"
-                } else {
-                    ".png"
-                });
+                ui.weak(format!(".{}", self.format.extension()));
             } else {
                 let field = accessible_path_input(
                     ui,
@@ -328,7 +381,11 @@ impl ImageApp {
                 self.export_format(ui);
             });
         }
-        if self.format == ExportFormat::Jpeg {
+        let limited = limit_ui(ui, self.format);
+        if limited != self.format {
+            self.set_export_format(limited);
+        }
+        if self.format.is_jpeg() || self.format == ExportFormat::Avif {
             self.export_quality(ui);
         }
         for name in [true, false] {
@@ -337,11 +394,7 @@ impl ImageApp {
                 self.export_field(ui, name, compact);
             });
         }
-        let ext = if self.format == ExportFormat::Jpeg {
-            "jpg"
-        } else {
-            "png"
-        };
+        let ext = self.format.extension();
         self.export_draft
             .check_destination(ui.ctx(), self.generation, ext, &mut self.export_name);
         if let Some(error) = &self.export_draft.path_error {
@@ -360,7 +413,7 @@ impl ImageApp {
             let scale = (rect.size() - Vec2::splat(8.)) / texture.size_vec2();
             let size = texture.size_vec2() * scale.x.min(scale.y);
             let sample = Rect::from_center_size(rect.center(), size);
-            if self.format == ExportFormat::Png && self.current_has_alpha {
+            if !self.format.is_jpeg() && self.current_has_alpha {
                 let rgb = |c: Color32| [c.r(), c.g(), c.b()];
                 let checker = self
                     .canvas_colors(ui.ctx())
@@ -377,7 +430,7 @@ impl ImageApp {
             response.on_hover_text(if self.format == ExportFormat::Jpeg {
                 "缩略图按当前质量实际压缩，文件大小按完整输出尺寸计算"
             } else {
-                "PNG 缩略预览"
+                "原画面缩略预览，实际编码会在导出时完成"
             });
         } else {
             painter.text(

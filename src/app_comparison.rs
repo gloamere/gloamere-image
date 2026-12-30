@@ -10,6 +10,7 @@ pub(super) struct PinnedImage {
 pub(super) struct Comparison {
     pub pinned: Option<PinnedImage>,
     pub swapped: bool,
+    pub layers: compare_layers::Layers,
     pub sync: bool,
     zoom: f32,
     pan: Vec2,
@@ -22,6 +23,7 @@ impl Default for Comparison {
         Self {
             pinned: None,
             swapped: false,
+            layers: Default::default(),
             sync: true,
             zoom: 1.0,
             pan: Vec2::ZERO,
@@ -83,6 +85,7 @@ impl ImageApp {
     }
 
     pub(super) fn close_comparison(&mut self) {
+        self.clear_difference();
         if let Some(pinned) = self.comparison.pinned.take() {
             // A may be the last owner of a texture; retain accounting through renderer handoff.
             for tile in pinned.tiles {
@@ -154,6 +157,14 @@ impl ImageApp {
         if area.width() < 240.0 || area.height() < 100.0 {
             ui.small("窗口过小，扩大窗口可查看双图；也可在更多中退出对比");
             return false;
+        }
+        if !self.compare_toolbar(ui) {
+            return false;
+        }
+        let area = ui.available_rect_before_wrap().intersect(area);
+        if self.comparison.layers.mode != 0 {
+            self.overlay_canvas(ui, area);
+            return true;
         }
         let (a_rect, b_rect) = pane_rects(area, self.comparison.swapped);
         // Interact with A first so synchronized changes apply to B in this same frame.
@@ -343,7 +354,9 @@ impl ImageApp {
         let nearest = smoke.nearest_pixels;
         let reference = smoke.reference_on_top;
         let read_sticker = smoke.sticker_read_smoke;
-        let show_sticker = smoke.show_sticker || smoke.sticker_image.is_some() || read_sticker;
+        let menu_sticker = smoke.isolated_input && smoke.tool.as_deref() == Some("sticker-menu");
+        let show_sticker =
+            menu_sticker || smoke.show_sticker || smoke.sticker_image.is_some() || read_sticker;
         let sticker_image = smoke.sticker_image.clone();
         let sticker_directory = smoke.directory.clone();
         let zoom_smoke = smoke.sticker_zoom_smoke;
@@ -352,6 +365,9 @@ impl ImageApp {
             self.stickers.configure_smoke(sticker_directory);
             self.stickers.configure_zoom_smoke(zoom_smoke);
             self.create_sticker(ctx);
+            if menu_sticker {
+                self.stickers.menu_for_smoke();
+            }
             if read_sticker {
                 self.stickers.read_latest_for_smoke();
             }
@@ -413,6 +429,61 @@ mod tests {
         );
         (dir, app, ctx, second)
     }
+    #[test]
+    fn new_pair_commits_only_after_matching_b_is_visible() {
+        let (dir, mut app, ctx, second) = loaded_app();
+        app.pin_comparison(&ctx);
+        let first = app.pixels.clone().unwrap();
+        let candidate = light_image_tool::pipeline::load(&second, &Cancellation::default())
+            .unwrap()
+            .pixels
+            .clone();
+        let compare = |path| {
+            PendingIntent::CompareFiles(second.clone(), tasks::Generated(candidate.clone()), path)
+        };
+        let response = |generation, result| light_image_tool::worker::LoadResponse {
+            generation,
+            siblings: Vec::new(),
+            result,
+        };
+        app.perform_intent(compare(dir.path().join("bad.png")), &ctx);
+        app.apply_load_response(
+            response(app.generation, Err(ToolError::Invalid("bad".into()))),
+            &ctx,
+        );
+        assert!(app.opening_pair.is_none());
+        assert!(Arc::ptr_eq(
+            &app.comparison.pinned.as_ref().unwrap().pixels,
+            &first
+        ));
+        app.perform_intent(compare(dir.path().join("a.png")), &ctx);
+        app.apply_load_response(
+            response(app.generation - 1, Err(ToolError::Cancelled)),
+            &ctx,
+        );
+        assert!(app.opening_pair.is_some());
+        assert!(Arc::ptr_eq(
+            &app.comparison.pinned.as_ref().unwrap().pixels,
+            &first
+        ));
+        app.apply_load_response(
+            response(
+                app.generation,
+                light_image_tool::pipeline::load(
+                    &dir.path().join("a.png"),
+                    &Cancellation::default(),
+                ),
+            ),
+            &ctx,
+        );
+        assert!(app.opening_pair.is_none());
+        assert!(Arc::ptr_eq(
+            &app.comparison.pinned.as_ref().unwrap().pixels,
+            &candidate
+        ));
+        assert_eq!(app.pixels.as_ref().unwrap().get_pixel(0, 0)[0], 200);
+    }
+
     #[test]
     fn pinned_a_cannot_be_overwritten_by_same_grid_b_upload() {
         let (_dir, mut app, ctx, second) = loaded_app();

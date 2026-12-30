@@ -1,7 +1,11 @@
 //! Independent, view-only snapshots. Deferred callbacks never own the image resources.
 use super::*;
+#[path = "sticker_actions.rs"]
+mod actions;
 #[path = "app_sticker_region.rs"]
 mod native_region;
+#[path = "sticker_menu.rs"]
+mod pin_menu;
 #[path = "app_sticker_zoom.rs"]
 mod smooth_zoom;
 use light_image_tool::memory::{self, Reservation};
@@ -31,6 +35,11 @@ struct View {
     zoom: f32,
     pan: Vec2,
     on_top: bool,
+    locked: bool,
+    passthrough: bool,
+    hidden: bool,
+    opacity: u8,
+    expanded: Option<f64>,
 }
 impl Default for View {
     fn default() -> Self {
@@ -39,6 +48,11 @@ impl Default for View {
             zoom: 1.0,
             pan: Vec2::ZERO,
             on_top: true,
+            locked: false,
+            passthrough: false,
+            hidden: false,
+            opacity: 100,
+            expanded: None,
         }
     }
 }
@@ -87,6 +101,7 @@ struct MotionCapture {
 
 #[derive(Default)]
 struct Controls {
+    actions: actions::Actions,
     view: View,
     reader: recognition_ui::Reader,
     draws: u64,
@@ -95,6 +110,8 @@ struct Controls {
     canvas: Option<Rect>,
     image_rect: Option<Rect>,
     context_menu_open: bool,
+    preview_menu: bool,
+    preview_menu_started: Option<Instant>,
     move_requests: u64,
     resize_requests: u64,
     zoom_state: Option<smooth_zoom::Zoom>,
@@ -134,9 +151,11 @@ pub(super) struct Stickers {
     stickers: Vec<Sticker>,
     retired: Vec<(u64, Arc<Snapshot>)>,
     next_serial: u64,
+    pub(super) spawn_at: Option<light_image_tool::capture::Bounds>,
+    pub(super) auto_read: bool,
     smoke_directory: Option<PathBuf>,
     smoke_error: Option<String>,
-    zoom_smoke: bool,
+    zoom_smoke: Option<egui::Align2>,
     shutting_down: bool,
     native_error: Option<String>,
 }
@@ -148,9 +167,11 @@ impl Stickers {
             stickers: Vec::new(),
             retired: Vec::new(),
             next_serial: 1,
+            spawn_at: None,
+            auto_read: false,
             smoke_directory: None,
             smoke_error: None,
-            zoom_smoke: false,
+            zoom_smoke: None,
             shutting_down: false,
             native_error: None,
         }
@@ -197,15 +218,24 @@ impl Stickers {
         let pixels =
             light_image_tool::recognition::Source::frozen(&pixels, tiles[0]._display.clone())?;
         let ppp = self.ctx.pixels_per_point();
-        let parent = self.ctx.input(|input| input.viewport().outer_rect);
+        let place = self.spawn_at.map(|b| {
+            Rect::from_min_size(
+                Pos2::new(b.x as f32, b.y as f32) / ppp,
+                Vec2::new(b.w as f32, b.h as f32) / ppp,
+            )
+        });
+        let parent = place.or_else(|| self.ctx.input(|input| input.viewport().outer_rect));
         let canvas = native_work_area(parent, ppp)
             .unwrap_or_else(|| Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 1024.0)));
-        let mut size = initial_size(dimensions);
+        let mut size = place.map_or_else(|| initial_size(dimensions), |r| r.size());
         size *= (canvas.width() * 0.9 / size.x)
             .min(canvas.height() * 0.9 / size.y)
             .min(1.0);
         let center = parent.map_or(canvas.center(), |rect| rect.center());
-        let origin = reachable_position(center - size / 2.0, size, canvas);
+        let origin = match self.zoom_smoke {
+            Some(align) => align.align_size_within_rect(size, canvas).min,
+            None => reachable_position(center - size / 2.0, size, canvas),
+        };
         let initial_image = Rect::from_min_size(origin - canvas.min.to_vec2(), size);
         let reservation = memory::reserve(window_bytes_for_size(canvas.size(), ppp))?;
         let serial = self.next_serial;
@@ -220,6 +250,10 @@ impl Stickers {
         } else {
             background.colors()
         };
+        let mut reader = recognition_ui::Reader::default();
+        if self.auto_read {
+            reader.start(pixels.clone(), recognition_ui::Action::Text, true, false);
+        }
         self.stickers.push(Sticker {
             serial,
             id,
@@ -235,7 +269,8 @@ impl Stickers {
                 _window_reservation: Mutex::new(reservation),
             }),
             controls: Arc::new(Mutex::new(Controls {
-                zoom_smoke: self.zoom_smoke,
+                reader,
+                zoom_smoke: self.zoom_smoke.is_some(),
                 smoke: self.smoke_directory.as_ref().map(|directory| SmokeCapture {
                     directory: directory.clone(),
                     started: Instant::now(),
@@ -248,7 +283,7 @@ impl Stickers {
             })),
             closed: Arc::new(AtomicBool::new(false)),
         });
-        if self.zoom_smoke {
+        if self.zoom_smoke.is_some() {
             self.ctx
                 .send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
         }
@@ -256,6 +291,49 @@ impl Stickers {
         Ok(())
     }
 
+    pub(super) fn take_for_editor(&mut self) -> Option<(String, Arc<memory::Pixels>)> {
+        self.stickers.iter().find_map(|item| {
+            lock(&item.controls)
+                .actions
+                .editor
+                .take()
+                .map(|pixels| (format!("{} · 贴图", item.snapshot.name), pixels))
+        })
+    }
+    pub(super) fn hidden(&self) -> bool {
+        self.count() > 0
+            && self
+                .stickers
+                .iter()
+                .all(|s| s.closed.load(Ordering::Acquire) || lock(&s.controls).view.hidden)
+    }
+    fn set_hidden(&self, sticker: &Sticker, hidden: bool) {
+        lock(&sticker.controls).view.hidden = hidden;
+        self.ctx
+            .send_viewport_cmd_to(sticker.id, egui::ViewportCommand::Visible(!hidden));
+        self.ctx.request_repaint_of(sticker.id);
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+    pub(super) fn toggle_hidden(&mut self) {
+        let hidden = !self.hidden();
+        for sticker in &self.stickers {
+            self.set_hidden(sticker, hidden);
+        }
+    }
+    pub(super) fn recover(&mut self) {
+        for sticker in &self.stickers {
+            {
+                let mut controls = lock(&sticker.controls);
+                controls.view.passthrough = false;
+                controls.view.locked = false;
+                controls.view.opacity = 100;
+            }
+            self.set_hidden(sticker, false);
+            self.ctx
+                .send_viewport_cmd_to(sticker.id, egui::ViewportCommand::MousePassthrough(false));
+            self.ctx.request_repaint_of(sticker.id);
+        }
+    }
     pub(super) fn count(&self) -> usize {
         self.stickers
             .iter()
@@ -318,10 +396,12 @@ impl Stickers {
             let closed = sticker.closed.clone();
             let id = sticker.id;
             let serial = sticker.serial;
-            let on_top = lock(&controls).view.on_top;
+            let view = lock(&controls).view;
             self.ctx.show_viewport_deferred(
                 id,
-                viewport_builder(&sticker.snapshot, on_top),
+                viewport_builder(&sticker.snapshot, view.on_top)
+                    .with_visible(!view.hidden)
+                    .with_mouse_passthrough(view.passthrough),
                 move |ui, class| {
                     draw_sticker(ui, class, id, serial, &weak, &controls, &closed);
                 },
@@ -368,6 +448,12 @@ impl Stickers {
         }
     }
 
+    pub(super) fn menu_for_smoke(&self) {
+        if let Some(item) = self.stickers.last() {
+            lock(&item.controls).preview_menu = true;
+            self.ctx.request_repaint_of(item.id);
+        }
+    }
     pub(super) fn read_latest_for_smoke(&self) {
         if let Some(sticker) = self.stickers.last() {
             lock(&sticker.controls).reader.start(
@@ -380,8 +466,9 @@ impl Stickers {
         }
     }
 
-    pub(super) fn configure_zoom_smoke(&mut self, enabled: bool) {
-        self.zoom_smoke = enabled;
+    pub(super) fn configure_zoom_smoke(&mut self, placement: Option<egui::Align2>) {
+        self.zoom_smoke = placement;
+        let enabled = placement.is_some();
         for sticker in &self.stickers {
             {
                 let mut controls = lock(&sticker.controls);
@@ -499,8 +586,8 @@ impl Stickers {
             "window_budget_bytes": self.window_bytes(),
             "animation_active": windows.iter().any(|window| window["animation_active"] == true),
             "animation_frames": windows.iter().filter_map(|window| window["animation_frames"].as_u64()).sum::<u64>(),
-            "zoom_smoke": self.zoom_smoke,
-            "zoom_smoke_ready": !self.zoom_smoke || windows.iter().any(|window| window["zoom_smoke_completed"] == true),
+            "zoom_smoke": self.zoom_smoke.is_some(),
+            "zoom_smoke_ready": self.zoom_smoke.is_none() || windows.iter().any(|window| window["zoom_smoke_completed"] == true),
             "smoke_configured": self.smoke_directory.is_some(),
             "smoke_ready": self.smoke_ready(),
             "screenshot_ready": windows.iter().any(|window| window["screenshot_ready"] == true),
@@ -730,12 +817,22 @@ fn draw_sticker(
     };
     let mut reader = std::mem::take(&mut lock(controls).reader);
     let escape = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-    if ctx.input(|input| input.viewport().close_requested()) || (escape && !reader.active()) {
+    let locked = lock(controls).view.locked;
+    let native_close = ctx.input(|i| i.viewport().close_requested());
+    if locked && native_close {
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+    }
+    if !locked && (native_close || (escape && !reader.active() && !egui::Popup::is_any_open(&ctx)))
+    {
         close_sticker(&ctx, id, closed, controls);
         return;
     }
     if escape {
-        reader.escape();
+        if egui::Popup::is_any_open(&ctx) {
+            egui::Popup::close_all(&ctx);
+        } else {
+            reader.escape();
+        }
     }
     reader.poll(&ctx);
     let area = ui.max_rect();
@@ -803,7 +900,8 @@ fn draw_sticker(
         egui::Id::new(("sticker-canvas", serial)),
         egui::Sense::click_and_drag(),
     );
-    let menu_was_open = response.context_menu_opened();
+    let preview_menu = lock(controls).preview_menu;
+    let menu_was_open = response.context_menu_opened() || preview_menu;
     let isolated = lock(controls).smoke.is_some();
     if !menu_was_open && ctx.input(|input| input.raw.focused) && !ctx.text_edit_focused() {
         if let Some(action) = recognition_ui::Action::shortcut(&ctx) {
@@ -819,57 +917,118 @@ fn draw_sticker(
             reader.copy();
         }
     }
+    let initial = view;
     let was_on_top = view.on_top;
-    let mut close = false;
-    let mut restore = false;
-    let menu = response.context_menu(|ui| {
-        ui.label("冻结快照 · 主窗口可继续看图");
-        ui.separator();
-        if ui.checkbox(&mut view.on_top, "窗口置顶").changed() {
-            ui.close();
+    let was_passthrough = view.passthrough;
+    let mut fold = false;
+    let keys = !menu_was_open && ctx.input(|i| i.raw.focused) && !ctx.text_edit_focused();
+    if keys && ctx.input(|i| i.modifiers.is_none()) {
+        if ctx.input(|i| i.key_pressed(egui::Key::T)) {
+            view.on_top = !view.on_top;
         }
-        for (icon, action) in [
-            (Icon::ReadText, recognition_ui::Action::Text),
-            (Icon::Region, recognition_ui::Action::Region),
-            (Icon::Qr, recognition_ui::Action::Codes),
-        ] {
-            if ui
-                .add(ActionButton::new(icon, icon.label()).menu())
-                .clicked()
-            {
-                reader.start(snapshot.pixels.clone(), action, true, isolated);
-                ui.close();
-            }
+        if ctx.input(|i| i.key_pressed(egui::Key::B)) {
+            view.hidden = true;
         }
-        if reader.active() && ui.button("退出识别 · Esc").clicked() {
-            reader.close();
-            ui.close();
+        if ctx.input(|i| i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::L)) {
+            view.locked = !view.locked;
         }
-        if ui.button("恢复初始大小").clicked() {
-            restore = true;
-            ui.close();
-        }
-        if let Some(error) = &resize_error {
-            ui.label(
-                egui::RichText::new(error)
-                    .small()
-                    .color(crate::app_theme::palette(ui.ctx()).error),
+        fold = !view.locked && ctx.input(|i| i.key_pressed(egui::Key::R));
+    }
+    if keys && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+        if !reader.active() {
+            reader.start(
+                snapshot.pixels.clone(),
+                recognition_ui::Action::Text,
+                true,
+                isolated,
             );
         }
-        if ui.button("关闭这张贴图").clicked() {
-            close = true;
-            ui.close();
+        reader.open_find();
+    }
+    let mut command = if keys && !isolated {
+        actions::shortcut(&ctx, reader.active())
+    } else {
+        None
+    };
+    let double = !view.locked
+        && !reader.active()
+        && response.double_clicked_by(egui::PointerButton::Primary);
+    fold |= double && ctx.input(|i| i.modifiers.shift_only());
+    let mut close = double && ctx.input(|i| i.modifiers.is_none());
+    let mut restore = false;
+    let frame = egui::Frame::popup(ui.style())
+        .fill(app_theme::palette(&ctx).popover)
+        .stroke(egui::Stroke::new(1., app_theme::palette(&ctx).border))
+        .corner_radius(11)
+        .inner_margin(10);
+    let mut popup = egui::Popup::context_menu(&response)
+        .frame(frame)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    if preview_menu {
+        popup = popup.open(true).at_position(response.rect.center());
+    }
+    let menu = popup.show(|ui| {
+        if let Some(pick) = pin_menu::menu(
+            ui,
+            snapshot.dimensions,
+            &mut view,
+            reader.active(),
+            resize_error.as_deref(),
+        ) {
+            match pick {
+                pin_menu::Command::File(action) => command = Some(action),
+                pin_menu::Command::Read(action) => {
+                    reader.start(snapshot.pixels.clone(), action, true, isolated)
+                }
+                pin_menu::Command::StopReading => reader.close(),
+                pin_menu::Command::Fold => fold = true,
+                pin_menu::Command::Restore => restore = true,
+                pin_menu::Command::Hide => view.hidden = true,
+                pin_menu::Command::Close => close = true,
+            }
         }
     });
-    let menu_open = response.context_menu_opened();
-    let move_window = !menu_was_open
+    if view.hidden != initial.hidden {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!view.hidden));
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+    if !isolated && let Some(action) = command {
+        let path = if action == actions::Action::Save {
+            tasks::destination("贴图")
+        } else {
+            None
+        };
+        if action != actions::Action::Save || path.is_some() {
+            lock(controls)
+                .actions
+                .start(&ctx, action, snapshot.pixels.clone(), path);
+        }
+    }
+    let menu_open = response.context_menu_opened() || preview_menu;
+    let move_window = !view.locked
+        && !view.passthrough
+        && !menu_was_open
         && !menu_open
         && (!reader.active() || ui.input(|i| i.modifiers.alt))
         && response.drag_started_by(egui::PointerButton::Primary);
     if move_window || menu_open && !restore {
         zoom.lose_focus(now);
     }
+    if was_passthrough != view.passthrough {
+        reader.close();
+        ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(view.passthrough));
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+    if fold {
+        if let Some(level) = view.expanded.take() {
+            zoom.retarget_center(level, now);
+        } else {
+            view.expanded = Some(zoom.collapse(now));
+        }
+    }
     if restore {
+        view.expanded = None;
+        view.opacity = 100;
         zoom.reset(now);
     }
     // Windows can deliver wheel events to the hovered inactive window. Focus is
@@ -881,11 +1040,18 @@ fn draw_sticker(
         && let Some(pointer) = pointer
     {
         let points = wheel_points(&events, area.height());
-        zoom.wheel(
-            points,
-            pointer + actual.min.to_vec2() - area.min.to_vec2(),
-            now,
-        );
+        if points != 0.
+            && ctx.input(|i| i.modifiers.shift || i.modifiers.command || i.modifiers.ctrl)
+        {
+            view.opacity = (view.opacity as i16 + points.signum() as i16 * 5).clamp(15, 100) as u8;
+        } else if !view.locked && points != 0. {
+            view.expanded = None;
+            zoom.wheel(
+                points,
+                pointer + actual.min.to_vec2() - area.min.to_vec2(),
+                now,
+            );
+        }
     }
     if zoom_smoke && !completed && draws >= 1 {
         let active = zoom.tick(now).active;
@@ -902,7 +1068,7 @@ fn draw_sticker(
                 delta: Vec2::new(0.0, direction),
                 modifiers: egui::Modifiers::NONE,
             };
-            let anchor = zoom.tick(now).image_world.center();
+            let anchor = zoom.anchor();
             zoom.wheel(wheel_points(&[wheel], area.height()), anchor, now);
         }
     }
@@ -913,16 +1079,25 @@ fn draw_sticker(
     view.fit = true;
     view.pan = Vec2::ZERO;
     view.zoom = image_rect.width() * ppp / snapshot.dimensions[0] as f32;
-    let painter = ui.painter_at(image_rect.intersect(area));
+    let mut painter = ui.painter_at(image_rect.intersect(area));
+    let opacity = if view.passthrough {
+        view.opacity.min(52)
+    } else {
+        view.opacity
+    } as f32
+        / 100.;
     let (background, checker) = snapshot.background;
-    painter.rect_filled(
-        image_rect,
-        0.0,
-        Color32::from_rgb(background[0], background[1], background[2]),
-    );
-    if let Some(colors) = checker {
-        viewer_ui::paint_checker(&painter, image_rect, colors);
+    if opacity >= 1. {
+        painter.rect_filled(
+            image_rect,
+            0.,
+            Color32::from_rgb(background[0], background[1], background[2]),
+        );
+        if let Some(colors) = checker {
+            viewer_ui::paint_checker(&painter, image_rect, colors);
+        }
     }
+    painter.multiply_opacity(opacity);
     for tile in &snapshot.tiles {
         let rect = tile.destination(image_rect);
         if rect.intersects(area) {
@@ -948,6 +1123,37 @@ fn draw_sticker(
             !menu_was_open && !menu_open,
             true,
         );
+    }
+    {
+        let mut state = lock(controls);
+        if view.passthrough && !was_passthrough {
+            state.actions.show(&ctx, "已穿透 · 在主窗口恢复贴图");
+        } else if view.locked != initial.locked {
+            state.actions.show(
+                &ctx,
+                if view.locked {
+                    "已锁定 · L 解锁"
+                } else {
+                    "已解锁"
+                },
+            );
+        } else if view.locked && (response.clicked() || escape) {
+            state.actions.show(&ctx, "已锁定 · 按 L 或右键解锁");
+        } else if view.on_top != was_on_top {
+            state.actions.show(
+                &ctx,
+                if view.on_top {
+                    "贴图已置顶"
+                } else {
+                    "已取消置顶"
+                },
+            );
+        } else if view.opacity != initial.opacity {
+            state
+                .actions
+                .show(&ctx, format!("不透明度 {}%", view.opacity));
+        }
+        state.actions.poll(ui, image_rect.intersect(area));
     }
     if move_window {
         ctx.send_viewport_cmd_to(id, egui::ViewportCommand::StartDrag);
@@ -1091,10 +1297,18 @@ fn draw_sticker(
                 .smoke
                 .as_ref()
                 .is_none_or(|smoke| smoke.motion.iter().all(|capture| capture.saved));
+        // A fast GPU can render many frames before the popup has faded in.
+        let menu_ready = !preview_menu
+            || controls
+                .preview_menu_started
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                >= std::time::Duration::from_millis(250);
         let ready = region_ready
             && !controls.reader.busy()
             && !controls.region.needs_repaint()
             && controls.draws >= 2
+            && menu_ready
             && !plan.active
             && (!zoom_smoke || controls.zoom_smoke_completed)
             && motion_ready;
@@ -1222,19 +1436,26 @@ fn save_smoke_screenshot(
         }
         let result = (|| -> Result<(), String> {
             std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-            let bytes: Vec<u8> = image
-                .pixels
-                .iter()
-                .flat_map(|pixel| pixel.to_array())
-                .collect();
-            image::save_buffer(
-                directory.join(format!("{stem}.png")),
-                &bytes,
+            // Keep GPU probe work below the animation frame deadline. The
+            // original premultiplied RGBA bytes must be retained verbatim.
+            let started = Instant::now();
+            let file = std::fs::File::create(directory.join(format!("{stem}.png")))
+                .map_err(|e| e.to_string())?;
+            let mut encoder = png::Encoder::new(
+                std::io::BufWriter::new(file),
                 image.size[0] as u32,
                 image.size[1] as u32,
-                image::ColorType::Rgba8,
-            )
-            .map_err(|error| error.to_string())?;
+            );
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fastest);
+            encoder.set_filter(png::Filter::NoFilter);
+            let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+            writer
+                .write_image_data(image.as_raw())
+                .map_err(|e| e.to_string())?;
+            writer.finish().map_err(|e| e.to_string())?;
+            report["evidence_write_ms"] = (started.elapsed().as_millis() as u64).into();
             std::fs::write(
                 directory.join(format!("{stem}.json")),
                 serde_json::to_vec_pretty(&report).map_err(|error| error.to_string())?,
@@ -1379,6 +1600,44 @@ mod tests {
     }
 
     #[test]
+    fn hiding_one_pin_preserves_other_windows_and_recovery_clears_passthrough() {
+        let (ctx, mut pins, tile, _) = setup();
+        push(&mut pins, &tile);
+        push(&mut pins, &tile);
+        let root = root_pass(&ctx, &mut pins, 1);
+        let first = &pins.stickers[0];
+        child_pass(&ctx, &root, first.id, vec![], false);
+        let key = |key| {
+            [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    modifiers: egui::Modifiers::NONE,
+                    pressed,
+                    repeat: false,
+                })
+                .collect::<Vec<_>>()
+        };
+        child_pass(&ctx, &root, first.id, key(egui::Key::L), false);
+        child_pass(&ctx, &root, first.id, key(egui::Key::Escape), false);
+        assert!(lock(&first.controls).view.locked);
+        assert!(!first.closed.load(Ordering::Acquire));
+        child_pass(&ctx, &root, first.id, key(egui::Key::B), false);
+        assert!(lock(&first.controls).view.hidden);
+        assert!(!lock(&pins.stickers[1].controls).view.hidden);
+        assert!(!pins.hidden());
+        lock(&first.controls).view.passthrough = true;
+        pins.toggle_hidden();
+        assert!(pins.hidden());
+        pins.recover();
+        for pin in &pins.stickers {
+            let view = lock(&pin.controls).view;
+            assert!(!view.locked && !view.passthrough && !view.hidden);
+        }
+    }
+
+    #[test]
     fn automatic_canvas_background_is_neutral_and_frozen_when_theme_changes() {
         for (initial, next) in [
             (egui::Theme::Dark, egui::Theme::Light),
@@ -1514,7 +1773,7 @@ mod tests {
     #[test]
     fn wheel_bursts_move_gpu_rect_without_any_native_resize_commands() {
         let (ctx, mut stickers, tile, _) = setup();
-        stickers.configure_zoom_smoke(true);
+        stickers.configure_zoom_smoke(Some(egui::Align2::CENTER_CENTER));
         push(&mut stickers, &tile);
         let id = stickers.stickers[0].id;
         let root = root_pass(&ctx, &mut stickers, 1);
@@ -2014,7 +2273,7 @@ mod tests {
         let (ctx, mut stickers, tile, _) = setup();
         let directory = tempfile::tempdir().unwrap();
         stickers.configure_smoke(directory.path().to_path_buf());
-        stickers.configure_zoom_smoke(true);
+        stickers.configure_zoom_smoke(Some(egui::Align2::CENTER_CENTER));
         push(&mut stickers, &tile);
         let id = stickers.stickers[0].id;
         let root = root_pass(&ctx, &mut stickers, 1);

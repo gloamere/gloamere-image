@@ -1,4 +1,5 @@
 //! Preferences contain no image history and do not participate in exports.
+pub mod bindings;
 use crate::{Result, ToolError};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -163,7 +164,7 @@ impl ViewerOptions {
     }
 }
 
-fn read_settings<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+pub(crate) fn read_settings<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
@@ -208,7 +209,7 @@ pub fn save(path: &Path, settings: &Preferences) -> Result<()> {
     write_settings(path, settings)
 }
 
-fn write_settings(path: &Path, settings: &impl Serialize) -> Result<()> {
+pub(crate) fn write_settings(path: &Path, settings: &impl Serialize) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| ToolError::Invalid("设置目录不存在".into()))?;

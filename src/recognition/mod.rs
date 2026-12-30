@@ -3,10 +3,13 @@
 //! to match egui's CCursor (not UTF-8 bytes or UTF-16 code units).
 mod codes;
 mod engine;
+pub mod index;
+pub mod models;
+pub mod office;
 mod source;
 mod worker;
 pub use source::Source;
-pub use worker::{recognize, worker_main};
+pub use worker::{Stream, recognize, stream_main, worker_main};
 
 use crate::{
     Result, ToolError,

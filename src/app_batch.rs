@@ -13,7 +13,7 @@ pub(super) struct BatchDialog {
     recipe: Recipe,
     destination_chosen: bool,
     rows: Vec<Row>,
-    worker: BrowserWorker<Vec<Row>>,
+    worker: BrowserWorker<(Vec<Row>, bool)>,
     stop: Stop,
     completed: Arc<AtomicUsize>,
     executing: bool,
@@ -41,7 +41,7 @@ impl BatchDialog {
             recipe,
             destination_chosen: false,
             rows: vec![],
-            worker: BrowserWorker::new("batch-images", ctx.clone(), |_, _| Ok(vec![])),
+            worker: BrowserWorker::new("batch-images", ctx.clone(), |_, _| Ok((vec![], true))),
             stop: Stop::default(),
             completed: Arc::new(AtomicUsize::new(0)),
             executing: false,
@@ -73,7 +73,7 @@ impl BatchDialog {
         self.files = files;
     }
 
-    fn start(&mut self, run: bool, current: Option<(PathBuf, String)>) {
+    fn start(&mut self, run: bool, current: Option<(PathBuf, String)>, db: Option<PathBuf>) {
         if self.worker.is_busy()
             || self.files.is_empty()
             || (run
@@ -104,9 +104,13 @@ impl BatchDialog {
             move |_, _| {
                 let report = |n| progress.store(n, Ordering::Release);
                 if run {
-                    Ok(engine::run(rows, &recipe, &stop, report))
+                    let rows = engine::run(rows, &recipe, &stop, report);
+                    let synced =
+                        !recipe.rename || engine::follow_renames(db.as_deref(), &rows).is_ok();
+                    Ok((rows, synced))
                 } else {
                     engine::check(&files, &recipe, current.as_ref(), &stop, report)
+                        .map(|rows| (rows, true))
                 }
             },
         );
@@ -128,27 +132,33 @@ impl BatchDialog {
         let compact = ui.available_width() < 345.;
         if !r.rename {
             ui.add_space(2.);
-            ui.horizontal(|ui| {
-                dialog_ui::field_label(ui, "输出格式");
-                let mut jpeg = r.format == ExportFormat::Jpeg;
-                let [_, button] =
-                    dialog_ui::choices(ui, ui.available_width(), ["PNG", "JPEG"], &mut jpeg);
-                record_button(&button, "batch_jpeg", "JPEG");
-                r.format = if jpeg {
-                    ExportFormat::Jpeg
-                } else {
-                    ExportFormat::Png
-                };
-            });
-            if r.format == ExportFormat::Jpeg {
+            if r.stamp.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("已应用工具箱水印");
+                    if ui.small_button("移除").clicked() {
+                        r.stamp = None;
+                    }
+                });
+            }
+            r.format = export_ui::formats(ui, r.format, "batch");
+            r.format = export_ui::limit_ui(ui, r.format);
+            if r.format.is_jpeg() || r.format == ExportFormat::Avif {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.;
-                    export_ui::jpeg_quality(ui, &mut r.quality, 90.);
-                    dialog_ui::right(ui, |ui| {
-                        export_ui::color_button(ui, &mut r.matte)
-                            .on_hover_text("JPEG 的透明区域将填充为此颜色");
-                        ui.label("底色");
-                    });
+                    if !matches!(r.format, ExportFormat::Target(_)) {
+                        export_ui::jpeg_quality(
+                            ui,
+                            &mut r.quality,
+                            if r.format.is_jpeg() { 90. } else { 0. },
+                        );
+                    }
+                    if r.format.is_jpeg() {
+                        dialog_ui::right(ui, |ui| {
+                            export_ui::color_button(ui, &mut r.matte)
+                                .on_hover_text("JPEG 的透明区域将填充为此颜色");
+                            ui.label("底色");
+                        });
+                    }
                 });
             }
             ui.horizontal(|ui| {
@@ -411,7 +421,23 @@ fn record_button(button: &egui::Response, id: &str, label: &str) {
 
 impl ImageApp {
     pub(super) fn document_blocked(&self) -> bool {
-        self.rename.blocks_document() || self.batch.is_some()
+        self.commands.search.is_some()
+            || self.rename.blocks_document()
+            || self.batch.is_some()
+            || self.desk.is_some()
+            || self.library.open()
+            || self.tabs.previewing()
+            || self.strip.is_some()
+    }
+    pub(super) fn stamped_batch(
+        &mut self,
+        ctx: &egui::Context,
+        stamp: light_image_tool::studio::watermark::Stamp,
+    ) {
+        self.begin_batch(ctx);
+        if let Some(batch) = &mut self.batch {
+            batch.recipe.stamp = Some(stamp);
+        }
     }
     pub(super) fn begin_batch(&mut self, ctx: &egui::Context) {
         if self.document_blocked()
@@ -435,7 +461,7 @@ impl ImageApp {
             return;
         };
         match response.result {
-            Ok(rows) => {
+            Ok((rows, synced)) => {
                 let done = rows.iter().filter(|r| r.done).count();
                 let skipped = rows.iter().filter(|r| r.error.is_some()).count();
                 dialog.finished = dialog.executing;
@@ -448,6 +474,7 @@ impl ImageApp {
                                 if row.done
                                     && let Some(target) = row.target.as_ref()
                                 {
+                                    self.tabs.retarget(&row.source, target);
                                     file.clone_from(target);
                                 }
                             }
@@ -464,10 +491,14 @@ impl ImageApp {
                             self.refresh_browser();
                         }
                     }
-                    format!(
+                    let mut summary = format!(
                         "已完成 {done} 项 · 跳过或失败 {skipped} 项 · 未执行 {} 项",
                         rows.len() - done - skipped
-                    )
+                    );
+                    if !synced {
+                        summary.push_str("。图片库未能同步标记和书签，请核对");
+                    }
+                    summary
                 } else {
                     format!("待处理 {} 项 · 跳过 {skipped} 项", rows.len() - skipped)
                 };
@@ -736,6 +767,7 @@ impl ImageApp {
                 self.loaded
                     .as_ref()
                     .map(|im| (im.path.clone(), im.source_sha256.clone())),
+                self.library_db(),
             );
             ctx.request_repaint();
         } else if !busy && (close || response.dismissed || response.cancel_requested) {

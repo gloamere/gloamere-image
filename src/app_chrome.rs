@@ -200,7 +200,49 @@ impl ImageApp {
                     self.document_name(),
                     if self.unsaved() { " *" } else { "" }
                 );
-                let width = (control_x - area.left() - TITLE_LEFT - 12.0).max(16.0);
+                let mut tools_x = control_x;
+                #[cfg(windows)]
+                if area.width() > 435. {
+                    tools_x -= BUTTON + 2.;
+                    let target = Rect::from_min_size(Pos2::new(tools_x, y), Vec2::splat(BUTTON));
+                    let res = ui
+                        .add_enabled_ui(list_enabled, |ui| {
+                            ui.put(
+                                target,
+                                CompactAction::new(Icon::Region, "截图与贴图").help(
+                                    &self
+                                        .commands
+                                        .bindings
+                                        .named(settings::bindings::Action::Capture, "截图与贴图"),
+                                ),
+                            )
+                        })
+                        .inner;
+                    if res.clicked() {
+                        self.show_capture_panel();
+                    }
+                }
+                if area.width() > 490. {
+                    tools_x -= BUTTON + 2.;
+                    let target = Rect::from_min_size(Pos2::new(tools_x, y), Vec2::splat(BUTTON));
+                    let res = ui
+                        .add_enabled_ui(list_enabled, |ui| {
+                            ui.put(
+                                target,
+                                CompactAction::new(Icon::Filter, "图片工具箱").help(
+                                    &self
+                                        .commands
+                                        .bindings
+                                        .named(settings::bindings::Action::Toolbox, "图片工具箱"),
+                                ),
+                            )
+                        })
+                        .inner;
+                    if res.clicked() {
+                        self.show_desk(ui.ctx(), desk_ui::Page::Office);
+                    }
+                }
+                let width = (tools_x - area.left() - TITLE_LEFT - 12.0).max(16.0);
                 let galley = ui.painter().layout_no_wrap(
                     title.clone(),
                     egui::FontId::proportional(13.0),
@@ -238,7 +280,7 @@ impl ImageApp {
                 ));
                 let drag_rect = Rect::from_min_max(
                     Pos2::new(title_rect.right(), area.top() + 4.0),
-                    Pos2::new(control_x - 8.0, area.bottom() - 4.0),
+                    Pos2::new(tools_x - 8.0, area.bottom() - 4.0),
                 );
                 if drag_rect.is_positive() {
                     let drag = ui.interact(

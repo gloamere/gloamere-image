@@ -27,8 +27,21 @@ impl ImageApp {
             });
         });
         ui.separator();
-        close |= self.ai_detection_menu_entry(ui);
-        close |= self.reader_menu(ui, ready);
+        if ui
+            .add(ActionButton::new(Icon::List, "查找工具 · Ctrl+K").menu())
+            .clicked()
+        {
+            self.search_tools();
+            close = true;
+        }
+        #[cfg(windows)]
+        if ui
+            .add(ActionButton::new(Icon::Region, "截图与贴图").menu())
+            .clicked()
+        {
+            self.show_capture_panel();
+            close = true;
+        }
         let path = ui.add(ActionButton::new(Icon::Open, "通过路径打开…").menu());
         if newly_opened {
             path.request_focus();
@@ -72,10 +85,52 @@ impl ImageApp {
             close = true;
         }
         ui.separator();
+        close |= self.reader_menu(ui, ready);
+        if ui
+            .add(
+                ActionButton::new(
+                    Icon::Filter,
+                    &self
+                        .commands
+                        .bindings
+                        .named(settings::bindings::Action::Toolbox, "图片工具箱"),
+                )
+                .menu(),
+            )
+            .clicked()
+        {
+            self.show_desk(ui.ctx(), desk_ui::Page::Office);
+            close = true;
+        }
+        if ui
+            .add(
+                ActionButton::new(
+                    Icon::List,
+                    &self
+                        .commands
+                        .bindings
+                        .named(settings::bindings::Action::Library, "图片库"),
+                )
+                .menu(),
+            )
+            .clicked()
+        {
+            self.show_library(ctx, false);
+            close = true;
+        }
+        close |= self.ai_detection_menu_entry(ui);
+        ui.separator();
         if ui
             .add_enabled(
                 !self.loading && self.work.is_none(),
-                ActionButton::new(Icon::List, "批量处理 · Ctrl+Shift+B").menu(),
+                ActionButton::new(
+                    Icon::List,
+                    &self
+                        .commands
+                        .bindings
+                        .named(settings::bindings::Action::Batch, "批量处理"),
+                )
+                .menu(),
             )
             .clicked()
         {
@@ -83,6 +138,21 @@ impl ImageApp {
             close = true;
         }
         viewer_ui::probe_collapsing(ui, "文件", |ui| {
+            if ui
+                .add(ActionButton::new(Icon::Plus, "新标签打开 · Ctrl+T").menu())
+                .clicked()
+            {
+                self.open_tabs_dialog(ctx);
+                close = true;
+            }
+            if self.tabs.can_reopen()
+                && ui
+                    .add(ActionButton::new(Icon::Restore, "恢复关闭的标签 · Ctrl+Shift+T").menu())
+                    .clicked()
+            {
+                self.tab_command(tab_ui::Command::Reopen, ctx);
+                close = true;
+            }
             let file = self.current_file_path().is_some() && self.work.is_none();
             if ui
                 .add_enabled(

@@ -10,7 +10,9 @@ use std::{ops::Range, time::Duration};
 mod canvas;
 #[path = "recognition_ui/panel.rs"]
 mod panel;
-use panel::{Style, button};
+use controls::{Style, button};
+#[path = "recognition_ui/search.rs"]
+mod search;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Action {
@@ -81,6 +83,7 @@ pub(super) struct Reader {
     reveal: bool,
     report: Option<Document>,
     flow: Flow,
+    find: search::Find,
     edited: String,
     baseline: String,
     layout: Layout,
@@ -94,6 +97,15 @@ pub(super) struct Reader {
 }
 
 impl Reader {
+    pub(super) fn for_tools(
+        &self,
+        pixels: &Arc<light_image_tool::memory::Pixels>,
+    ) -> Option<(Document, String)> {
+        if self.mode != Some(Mode::Text) || !self.pixels.as_ref()?.matches(pixels) {
+            return None;
+        }
+        Some((self.report.clone()?, self.edited.clone()))
+    }
     pub(super) fn active(&self) -> bool {
         self.pixels.is_some()
     }
@@ -126,7 +138,10 @@ impl Reader {
         self.sync_cursor = true;
     }
     pub(super) fn escape(&mut self) {
-        if self.region && self.bounds.is_some() {
+        if self.find.open && !self.region {
+            self.find = search::Find::default();
+            self.clear_selection();
+        } else if self.region && self.bounds.is_some() {
             self.bounds = None;
             self.anchor = None;
         } else if self.region && self.report.is_some() {
@@ -221,6 +236,7 @@ impl Reader {
         if self.mode == Some(mode) {
             return;
         }
+        self.find = search::Find::default();
         let cached = self.other_tab.take().filter(|tab| tab.mode == mode);
         self.other_tab = self.mode.zip(self.report.take()).map(|(mode, report)| Tab {
             mode,
@@ -263,6 +279,7 @@ impl Reader {
         });
         self.edited.clone_from(&self.flow.text);
         self.baseline.clone_from(&self.flow.text);
+        self.refresh_matches();
     }
     fn notify(&mut self, message: impl Into<String>) {
         self.notice = Some((message.into(), Instant::now() + Duration::from_millis(2200)));
@@ -416,13 +433,13 @@ impl Reader {
     }
 }
 
-fn export_text(
+pub(super) fn export_text(
     path: &std::path::Path,
     extension: &str,
     text: &str,
 ) -> light_image_tool::Result<()> {
     use std::io::Write;
-    if !matches!(extension, "txt" | "md")
+    if !matches!(extension, "txt" | "md" | "tsv")
         || !path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case(extension))
@@ -492,6 +509,18 @@ impl ImageApp {
         ctx.request_repaint();
     }
     pub(super) fn update_reader(&mut self, ctx: &egui::Context) {
+        if !self.loading
+            && let Some((generation, sha, query)) = self.opening_hit.take()
+            && self.generation == generation
+            && self.error.is_none()
+        {
+            if self.loaded.as_ref().is_some_and(|i| i.source_sha256 == sha) {
+                self.begin_reading(Action::Text, ctx);
+                self.reader.search_for(query);
+            } else {
+                self.toast(ctx, "原文件内容已变化，请重新识别后再查找");
+            }
+        }
         if self.read_startup && self.pixels.is_some() && !self.loading {
             self.read_startup = false;
             self.begin_reading(Action::Text, ctx);

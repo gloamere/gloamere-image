@@ -105,7 +105,7 @@ impl ImageApp {
             self.status = "请先结束编辑，并在列表中保留至少两张图片".into();
         } else {
             self.browse.running = true;
-            self.status = "幻灯片播放中 · F6 或 Esc 停止".into();
+            self.status = "幻灯片播放中 · Esc 停止".into();
         }
         self.browse.deadline = None;
     }
@@ -244,6 +244,23 @@ impl ImageApp {
 
     pub(super) fn browse_menu(&mut self, ui: &mut egui::Ui) -> bool {
         let mut close = false;
+        if ui
+            .add_enabled(
+                self.loaded.is_some() && !self.loading,
+                ActionButton::new(
+                    Icon::FitWidth,
+                    &self
+                        .commands
+                        .bindings
+                        .named(settings::bindings::Action::Read, "连续阅读"),
+                )
+                .menu(),
+            )
+            .clicked()
+        {
+            self.start_strip(ui.ctx());
+            close = true;
+        }
         let running = self.browse.running;
         let can_start = self.loaded.is_some()
             && !self.editing
@@ -253,11 +270,14 @@ impl ImageApp {
             running || can_start,
             ActionButton::new(
                 if running { Icon::Pause } else { Icon::Play },
-                if running {
-                    "停止幻灯片 · F6"
-                } else {
-                    "播放幻灯片 · F6"
-                },
+                &self.commands.bindings.named(
+                    settings::bindings::Action::Slide,
+                    if running {
+                        "停止幻灯片"
+                    } else {
+                        "播放幻灯片"
+                    },
+                ),
             )
             .menu(),
         );

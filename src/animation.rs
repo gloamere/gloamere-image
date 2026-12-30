@@ -1,6 +1,7 @@
 //! Demand-driven animation. No decoder, queue or cache collects an entire animation.
 //! Limits cover application buffers and conservative codec admission, not allocator/driver RSS.
 mod apng;
+mod timeline;
 use crate::{Cancellation, Result, ToolError, memory, pipeline};
 pub(crate) use apng::first_frame_preview;
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage, metadata::Orientation};
@@ -674,7 +675,14 @@ pub(crate) fn try_load(
     let frame_count = apng_info
         .as_ref()
         .map(|info| info.frames)
-        .or_else(|| (format == ImageFormat::WebP).then_some(webp_info.frames.len() as u32));
+        .or_else(|| (format == ImageFormat::WebP).then_some(webp_info.frames.len() as u32))
+        .or_else(|| {
+            if format == ImageFormat::Gif {
+                timeline::gif_count(&bytes, cancel)
+            } else {
+                None
+            }
+        });
     let mut source = Arc::new(AnimationSource {
         bytes: bytes.clone(),
         compressed_scratch,
@@ -777,6 +785,7 @@ impl Decoder {
                 }
                 let mut raw = vec![0; width as usize * height as usize * 4];
                 decoder.read_into_buffer(&mut raw).map_err(codec_error)?;
+                pipeline::finish_gif_frame(decoder)?;
                 cancel.check()?;
                 let mut output = canvas.clone();
                 for y in 0..height {
@@ -1019,7 +1028,7 @@ pub struct AnimationResponse {
 }
 #[derive(Default)]
 struct WorkerState {
-    pending: Option<AnimationRequest>,
+    pending: Option<(AnimationRequest, Option<u32>)>,
     active_cancel: Option<Cancellation>,
     clear: bool,
     shutdown: bool,
@@ -1045,7 +1054,7 @@ impl AnimationWorker {
             .spawn(move || {
                 let mut active: Option<(u64, FrameStream)> = None;
                 loop {
-                    let request = {
+                    let (request, seek) = {
                         let (lock, wake) = &*input;
                         let mut state = lock.lock().unwrap();
                         while state.pending.is_none() && !state.shutdown && !state.clear {
@@ -1058,11 +1067,11 @@ impl AnimationWorker {
                             active = None;
                             state.clear = false;
                         }
-                        let Some(request) = state.pending.take() else {
+                        let Some((request, seek)) = state.pending.take() else {
                             continue;
                         };
                         state.active_cancel = Some(request.cancel.clone());
-                        request
+                        (request, seek)
                     };
                     let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         request.cancel.check()?;
@@ -1089,7 +1098,12 @@ impl AnimationWorker {
                             }
                             state.active_cancel = Some(active.as_ref().unwrap().1.cancel.clone());
                         }
-                        active.as_mut().unwrap().1.next_frame()
+                        let stream = &mut active.as_mut().unwrap().1;
+                        if let Some(frame) = seek {
+                            stream.seek(frame).map(Some)
+                        } else {
+                            stream.next_frame()
+                        }
                     }))
                     .unwrap_or_else(|_| {
                         Err(ToolError::Invalid("动画解码器异常，已保留当前帧".into()))
@@ -1119,6 +1133,13 @@ impl AnimationWorker {
         }
     }
     pub fn request(&self, request: AnimationRequest) {
+        self.enqueue(request, None);
+    }
+    pub fn seek(&self, mut request: AnimationRequest, frame: u32) {
+        request.restart = true;
+        self.enqueue(request, Some(frame));
+    }
+    fn enqueue(&self, request: AnimationRequest, seek: Option<u32>) {
         let (lock, wake) = &*self.shared;
         let mut state = lock.lock().unwrap();
         if state.shutdown {
@@ -1130,7 +1151,7 @@ impl AnimationWorker {
             }
             state.clear = true;
         }
-        if let Some(old) = state.pending.replace(request) {
+        if let Some((old, _)) = state.pending.replace((request, seek)) {
             old.cancel.cancel();
         }
         wake.notify_one();
@@ -1145,7 +1166,7 @@ impl AnimationWorker {
         if let Some(cancel) = &state.active_cancel {
             cancel.cancel();
         }
-        if let Some(pending) = state.pending.take() {
+        if let Some((pending, _)) = state.pending.take() {
             pending.cancel.cancel();
         }
         self.result.lock().unwrap().take();
@@ -1172,6 +1193,7 @@ impl Drop for AnimationWorker {
 /// Monotonic accumulated deadlines; pause/resume intentionally rebases to avoid catch-up.
 #[derive(Debug, Clone)]
 pub struct PlaybackClock {
+    speed: u32,
     deadline: Option<Instant>,
     delay: Duration,
 }
@@ -1179,11 +1201,12 @@ impl PlaybackClock {
     pub fn new(delay: Duration) -> Self {
         Self {
             deadline: None,
+            speed: 100,
             delay: normalize_delay(delay).0,
         }
     }
     pub fn resume(&mut self, now: Instant) {
-        self.deadline = now.checked_add(self.delay);
+        self.deadline = now.checked_add(self.scaled_delay());
     }
     pub fn pause(&mut self) {
         self.deadline = None;
@@ -1207,7 +1230,7 @@ impl PlaybackClock {
                 self.pause();
                 return false;
             }
-            self.deadline = deadline.checked_add(self.delay);
+            self.deadline = deadline.checked_add(self.scaled_delay());
         }
         true
     }

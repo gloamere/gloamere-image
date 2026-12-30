@@ -13,6 +13,8 @@ pub enum Shape {
     Rectangle([u32; 4]),
     Pen(Vec<Point>),
     Highlight([u32; 4]),
+    Cover([u32; 4]),
+    Blur([u32; 4]),
     Mosaic([u32; 4]),
     Text {
         at: Point,
@@ -63,7 +65,7 @@ pub fn arrow_wings(a: Point, b: Point, width: u32) -> [[f32; 2]; 2] {
 }
 
 impl Mark {
-    pub(crate) fn render(&self, image: &mut RgbaImage, cancel: &Cancellation) -> Result<()> {
+    pub fn render(&self, image: &mut RgbaImage, cancel: &Cancellation) -> Result<()> {
         cancel.check()?;
         let (w, h) = image.dimensions();
         let inside = |p: &Point| p[0] < w && p[1] < h;
@@ -128,7 +130,11 @@ impl Mark {
                     ));
                 }
             }
-            Shape::Rectangle(bounds) | Shape::Mosaic(bounds) | Shape::Highlight(bounds) => {
+            Shape::Rectangle(bounds)
+            | Shape::Mosaic(bounds)
+            | Shape::Highlight(bounds)
+            | Shape::Cover(bounds)
+            | Shape::Blur(bounds) => {
                 let [x, y, width, height] = *bounds;
                 let right = x
                     .checked_add(width)
@@ -151,11 +157,38 @@ impl Mark {
                             self.segment(image, point(pair[0]), point(pair[1]), cancel)?;
                         }
                     }
-                    Shape::Highlight(_) => {
+                    Shape::Blur(_) => {
+                        let _scratch =
+                            crate::memory::reserve(crate::memory::rgba_bytes(width, height) * 6)?;
+                        let mut part =
+                            image::imageops::crop_imm(image, x, y, width, height).to_image();
+                        // The blur kernel expects premultiplied alpha. Transparent
+                        // RGB must never tint text, cutouts or pasted screenshots.
+                        let alpha = part.pixels().any(|p| p[3] != 255);
+                        if alpha {
+                            scale_alpha(&mut part, true, cancel)?;
+                        }
+                        let mut blurred =
+                            image::imageops::fast_blur(&part, self.width.clamp(2, 48) as f32);
+                        if alpha {
+                            scale_alpha(&mut blurred, false, cancel)?;
+                        }
+                        cancel.check()?;
+                        image::imageops::replace(image, &blurred, x as i64, y as i64);
+                    }
+                    Shape::Cover(_) | Shape::Highlight(_) => {
                         for j in y..bottom {
                             cancel.check()?;
                             for i in x..right {
-                                blend(image.get_pixel_mut(i, j), self.color, 96);
+                                blend(
+                                    image.get_pixel_mut(i, j),
+                                    self.color,
+                                    if matches!(self.shape, Shape::Cover(_)) {
+                                        255
+                                    } else {
+                                        96
+                                    },
+                                );
                             }
                         }
                     }
@@ -220,6 +253,29 @@ impl Mark {
     }
 }
 
+fn scale_alpha(image: &mut RgbaImage, multiply: bool, cancel: &Cancellation) -> Result<()> {
+    for row in image.rows_mut() {
+        cancel.check()?;
+        for p in row {
+            let a = u32::from(p[3]);
+            if a == 255 {
+                continue;
+            }
+            for c in &mut p.0[..3] {
+                let n = u32::from(*c);
+                *c = if a == 0 {
+                    0
+                } else if multiply {
+                    ((n * a + 127) / 255) as u8
+                } else {
+                    ((n * 255 + a / 2) / a).min(255) as u8
+                };
+            }
+        }
+    }
+    Ok(())
+}
+
 fn mosaic(image: &mut RgbaImage, x: u32, y: u32, right: u32, bottom: u32) {
     let mut sum = [0_u32; 4];
     for j in y..bottom {
@@ -276,6 +332,24 @@ mod tests {
         assert_eq!(rect.get_pixel(8, 7).0, [255, 30, 10, 255]);
         assert_eq!(rect.get_pixel(16, 12).0, [255; 4]);
         assert!(original.pixels().all(|p| p.0 == [255; 4]));
+    }
+    #[test]
+    fn transparent_text_does_not_tint_a_blur_or_reappear_in_its_alpha() {
+        let mut src = RgbaImage::from_pixel(32, 20, Rgba([240, 0, 0, 0]));
+        for x in 14..18 {
+            for y in 5..15 {
+                src.put_pixel(x, y, Rgba([0, 0, 255, 255]));
+            }
+        }
+        let out = draw(&src, Shape::Blur([2, 1, 28, 18]));
+        assert_eq!(out.get_pixel(0, 0), src.get_pixel(0, 0));
+        assert_eq!(out.get_pixel(2, 1).0, [0; 4]);
+        assert!(out.get_pixel(14, 10)[3] > 0);
+        for x in 2..30 {
+            for y in 1..19 {
+                assert_eq!(out.get_pixel(x, y)[0], 0);
+            }
+        }
     }
     #[test]
     fn mosaic_averages_only_its_region_and_never_leaks_hidden_rgb() {

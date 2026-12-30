@@ -124,8 +124,7 @@ pub fn output_path(directory: &Path, page: u32) -> PathBuf {
 mod tests {
     use super::*;
 
-    fn sleeping_helper() -> PathBuf {
-        // `cmd.exe` is always present and `ping` gives a portable sleep.
+    fn command_interpreter() -> PathBuf {
         PathBuf::from(
             std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into()),
         )
@@ -134,8 +133,8 @@ mod tests {
     #[test]
     fn a_fast_child_exits_normally() {
         let outcome = run(
-            &sleeping_helper(),
-            &["/c".into(), "exit".into(), "0".into()],
+            &command_interpreter(),
+            &["/d".into(), "/c".into(), "exit".into(), "0".into()],
             Duration::from_secs(10),
         )
         .expect("spawn");
@@ -149,14 +148,10 @@ mod tests {
     fn a_hung_child_is_killed_at_the_deadline() {
         let started = Instant::now();
         let outcome = run(
-            &sleeping_helper(),
-            &[
-                "/c".into(),
-                "ping".into(),
-                "-n".into(),
-                "30".into(),
-                "127.0.0.1".into(),
-            ],
+            // Start the delayed child directly so it cannot outlive a killed
+            // shell and the test also works with a restricted build PATH.
+            &command_interpreter().with_file_name("ping.exe"),
+            &["-n".into(), "30".into(), "127.0.0.1".into()],
             Duration::from_millis(300),
         )
         .expect("spawn");

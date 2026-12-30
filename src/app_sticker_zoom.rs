@@ -100,8 +100,12 @@ impl Zoom {
         {
             return false;
         }
-        self.anchor = cursor_world;
-        self.anchor_uv = (cursor_world - self.image.min) / self.image.size();
+        // At the work-area edge the visible rectangle slides under a stationary
+        // pointer. Re-sampling it there would make the slide permanent on zoom-out.
+        if self.wheel_direction == 0.0 || self.anchor != cursor_world {
+            self.anchor = cursor_world;
+            self.anchor_uv = (cursor_world - self.image.min) / self.image.size();
+        }
         let direction = points.signum();
         let baseline =
             if self.active && self.wheel_direction != 0.0 && direction != self.wheel_direction {
@@ -116,7 +120,27 @@ impl Zoom {
         true
     }
 
-    /// Return to the initial displayed size around the current image center.
+    pub(super) fn anchor(&self) -> Pos2 {
+        self.anchor
+    }
+
+    /// Shrink around the current image center, retaining the scale for expansion.
+    pub(super) fn collapse(&mut self, time: f64) -> f64 {
+        let previous = self.target;
+        self.retarget_center(
+            (112.0 / self.base_size.max_elem() as f64).min(self.target * 0.5),
+            time,
+        );
+        previous
+    }
+    pub(super) fn retarget_center(&mut self, scale: f64, time: f64) {
+        self.anchor = self.image.center();
+        self.anchor_uv = Vec2::splat(0.5);
+        self.wheel_direction = 0.;
+        self.retarget(scale, time);
+        self.last_event = time;
+    }
+
     pub(super) fn reset(&mut self, time: f64) -> bool {
         if self.closed || !time.is_finite() || time < self.last_event {
             return false;
@@ -135,8 +159,8 @@ impl Zoom {
             self.last_tick = time;
             let alpha = 1.0 - (-dt / TIME_CONSTANT).exp();
             self.current += (self.target - self.current) * alpha;
-            let origin = self.image.min + (self.target_origin - self.image.min) * alpha as f32;
-            self.image = Rect::from_min_size(origin, self.scaled(self.current));
+            let size = self.scaled(self.current);
+            self.image = Rect::from_min_size(self.anchored_origin(size), size);
             self.animation_frames += 1;
             if rect_near(self.image, self.target_world(), EPSILON) {
                 self.current = self.target;
@@ -205,6 +229,8 @@ impl Zoom {
             let size = self.scaled(self.current);
             self.image =
                 Rect::from_min_size(bounded_origin(self.image.min, size, self.canvas), size);
+            self.anchor = self.image.min + size * self.anchor_uv;
+            self.wheel_direction = 0.0;
             let limits = self.limits();
             self.target = self.target.clamp(limits[0], limits[1]);
             self.update_target_origin();
@@ -241,8 +267,11 @@ impl Zoom {
     }
 
     fn update_target_origin(&mut self) {
-        let size = self.scaled(self.target);
-        self.target_origin = bounded_origin(self.anchor - size * self.anchor_uv, size, self.canvas);
+        self.target_origin = self.anchored_origin(self.scaled(self.target));
+    }
+
+    fn anchored_origin(&self, size: Vec2) -> Pos2 {
+        bounded_origin(self.anchor - size * self.anchor_uv, size, self.canvas)
     }
 }
 
@@ -440,6 +469,63 @@ mod tests {
         let plan = finish(&mut zoom, 1.0);
         assert!((plan.image_world.width() - 24.0).abs() < 0.001);
         assert!((plan.image_world.width() / plan.image_world.height() - 4.0 / 3.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn edge_zoom_restores_the_original_rect_for_a_stationary_pointer() {
+        let canvas = rect(-1920.0, -200.0, 1920.0, 1080.0);
+        for x in [-1920.0, -640.0] {
+            for y in [-200.0, 400.0] {
+                let original = rect(x, y, 640.0, 480.0);
+                for uv in [Vec2::splat(0.5), Vec2::new(0.23, 0.64)] {
+                    let mut zoom = Zoom::new(original, canvas).unwrap();
+                    let cursor = original.min + original.size() * uv;
+                    for cycle in 0..3 {
+                        let time = f64::from(cycle) * 2.0;
+                        assert!(zoom.wheel(120.0, cursor, time));
+                        let large = finish(&mut zoom, time);
+                        assert!(canvas.expand(0.001).contains_rect(large.image_world));
+                        assert!(large.image_world.width() > original.width());
+                        assert!(zoom.wheel(-120.0, cursor, time + 1.0));
+                        let small = finish(&mut zoom, time + 1.0);
+                        assert!(rect_near(small.image_world, original, 0.001));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edge_zoom_shifts_only_when_the_visible_frame_reaches_the_boundary() {
+        let canvas = rect(0.0, 0.0, 1706.6563, 933.34375);
+        let start = rect(608.0, 523.55554, 640.0, 408.88892);
+        let mut zoom = Zoom::new(start, canvas).unwrap();
+        let center = start.center();
+        for (points, time) in [(120.0, 0.0), (-120.0, 1.0)] {
+            assert!(zoom.wheel(points, center, time));
+            for i in 1..100 {
+                let current = zoom.tick(time + f64::from(i) * 0.008).image_world;
+                assert!((current.center().x - center.x).abs() < 0.001);
+                let bottom = (center.y + current.height() * 0.5).min(canvas.bottom());
+                assert!((current.bottom() - bottom).abs() < 0.001);
+            }
+        }
+        assert!(rect_near(zoom.image_world(), start, 0.001));
+    }
+
+    #[test]
+    fn edge_zoom_reanchors_when_the_pointer_moves() {
+        let canvas = rect(0.0, 0.0, 1920.0, 1080.0);
+        let start = rect(1280.0, 600.0, 640.0, 480.0);
+        let mut zoom = Zoom::new(start, canvas).unwrap();
+        let cursor = start.center();
+        zoom.wheel(120.0, cursor, 0.0);
+        let large = finish(&mut zoom, 0.0).image_world;
+        let moved = cursor - Vec2::new(40.0, 60.0);
+        let uv = (moved - large.min) / large.size();
+        zoom.wheel(-120.0, moved, 1.0);
+        let final_rect = finish(&mut zoom, 1.0).image_world;
+        assert!((final_rect.min + final_rect.size() * uv).distance(moved) < 0.001);
     }
 
     #[test]

@@ -262,6 +262,7 @@ impl ImageApp {
         match result {
             Ok(target) => {
                 self.rename.dialog = None;
+                self.retarget_label(&job.source, &target);
                 if job.generation == self.generation
                     && matches!(self.source, DocumentSource::File)
                     && self
@@ -271,6 +272,7 @@ impl ImageApp {
                 {
                     self.apply_renamed_path(&job.source, &target, ctx);
                 } else {
+                    self.tabs.retarget(&job.source, &target);
                     self.refresh_browser();
                     self.status = format!(
                         "文件已重命名为 {}；当前文档已改变，目录已请求刷新",
@@ -289,6 +291,7 @@ impl ImageApp {
     }
 
     pub(super) fn apply_renamed_path(&mut self, source: &Path, target: &Path, ctx: &egui::Context) {
+        self.tabs.retarget(source, target);
         if let Some(image) = &mut self.loaded {
             image.path = target.to_path_buf();
         }

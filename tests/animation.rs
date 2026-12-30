@@ -349,6 +349,46 @@ fn gif_interlaced_local_palette_and_previous_restore_two_dimensional_canvas() {
     assert!(stream.next_frame().unwrap().is_none());
 }
 
+// Seven-bit minimum code size gives byte-aligned codes here. Put the clear
+// code and exactly eight indices in one sub-block, with EOI in the next.
+fn split_gif(ending: &[u8]) -> Vec<u8> {
+    let mut bytes = b"GIF89a\x08\0\x01\0\x86\0\0".to_vec();
+    bytes.extend_from_slice(&[0, 0, 0, 255, 0, 0, 0, 255, 0]);
+    bytes.resize(13 + 128 * 3, 0);
+    for index in [1, 2] {
+        bytes.extend_from_slice(b",\0\0\0\0\x08\0\x01\0\0\x07\x09\x80");
+        bytes.extend_from_slice(&[index; 8]);
+        bytes.extend_from_slice(ending);
+        bytes.push(0);
+    }
+    bytes.push(0x3b);
+    bytes
+}
+
+#[test]
+fn gif_end_code_in_a_separate_block_can_advance_and_rewind() {
+    let source = load_source(&split_gif(&[1, 0x81]));
+    for _ in 0..2 {
+        let mut stream = source.open(&Cancellation::default()).unwrap();
+        for color in [R, G] {
+            let frame = stream.next_frame().unwrap().unwrap();
+            assert_eq!(colors(&frame.pixels), vec![color; 8]);
+        }
+        assert!(stream.next_frame().unwrap().is_none());
+    }
+}
+
+#[test]
+fn gif_frame_does_not_publish_with_missing_end_code_or_trailing_pixels() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("frame.gif");
+    for ending in [&[][..], &[2, 1, 0x81]] {
+        fs::write(&path, split_gif(ending)).unwrap();
+        assert!(pipeline::load(&path, &Cancellation::default()).is_err());
+        assert!(pipeline::thumbnail(&path, 96, &Cancellation::default()).is_err());
+    }
+}
+
 #[test]
 fn gif_first_lzw_corruption_still_fails_after_metadata_probe() {
     let frame = gif_spec(0, 2, vec![1, 2], gif::DisposalMethod::Keep);

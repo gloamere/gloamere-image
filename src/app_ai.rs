@@ -2135,6 +2135,7 @@ mod tests {
             },
         );
         if let Some(destination) = std::env::var_os("GLOAMERE_AI_RENDER_DIR") {
+            std::fs::create_dir_all(&destination).unwrap();
             let mut renderer = CpuRenderer {
                 textures: Default::default(),
                 capture: true,

@@ -169,7 +169,7 @@ impl Tools {
 
 // Read the exact fallback glyphs used by this viewer, including CJK. Request one
 // atlas texel per image pixel so exported text is independent of monitor scaling.
-fn text_shape(ctx: &egui::Context, text: &str, at: Point, size: u32) -> Result<Shape> {
+pub(super) fn text_shape(ctx: &egui::Context, text: &str, at: Point, size: u32) -> Result<Shape> {
     if text.trim().is_empty() {
         return Err(ToolError::Invalid("请先输入标注内容".into()));
     }

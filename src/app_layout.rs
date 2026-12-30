@@ -147,7 +147,8 @@ impl ImageApp {
         let Some(zoom) = slot(area.width().min(76.)) else {
             return;
         };
-        let text = format!("{:.0}%", self.zoom * 100.);
+        let full = self.detail_scale().unwrap_or(1.);
+        let text = format!("{:.0}%", self.zoom * 100. / full);
         let response = viewer_ui::edge_action(
             ui,
             zoom,
@@ -164,7 +165,7 @@ impl ImageApp {
                 ui.close();
             }
             for percent in [25, 50, 75, 100, 150, 200, 400, 800] {
-                let scale = percent as f32 / 100.;
+                let scale = (percent as f32 * full / 100.).min(32.);
                 let label = if percent == 100 {
                     "100% · 实际像素".into()
                 } else {

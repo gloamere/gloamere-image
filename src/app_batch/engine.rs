@@ -12,6 +12,7 @@ pub(super) struct Recipe {
     pub resize: bool,
     pub edge: u32,
     pub allow_preview: bool,
+    pub stamp: Option<light_image_tool::studio::watermark::Stamp>,
     pub numbered: bool,
     pub prefix: String,
     pub start: u32,
@@ -28,6 +29,7 @@ impl Default for Recipe {
             resize: false,
             edge: 1920,
             allow_preview: false,
+            stamp: None,
             numbered: false,
             prefix: "图片-".into(),
             start: 1,
@@ -44,6 +46,24 @@ pub(super) struct Row {
     pub error: Option<String>,
     pub done: bool,
     pub preview: bool,
+}
+
+pub(super) fn follow_renames(db: Option<&Path>, rows: &[Row]) -> Result<()> {
+    let Some(path) = db else { return Ok(()) };
+    if !rows.iter().any(|r| r.done) || !path.try_exists()? {
+        return Ok(());
+    }
+    let changes = rows
+        .iter()
+        .filter(|r| r.done)
+        .filter_map(|r| r.target.as_ref().map(|dst| (&r.source, dst)))
+        .map(|(src, dst)| Ok((std::path::absolute(src)?, std::path::absolute(dst)?)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    light_image_tool::library::Store::open(path)?.retarget_many(
+        changes
+            .iter()
+            .map(|(src, dst)| (src.as_path(), dst.as_path())),
+    )
 }
 
 /// Each destination has a one-shot publication token. Cancellation must also stop
@@ -98,11 +118,7 @@ impl Recipe {
             .destination
             .as_ref()
             .ok_or_else(|| ToolError::Invalid("请选择输出目录".into()))?;
-        let extension = if self.format == ExportFormat::Jpeg {
-            "jpg"
-        } else {
-            "png"
-        };
+        let extension = self.format.extension();
         rename_fs::rename_target(&dir.join("placeholder").with_extension(extension), &stem)
     }
 }
@@ -228,6 +244,12 @@ fn convert(row: &Row, recipe: &Recipe, token: &Cancellation) -> Result<PathBuf> 
     } else {
         &*source.pixels
     };
+    let stamped = recipe
+        .stamp
+        .as_ref()
+        .map(|stamp| stamp.apply(pixels, token))
+        .transpose()?;
+    let pixels = stamped.as_ref().unwrap_or(pixels);
     export::save_new(
         pixels,
         &row.source,
@@ -378,10 +400,19 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn rename_verifies_the_previewed_source_and_preserves_extension() {
+        use light_image_tool::library::{Label, Store};
         let dir = tempfile::tempdir().unwrap();
         let paths = ["A.PNG", "B.PNG"].map(|n| dir.path().join(n));
+        let db = dir.path().join("library.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        let mark = Label {
+            favorite: true,
+            rating: 5,
+            color: 2,
+        };
         for p in &paths {
             fixture(p, 7);
+            store.set(p, mark).unwrap();
         }
         let recipe = Recipe {
             rename: true,
@@ -396,5 +427,16 @@ mod tests {
         assert!(dir.path().join("摄影-001.PNG").exists());
         assert!(report[1].error.is_some() && paths[1].exists());
         assert!(!dir.path().join("摄影-002.PNG").exists());
+        follow_renames(Some(&db), &report).unwrap();
+        assert_eq!(store.get(&paths[0]).unwrap(), Label::default());
+        assert_eq!(store.get(&paths[1]).unwrap(), mark);
+        assert_eq!(store.get(&dir.path().join("摄影-001.PNG")).unwrap(), mark);
+        assert_eq!(
+            store.get(&dir.path().join("摄影-002.PNG")).unwrap(),
+            Label::default()
+        );
+        let absent = dir.path().join("untracked.sqlite");
+        follow_renames(Some(&absent), &report).unwrap();
+        assert!(!absent.exists());
     }
 }

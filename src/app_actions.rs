@@ -3,7 +3,7 @@ use super::*;
 use light_image_tool::memory::{self, Pixels};
 use std::path::Path;
 
-const HISTORY_ENTRIES: usize = 3;
+const HISTORY_ENTRIES: usize = 32;
 const HISTORY_BYTES: u64 = 256 * 1024 * 1024;
 
 fn history_pixel_bytes(pixels: &Pixels) -> u64 {
@@ -62,11 +62,7 @@ impl ImageApp {
             self.suggested_export()
         } else {
             PathBuf::from(&self.export_name)
-                .with_extension(if format == ExportFormat::Png {
-                    "png"
-                } else {
-                    "jpg"
-                })
+                .with_extension(format.extension())
                 .to_string_lossy()
                 .into_owned()
         };
@@ -79,7 +75,100 @@ impl ImageApp {
         }
     }
 
+    pub(super) fn commit_pixels(
+        &mut self,
+        pixels: Arc<Pixels>,
+        label: &'static str,
+        ctx: &egui::Context,
+    ) -> light_image_tool::Result<()> {
+        let resized = self.dimensions() != [pixels.width(), pixels.height()];
+        self.upload_pixels(&pixels, ctx, &Cancellation::default())?;
+        if let Some(old) = self.pixels.replace(pixels.clone()) {
+            self.record_edit_history(old);
+        }
+        self.history_labels
+            .retain(|(state, _)| state.strong_count() > 0);
+        self.history_labels.push((Arc::downgrade(&pixels), label));
+        self.edited = true;
+        self.canvas_unavailable = false;
+        self.reader.close();
+        if resized {
+            self.fit_window();
+        }
+        self.resize = self.dimensions();
+        let [w, h] = self.resize;
+        self.crop = [0, 0, w, h];
+        self.crop_selecting = false;
+        self.crop_anchor = None;
+        self.status = "编辑副本 · 来源签名不再代表当前像素".into();
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    pub(super) fn history_rows(&self) -> Vec<(isize, String)> {
+        let current = self.undo.len() as isize;
+        self.undo
+            .iter()
+            .chain(self.pixels.iter())
+            .chain(self.redo.iter().rev())
+            .enumerate()
+            .map(|(i, p)| {
+                let name = self
+                    .history_labels
+                    .iter()
+                    .find(|(entry, _)| entry.ptr_eq(&Arc::downgrade(p)))
+                    .map_or("初始画面", |(_, s)| *s);
+                (
+                    i as isize - current,
+                    format!("{name}    {} × {}", p.width(), p.height()),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn jump_edit(&mut self, ctx: &egui::Context, steps: isize) {
+        if steps == 0
+            || steps.unsigned_abs()
+                > if steps > 0 {
+                    self.redo.len()
+                } else {
+                    self.undo.len()
+                }
+        {
+            return;
+        }
+        // Upload only the chosen frame. A budget failure leaves the entire stack untouched.
+        let stack = if steps > 0 { &self.redo } else { &self.undo };
+        let target = stack[stack.len() - steps.unsigned_abs()].clone();
+        if let Err(e) = self.upload_pixels(&target, ctx, &Cancellation::default()) {
+            self.error = Some(e.to_string());
+            return;
+        }
+        let (from, to) = if steps > 0 {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        for _ in 0..steps.unsigned_abs() {
+            if let Some(old) = self.pixels.replace(from.pop().unwrap()) {
+                to.push(old);
+            }
+        }
+        self.trim_edit_history();
+        self.edited = !matches!(self.source, DocumentSource::File)
+            || self
+                .original_pixels()
+                .zip(self.pixels.clone())
+                .is_none_or(|(a, b)| !Arc::ptr_eq(&a, &b));
+        self.resize = self.dimensions();
+        self.crop = [0, 0, self.resize[0], self.resize[1]];
+        self.crop_selecting = false;
+        self.crop_anchor = None;
+        self.fit_window();
+        self.toast(ctx, "已切换编辑记录");
+    }
     pub(super) fn clear_edit_history(&mut self) {
+        self.history_labels.clear();
         self.undo.clear();
         self.redo.clear();
     }
@@ -445,7 +534,7 @@ mod tests {
         let (mut app, ctx) = app();
         app.source = DocumentSource::Clipboard;
         app.pixels = Some(pixels(0));
-        for value in 1..=4 {
+        for value in 1..=HISTORY_ENTRIES as u8 + 1 {
             commit(&mut app, pixels(value));
         }
         assert_eq!(app.undo.len(), HISTORY_ENTRIES);

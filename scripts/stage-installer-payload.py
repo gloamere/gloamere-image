@@ -70,7 +70,10 @@ def stage_payload(release: Path, licenses: Path, output: Path, commit: str,
               (release / "gloamere-image-worker.exe", "runtime/gloamere-image-worker.exe"),
               (release / "gloamere-pdf-worker.exe", "runtime/gloamere-pdf-worker.exe"),
               (release / "gloamere_shell.dll", "gloamere_shell.dll")]
-    copies.extend((project / name, name) for name in ("README.md", "LICENSE-MIT", "LICENSE-APACHE", "assets/gloamere-image.ico"))
+    # The installed README must work offline. The source README refers to
+    # repository-only development notes and scripts outside the product.
+    copies.append((project / "docs/v1/guide.md", "README.md"))
+    copies.extend((project / name, name) for name in ("LICENSE-MIT", "LICENSE-APACHE", "assets/gloamere-image.ico"))
     copies.append((report, "VALIDATION.md"))
     package_ids = set()
     copied_codecs = set()

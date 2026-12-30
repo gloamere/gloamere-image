@@ -1,4 +1,5 @@
 mod batch;
+pub mod detail;
 mod large;
 mod pdf;
 pub use batch::check_batch_input;
@@ -1277,6 +1278,17 @@ fn jpeg_preview(
     })
 }
 
+pub(crate) fn finish_gif_frame(decoder: &mut gif::Decoder<impl std::io::Read>) -> Result<()> {
+    // A full RGBA buffer can leave the LZW end code in a separate sub-block.
+    // Advancing straight to next_frame_info skips that block without decoding it.
+    let mut extra_pixel = [0; 4];
+    match decoder.fill_buffer(&mut extra_pixel) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(ToolError::Invalid("GIF 帧像素超出声明尺寸".into())),
+        Err(error) => Err(ToolError::Invalid(format!("GIF 帧尾无效：{error}"))),
+    }
+}
+
 fn gif_preview(
     bytes: &[u8],
     cancel: &Cancellation,
@@ -1325,6 +1337,7 @@ fn gif_preview(
             }
         }
     }
+    finish_gif_frame(&mut decoder)?;
     cancel.check()?;
     let mut canvas = RgbaImage::new(width, height);
     for (y, row) in local.chunks_exact(frame_width as usize * 4).enumerate() {
