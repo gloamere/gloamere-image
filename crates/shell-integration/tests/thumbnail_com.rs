@@ -81,24 +81,33 @@ fn sdk_com_sequence_returns_a_real_thumbnail() {
 
     // Ordinary upgrades keep a frozen launcher. In the installed layout even a
     // launcher without thumbnail support must resolve to the current UI worker.
-    let runtime = directory.path().join("runtime");
     let ui = profile.join("gloamere-image-ui.exe");
     if ui.is_file() {
-        std::fs::create_dir(&runtime).unwrap();
+        // Windows can still hold the first worker image open after the probe exits.
+        // Stage the installed layout separately so it never rewrites that image.
+        let installed = directory.path().join("installed");
+        let runtime = installed.join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        for name in [
+            "thumbnail_probe.exe",
+            "gloamere_shell.dll",
+            "sample.bmp",
+            "invalid.bmp",
+        ] {
+            std::fs::copy(directory.path().join(name), installed.join(name)).unwrap();
+        }
         std::fs::copy(ui, runtime.join("gloamere-image-ui.exe")).unwrap();
-        std::fs::write(
-            directory.path().join("gloamere-image.exe"),
-            b"older launcher",
-        )
-        .unwrap();
-        let output = Command::new(directory.path().join("thumbnail_probe.exe"))
-            .current_dir(directory.path())
+        std::fs::write(installed.join("gloamere-image.exe"), b"older launcher").unwrap();
+        let output = Command::new(installed.join("thumbnail_probe.exe"))
+            .current_dir(&installed)
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success(),
-            "installed COM probe failed: {}",
-            String::from_utf8_lossy(&output.stdout)
+            output.status.success() && stdout.contains("ok bitmap=96x72 bpp=32 alpha=2"),
+            "installed COM probe failed ({:?}):\n{stdout}\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }
