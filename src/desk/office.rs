@@ -72,7 +72,14 @@ impl Desk {
                 },
             );
             if let Some(img) = &self.source {
-                picture(ui, &self.tiles, img, (self.height - 155.).max(110.), false);
+                picture(
+                    ui,
+                    &mut self.screen,
+                    &self.tiles,
+                    img,
+                    (self.height - 155.).max(110.),
+                    false,
+                );
             }
             ui.horizontal_wrapped(|ui| {
                 if primary(ui, "识别当前图片", self.source.is_some()) {
@@ -289,11 +296,21 @@ impl Desk {
         if ui.available_width() >= 580. {
             ui.columns(2, |cols| {
                 fields(&mut cols[0]);
-                map = Some(picture(&mut cols[1], &self.tiles, &source, h, false).0);
+                map = Some(
+                    picture(
+                        &mut cols[1],
+                        &mut self.screen,
+                        &self.tiles,
+                        &source,
+                        h,
+                        false,
+                    )
+                    .0,
+                );
             });
         } else {
             fields(ui);
-            map = Some(picture(ui, &self.tiles, &source, h, false).0);
+            map = Some(picture(ui, &mut self.screen, &self.tiles, &source, h, false).0);
         }
         if let Some(map) = map {
             let paint = ui.painter_at(map.rect);

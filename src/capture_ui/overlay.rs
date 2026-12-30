@@ -338,6 +338,16 @@ impl Overlay {
             && self.dock.drag_start.is_none();
         if self.pick.zone.is_some()
             && !typing
+            && !self.board.active_drag()
+            && !self.pick.active()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::B))
+        {
+            self.annotate = true;
+            self.board.choose(Tool::Pen);
+            self.dock.hidden = false;
+        }
+        if self.pick.zone.is_some()
+            && !typing
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::H))
         {
             self.dock.hidden = !self.dock.hidden;
@@ -490,7 +500,9 @@ impl Overlay {
                 );
             }
         } else {
-            let menu = if self.board.tool == Tool::Text || self.board.tool == Tool::Select {
+            let menu = if self.board.tool == Tool::Pen {
+                if safe.width() < 475. { 246. } else { 176. }
+            } else if self.board.tool == Tool::Text || self.board.tool == Tool::Select {
                 198.
             } else {
                 132.
@@ -844,7 +856,7 @@ impl ImageApp {
             .as_ref()
             .filter(|s| s.isolated_input)
             .and_then(|s| s.tool.as_deref())
-            .filter(|s| matches!(*s, "overlay" | "overlay-mark" | "lens"))
+            .filter(|s| matches!(*s, "overlay" | "overlay-mark" | "overlay-brush" | "lens"))
         else {
             return;
         };
@@ -878,9 +890,12 @@ impl ImageApp {
                 if name != "lens" {
                     overlay.pick.zone = base.local(target);
                 }
-                overlay.annotate = name == "overlay-mark";
+                overlay.annotate = matches!(name, "overlay-mark" | "overlay-brush");
                 if overlay.annotate {
                     overlay.board.demo_annotations([target.w, target.h]);
+                    if name == "overlay-brush" {
+                        overlay.board.choose(Tool::Pen);
+                    }
                 }
                 egui::Area::new(egui::Id::new("capture-smoke"))
                     .order(egui::Order::Foreground)

@@ -247,7 +247,7 @@ pub fn save(file: &Path, book: &Book) -> Result<()> {
         return Err(invalid("索引超过 32 MiB，请分批识别"));
     }
     tmp.as_file().sync_all()?;
-    tmp.persist(file).map_err(|e| e.error)?;
+    crate::settings::persist_profile_file(tmp, file)?;
     Ok(())
 }
 pub fn erase(file: &Path) -> Result<()> {

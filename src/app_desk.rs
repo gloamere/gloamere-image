@@ -97,6 +97,7 @@ pub(super) struct Desk {
     draft: Draft,
     source: Option<Arc<Pixels>>,
     tiles: Vec<Tile>,
+    screen: screen_ui::Screen,
     current: Option<PathBuf>,
     job: Option<Task<Output>>,
     message: String,
@@ -147,6 +148,7 @@ impl ImageApp {
             draft: Draft::default(),
             source: self.pixels.clone(),
             tiles: self.tiles.clone(),
+            screen: Default::default(),
             current: self.current_file_path(),
             job: None,
             message: String::new(),
@@ -199,6 +201,11 @@ impl ImageApp {
             return;
         };
         self.show_desk(ui.ctx(), *page);
+        if *page == Page::Markup
+            && let Some(desk) = self.desk.as_mut()
+        {
+            desk.board.choose(markup::Tool::Pen);
+        }
         if matches!(page, Page::Office | Page::Privacy | Page::Translate)
             && let Some(desk) = self.desk.as_mut()
         {
@@ -256,8 +263,9 @@ fn primary(ui: &mut Ui, label: &str, enabled: bool) -> bool {
 }
 fn picture(
     ui: &mut Ui,
+    screen: &mut screen_ui::Screen,
     tiles: &[Tile],
-    pixels: &Pixels,
+    pixels: &Arc<Pixels>,
     h: f32,
     draw: bool,
 ) -> (selection::Map, egui::Response) {
@@ -291,7 +299,13 @@ fn picture(
             }
         }
     }
-    tasks::paint(ui, tiles, rect);
+    let preview = screen.for_view(
+        ui.ctx(),
+        &light_image_tool::recognition::Source::Image(pixels.clone()),
+        rect,
+        tiles,
+    );
+    tasks::paint(ui, preview, rect);
     let res = ui.interact(
         rect,
         ui.next_auto_id().with("preview"),
@@ -606,7 +620,7 @@ impl Desk {
                     section(ui, name);
                     note(ui, format!("{} × {} px", image.width(), image.height()));
                 });
-                picture(ui, tiles, image, self.height - 52., false);
+                picture(ui, &mut self.screen, tiles, image, self.height - 52., false);
                 if back {
                     self.preview = None;
                     self.message.clear();

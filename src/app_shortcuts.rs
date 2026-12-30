@@ -112,7 +112,12 @@ impl ImageApp {
             }
             self.reader.key(ctx);
             if ctx.input(|i| i.modifiers.is_none()) {
-                if ctx.input(|i| i.key_pressed(egui::Key::I)) {
+                if !self.reader.active()
+                    && self.canvas_actions_ready()
+                    && ctx.input(|i| i.key_pressed(egui::Key::B))
+                {
+                    self.open_brush();
+                } else if ctx.input(|i| i.key_pressed(egui::Key::I)) {
                     self.toggle_info_panel();
                 } else if ctx.input(|i| i.key_pressed(egui::Key::E)) {
                     self.toggle_edit_panel();

@@ -181,6 +181,7 @@ impl ImageApp {
             ("新标签打开图片", "Ctrl+T"),
             ("识别文字、框选文字", "Shift+C / Shift+X"),
             ("查找图中文字", "Ctrl+F"),
+            ("画笔、荧光笔和橡皮擦", "B"),
             ("开始截图", shortcut(Action::Capture)),
             ("将当前图片贴到桌面", shortcut(Action::Pin)),
             ("拼图、表格、翻译与抠图", shortcut(Action::Toolbox)),

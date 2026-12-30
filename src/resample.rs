@@ -1,6 +1,6 @@
-//! Box resampling used by level generation and first-frame previews.
+//! Box resampling for pyramid levels and high-contrast downsampling for text.
 //!
-//! Every helper here halves repeatedly instead of scaling in one pass: a 16 MP
+//! The box filter halves repeatedly instead of scaling in one pass. A 16 MP
 //! image costs one intermediate buffer per step rather than a second full-size
 //! copy, which keeps the operation inside the caller's memory reservation. Odd
 //! dimensions use `ceil` and duplicate the final row/column so average weights stay
@@ -93,9 +93,122 @@ pub fn fit_to_edge(source: &RgbaImage, max_edge: u32, cancel: &Cancellation) -> 
     downsample_rgba(source, level, cancel)
 }
 
+/// For native display pixels and explicit text resizing. The caller reserves memory.
+/// Lanczos handles thinning strokes and alpha; a small bounded high pass
+/// counteracts loss of contrast in antialiased glyphs without changing flat fills.
+pub(crate) fn downscale_text(
+    source: &RgbaImage,
+    [w, h]: [u32; 2],
+    cancel: &Cancellation,
+) -> Result<RgbaImage> {
+    cancel.check()?;
+    let mut out = crate::edit::resize_rgba(source, w, h);
+    cancel.check()?;
+    if w >= 3 && h >= 3 {
+        let row = w as usize * 4;
+        let bytes: &mut [u8] = out.as_mut();
+        let mut previous = bytes[..row].to_vec();
+        let mut current = bytes[row..row * 2].to_vec();
+        for y in 1..h as usize - 1 {
+            cancel.check()?;
+            let (written, next) = bytes.split_at_mut((y + 1) * row);
+            let target = &mut written[y * row..];
+            for x in (4..row - 4).step_by(4) {
+                // Do not amplify hidden RGB or put a fringe around cutouts.
+                if [
+                    previous[x + 3],
+                    current[x - 1],
+                    current[x + 3],
+                    current[x + 7],
+                    next[x + 3],
+                ] != [255; 5]
+                {
+                    continue;
+                }
+                for i in x..x + 3 {
+                    let c = i16::from(current[i]);
+                    let sum = [previous[i], current[i - 4], current[i + 4], next[i]]
+                        .map(i16::from)
+                        .into_iter()
+                        .sum::<i16>();
+                    let boost = ((4 * c - sum) / 9).clamp(-18, 18);
+                    target[i] = (c + boost).clamp(0, 255) as u8;
+                }
+            }
+            std::mem::swap(&mut previous, &mut current);
+            current.copy_from_slice(&next[..row]);
+        }
+    }
+    cancel.check()?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn screen_preview(
+        image: &RgbaImage,
+        [width, height]: [u32; 2],
+        token: &Cancellation,
+    ) -> Result<crate::memory::Pixels> {
+        crate::edit::apply(
+            image,
+            &crate::edit::EditOp::ResizeText { width, height },
+            token,
+        )
+    }
+
+    #[test]
+    fn physical_preview_preserves_flat_fields_and_resolves_thin_strokes() {
+        use image::Rgba;
+        let mut src = RgbaImage::from_pixel(144, 92, Rgba([246, 246, 246, 255]));
+        for x in (20..114).step_by(8) {
+            for y in 12..80 {
+                src.put_pixel(x, y, Rgba([40, 40, 40, 255]));
+            }
+        }
+        let token = Cancellation::default();
+        for size in [[102, 65], [72, 46], [48, 31]] {
+            let image = screen_preview(&src, size, &token).unwrap();
+            assert_eq!(image.dimensions(), size.into());
+            assert_eq!(*image.get_pixel(1, 1), Rgba([246, 246, 246, 255]));
+            let baseline = crate::edit::resize_rgba(&src, size[0], size[1]);
+            let ink = |i: &RgbaImage| {
+                i.rows()
+                    .nth((size[1] / 2) as usize)
+                    .unwrap()
+                    .map(|p| p[0])
+                    .min()
+                    .unwrap()
+            };
+            assert!(ink(&image) < ink(&baseline));
+            assert!(
+                image
+                    .pixels()
+                    .all(|p| p[0] == p[1] && p[0] == p[2] && p[3] == 255)
+            );
+        }
+        assert_eq!(*src.get_pixel(20, 20), Rgba([40, 40, 40, 255]));
+        assert!(screen_preview(&src, [144, 92], &token).is_err());
+        assert!(screen_preview(&src, [150, 48], &token).is_err());
+        token.cancel();
+        assert!(screen_preview(&src, [50, 32], &token).is_err());
+    }
+
+    #[test]
+    fn screen_preview_does_not_introduce_transparent_color() {
+        let src = RgbaImage::from_fn(53, 33, |x, _| {
+            if x < 25 {
+                image::Rgba([255, 0, 0, 0])
+            } else {
+                image::Rgba([0, 0, 224, 255])
+            }
+        });
+        let image = screen_preview(&src, [29, 17], &Cancellation::default()).unwrap();
+        assert!(image.pixels().all(|p| p[0] == 0 && p[1] == 0));
+        assert!(image.pixels().any(|p| p[3] > 0 && p[3] < 255));
+    }
 
     #[test]
     fn halves_averages_two_by_two_blocks_and_keeps_alpha() {

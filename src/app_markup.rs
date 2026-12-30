@@ -10,7 +10,7 @@ mod preview;
 use egui::{Stroke, StrokeKind};
 use light_image_tool::{
     Result,
-    annotation::{MAX_POINTS, Mark, Point, Shape},
+    annotation::{BrushKind, MAX_POINTS, Mark, Point, Shape},
     memory::{self, Pixels},
 };
 pub(super) use preview::region;
@@ -88,6 +88,7 @@ impl Tool {
 
 #[derive(Clone)]
 struct Layer {
+    brush: brush_ui::Pen,
     tool: Tool,
     color: [u8; 3],
     width: u32,
@@ -143,7 +144,7 @@ impl Layer {
         };
         let single = match self.tool {
             Tool::Box => Shape::Rectangle(bounds),
-            Tool::Pen => Shape::Pen(self.points.clone()),
+            Tool::Pen => self.brush.shape(&self.points),
             Tool::Arrow => Shape::Arrow(a, b),
             Tool::Both => return Ok(vec![make(Shape::Arrow(a, b)), make(Shape::Arrow(b, a))]),
             Tool::Text => annotation_ui::text_shape(ctx, &self.text, a, self.width)?,
@@ -198,6 +199,7 @@ pub(super) fn flatten(src: &Pixels, commands: &[Mark], token: &Cancellation) -> 
 
 #[derive(Default)]
 pub(super) struct Board {
+    kit: brush_ui::Kit,
     pub tool: Tool,
     revision: u64,
     filter: preview::Preview,
@@ -225,6 +227,7 @@ impl Board {
             (Tool::Number, 40, vec![number::origin(at(62, 63), 40, size)]),
         ] {
             self.layers.push(Layer {
+                brush: Default::default(),
                 tool,
                 width,
                 points,
@@ -300,7 +303,11 @@ impl Board {
             self.revision = self.revision.wrapping_add(1);
             self.filter.invalidate();
             to.push(std::mem::replace(&mut self.layers, old));
-            self.choose(Tool::Select);
+            self.choose(if self.tool == Tool::Pen {
+                Tool::Pen
+            } else {
+                Tool::Select
+            });
         }
     }
     fn remove(&mut self) {
@@ -321,6 +328,33 @@ impl Board {
     pub fn options(&mut self, ui: &mut egui::Ui) {
         let selected = self.selected.and_then(|i| self.layers.get(i));
         let tool = selected.map_or(self.tool, |l| l.tool);
+        if tool == Tool::Pen {
+            if let Some(i) = self.selected {
+                let mut brush = self.layers[i].brush;
+                ui.horizontal_wrapped(|ui| {
+                    if brush.kind != BrushKind::Eraser {
+                        brush.palette(ui);
+                    }
+                    if ui.small_button("删除这笔").clicked() {
+                        self.remove();
+                    }
+                });
+                brush.sizes(ui);
+                if self.selected == Some(i) && self.layers[i].brush != brush {
+                    self.checkpoint();
+                    let layer = &mut self.layers[i];
+                    layer.brush = brush;
+                    layer.width = brush.width;
+                    layer.color = brush.color;
+                }
+            } else {
+                self.kit.controls(ui);
+            }
+            if let Some(message) = &self.error {
+                ui.colored_label(app_theme::palette(ui.ctx()).error, message);
+            }
+            return;
+        }
         let mut color = selected
             .map(|l| l.color)
             .or(self.color)
@@ -439,11 +473,20 @@ impl Board {
         self.canvas = Some(map.size);
         let screen = map.rect;
         let pos = ui.input(|i| i.pointer.latest_pos());
+        if enabled
+            && self.tool == Tool::Pen
+            && response.hovered()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && pos.is_some_and(|at| screen.contains(at))
+            && !self.active_drag()
+        {
+            self.kit.adjust(ui);
+        }
         let point = |p: Pos2| {
             let p = map.point(p);
             [
-                (p.x.round() as u32).min(map.size[0] - 1),
-                (p.y.round() as u32).min(map.size[1] - 1),
+                (p.x.floor() as u32).min(map.size[0] - 1),
+                (p.y.floor() as u32).min(map.size[1] - 1),
             ]
         };
         let start = ui
@@ -462,8 +505,10 @@ impl Board {
             }
         }
         if enabled
+            && !egui::Popup::is_any_open(ui.ctx())
             && let Some(origin) = start
-            && (response.drag_started() || response.clicked())
+            && (response.drag_started_by(egui::PointerButton::Primary)
+                || response.clicked_by(egui::PointerButton::Primary))
         {
             let at = point(origin);
             self.error = None;
@@ -480,6 +525,11 @@ impl Board {
                     self.checkpoint();
                     self.moving = Some((map.point(origin), self.layers[i].clone()));
                 }
+            } else if self.tool == Tool::Pen
+                && self.kit.pen().kind == BrushKind::Eraser
+                && self.layers.is_empty()
+            {
+                self.error = Some("当前没有可擦除的标注".into());
             } else if self.layers.len() >= 128 {
                 self.error = Some("一张图最多放置 128 处标注".into());
             } else if self.tool == Tool::Text && self.text.trim().is_empty() {
@@ -499,10 +549,18 @@ impl Board {
                     Tool::Text => self.text.clone(),
                     _ => String::new(),
                 };
+                let brush = self.kit.pen();
                 self.drawing = Some(Layer {
+                    brush,
                     tool: self.tool,
-                    color: self.color.unwrap_or([235, 70, 54]),
-                    width: if self.tool == Tool::Number {
+                    color: if self.tool == Tool::Pen {
+                        brush.color
+                    } else {
+                        self.color.unwrap_or([235, 70, 54])
+                    },
+                    width: if self.tool == Tool::Pen {
+                        brush.width
+                    } else if self.tool == Tool::Number {
                         self.width
                             .unwrap_or(32)
                             .clamp(16, map.size[0].min(map.size[1]))
@@ -523,20 +581,24 @@ impl Board {
                 self.layers[i].shift(map.point(p) - *at, map.size);
             }
             if let Some(l) = &mut self.drawing {
-                let q = if ui.input(|i| i.modifiers.shift) {
-                    l.tool.constrain(l.points[0], point(p), map.size)
+                if l.tool == Tool::Pen {
+                    l.brush.track(ui, &mut l.points, point(p), point);
                 } else {
-                    point(p)
-                };
-                if l.tool == Tool::Number {
-                    l.points[0] = number::origin(q, l.width, map.size);
-                } else if l.tool == Tool::Text {
-                    l.points[0] = q;
-                } else if l.tool != Tool::Pen {
-                    l.points.truncate(1);
-                }
-                if l.points.len() < MAX_POINTS && l.points.last() != Some(&q) {
-                    l.points.push(q);
+                    let q = if ui.input(|i| i.modifiers.shift) {
+                        l.tool.constrain(l.points[0], point(p), map.size)
+                    } else {
+                        point(p)
+                    };
+                    if l.tool == Tool::Number {
+                        l.points[0] = number::origin(q, l.width, map.size);
+                    } else if l.tool == Tool::Text {
+                        l.points[0] = q;
+                    } else {
+                        l.points.truncate(1);
+                    }
+                    if l.points.len() < MAX_POINTS && l.points.last() != Some(&q) {
+                        l.points.push(q);
+                    }
                 }
             }
         }
@@ -551,8 +613,21 @@ impl Board {
         }
         self.update_preview(ui.ctx(), source, zone);
         self.draw(ui, map);
+        if enabled
+            && self.tool == Tool::Pen
+            && response.hovered()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && let Some(at) = pos.filter(|at| screen.contains(*at))
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            self.kit.pen().cursor(
+                &ui.painter_at(screen),
+                at,
+                screen.width() / map.size[0] as f32,
+            );
+        }
     }
-    pub(super) fn draw(&self, ui: &egui::Ui, map: selection::Map) {
+    pub(super) fn draw(&mut self, ui: &egui::Ui, map: selection::Map) {
         let preview = self.paint_preview(ui, map.rect);
         let p = ui.painter_at(map.rect);
         let pixel = map.rect.size() / Vec2::new(map.size[0] as f32, map.size[1] as f32);
@@ -601,14 +676,8 @@ impl Board {
                             d.max(2.),
                         ));
                     }
-                    Tool::Pen if l.points.len() == 1 => {
-                        p.circle_filled(pt(a), stroke.width * 0.5, rgb);
-                    }
                     Tool::Pen => {
-                        p.add(egui::Shape::line(
-                            l.points.iter().map(|q| pt(*q)).collect(),
-                            stroke,
-                        ));
+                        l.brush.draw(&p, &l.points, scale, |q| pt(q) + pixel * 0.5);
                     }
                     Tool::Tint => {
                         p.rect_filled(r, 0., rgb.gamma_multiply(0.38));

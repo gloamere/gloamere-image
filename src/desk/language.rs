@@ -285,7 +285,14 @@ impl Desk {
             note(ui, "请先打开图片。");
             return;
         };
-        picture(ui, &self.tiles, &img, (self.height - 163.).max(120.), false);
+        picture(
+            ui,
+            &mut self.screen,
+            &self.tiles,
+            &img,
+            (self.height - 163.).max(120.),
+            false,
+        );
         ui.horizontal_wrapped(|ui| {
             ui.label("边缘");
             controls::slider(ui, egui::Slider::new(&mut self.edge, -80..=80));

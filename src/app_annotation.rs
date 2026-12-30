@@ -2,7 +2,8 @@ use super::*;
 use egui::PointerButton::Primary;
 use light_image_tool::{
     Result,
-    annotation::{MAX_POINTS, Mark, Point, Shape, arrow_wings},
+    annotation::{BrushKind, Mark, Point, Shape, arrow_wings},
+    memory::Pixels,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,6 +26,9 @@ pub(super) struct Tools {
     block: u32,
     text: String,
     path: Vec<Point>,
+    kit: brush_ui::Kit,
+    backdrop: Option<Arc<Pixels>>,
+    annotated: Vec<std::sync::Weak<Pixels>>,
 }
 impl Default for Tools {
     fn default() -> Self {
@@ -37,6 +41,9 @@ impl Default for Tools {
             block: 16,
             text: String::new(),
             path: vec![],
+            kit: Default::default(),
+            backdrop: None,
+            annotated: Vec::new(),
         }
     }
 }
@@ -45,6 +52,40 @@ impl Tools {
     pub fn close(&mut self) {
         self.enabled = false;
         self.path.clear();
+    }
+    pub fn clear_backdrop(&mut self) {
+        self.backdrop = None;
+        self.annotated.clear();
+    }
+    pub fn remember(&mut self, original: &Arc<Pixels>, painted: &Arc<Pixels>) {
+        if self.background(original).is_none() {
+            self.clear_backdrop();
+            self.backdrop = Some(original.clone());
+        }
+        self.annotated.retain(|p| p.strong_count() > 0);
+        self.annotated.push(Arc::downgrade(painted));
+    }
+    pub fn background(&self, current: &Arc<Pixels>) -> Option<Arc<Pixels>> {
+        let state = Arc::downgrade(current);
+        self.backdrop
+            .as_ref()
+            .filter(|base| {
+                base.dimensions() == current.dimensions()
+                    && self.annotated.iter().any(|v| v.ptr_eq(&state))
+            })
+            .cloned()
+    }
+    pub fn brush_wheel(&mut self, ui: &egui::Ui) -> bool {
+        if self.enabled
+            && self.tool == Tool::Pen
+            && !ui.input(|i| i.modifiers.command || i.modifiers.alt)
+        {
+            if self.path.is_empty() {
+                self.kit.adjust(ui);
+            }
+            return true;
+        }
+        false
     }
     fn ink(&self) -> Color32 {
         Color32::from_rgb(self.color[0], self.color[1], self.color[2])
@@ -60,13 +101,18 @@ impl Tools {
             (Tool::Mosaic, "马赛克", "mosaic"),
         ];
         let width = ((ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.).floor();
+        let height = if ui.available_width() < 220. {
+            24.
+        } else {
+            28.
+        };
         for row in tools.chunks(3) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().button_padding.x = 3.;
                 for &(tool, label, id) in row {
                     let response = ui.add(
                         egui::Button::selectable(self.tool == tool, label)
-                            .min_size(Vec2::new(width, 28.)),
+                            .min_size(Vec2::new(width, height)),
                     );
                     if response.clicked() {
                         self.tool = tool;
@@ -87,6 +133,15 @@ impl Tools {
         }
         if before != self.tool {
             self.path.clear();
+        }
+        if self.tool == Tool::Pen {
+            self.kit.controls(ui);
+            ui.small(if self.kit.pen().kind == BrushKind::Eraser {
+                "只擦除本轮标注 · Ctrl+Z 撤销"
+            } else {
+                "滚轮调笔宽 · Shift 直线 · Ctrl + 滚轮缩放"
+            });
+            return;
         }
         if self.tool == Tool::Text {
             let input = ui.add(
@@ -227,6 +282,11 @@ fn bounds(a: Point, b: Point) -> [u32; 4] {
 }
 
 impl ImageApp {
+    pub(super) fn open_brush(&mut self) {
+        self.enable_annotation();
+        self.marks.tool = Tool::Pen;
+        self.marks.kit.set_ink();
+    }
     pub(super) fn enable_annotation(&mut self) {
         if self.playback.is_some() {
             self.extract_dialog = true;
@@ -235,6 +295,8 @@ impl ImageApp {
         if self.comparison.active() {
             self.close_comparison();
         }
+        self.reader.close();
+        self.browse.running = false;
         self.clear_selection_for_annotation();
         self.editing = true;
         self.info_open = false;
@@ -279,7 +341,14 @@ impl ImageApp {
         let color = self.marks.ink();
         let stroke = egui::Stroke::new((self.marks.width as f32 * scale).max(1.), color);
         if response.hovered() && mouse.is_some_and(|p| rect.contains(p)) {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            if self.marks.tool == Tool::Pen
+                && let Some(at) = mouse
+            {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                self.marks.kit.pen().cursor(&painter, at, scale);
+            } else {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
         }
         if self.marks.tool == Tool::Text {
             if let Some(pos) = mouse.filter(|&p| response.hovered() && rect.contains(p)) {
@@ -307,7 +376,7 @@ impl ImageApp {
             && self.marks.tool == Tool::Pen
             && let Some(pos) = mouse.filter(|&p| rect.contains(p))
         {
-            self.commit_mark(Shape::Pen(vec![point(pos)]), ui.ctx());
+            self.commit_mark(self.marks.kit.pen().shape(&[point(pos)]), ui.ctx());
             return;
         }
         if response.drag_started_by(Primary) {
@@ -327,11 +396,11 @@ impl ImageApp {
             return;
         };
         let end = point(pos);
-        if self.marks.tool == Tool::Pen && self.marks.path.last() != Some(&end) {
-            if self.marks.path.len() >= MAX_POINTS {
-                self.marks.path = self.marks.path.iter().step_by(2).copied().collect();
-            }
-            self.marks.path.push(end);
+        if self.marks.tool == Tool::Pen {
+            self.marks
+                .kit
+                .pen()
+                .track(ui, &mut self.marks.path, end, point);
         }
         let a = screen(start);
         let b = screen(end);
@@ -350,10 +419,10 @@ impl ImageApp {
                 }
             }
             Tool::Pen => {
-                painter.add(egui::Shape::line(
-                    self.marks.path.iter().copied().map(screen).collect(),
-                    stroke,
-                ));
+                self.marks
+                    .kit
+                    .pen()
+                    .draw(&painter, &self.marks.path, scale, screen);
             }
             Tool::Rectangle => {
                 painter.rect_stroke(region, 0., stroke, egui::StrokeKind::Middle);
@@ -403,7 +472,7 @@ impl ImageApp {
             }
             let shape = match self.marks.tool {
                 Tool::Arrow => Shape::Arrow(start, end),
-                Tool::Pen => Shape::Pen(path),
+                Tool::Pen => self.marks.kit.pen().shape(&path),
                 Tool::Rectangle => Shape::Rectangle(bounds(start, end)),
                 Tool::Highlight => Shape::Highlight(bounds(start, end)),
                 Tool::Mosaic => Shape::Mosaic(bounds(start, end)),
@@ -415,15 +484,28 @@ impl ImageApp {
         }
     }
     fn commit_mark(&mut self, shape: Shape, ctx: &egui::Context) {
-        let width = if matches!(shape, Shape::Mosaic(_)) {
-            self.marks.block
-        } else {
-            self.marks.width
+        let (color, width) = match &shape {
+            Shape::Brush { kind, .. } => {
+                if *kind == BrushKind::Eraser
+                    && self
+                        .pixels
+                        .as_ref()
+                        .and_then(|p| self.marks.background(p))
+                        .is_none()
+                {
+                    self.toast(ctx, "当前没有可擦除的标注");
+                    return;
+                }
+                let pen = self.marks.kit.pen();
+                (pen.color, pen.width)
+            }
+            Shape::Mosaic(_) => (self.marks.color, self.marks.block),
+            _ => (self.marks.color, self.marks.width),
         };
         self.start_edit(
             EditOp::Annotate(Mark {
                 shape,
-                color: self.marks.color,
+                color,
                 width,
             }),
             ctx,
@@ -435,6 +517,20 @@ impl ImageApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn backdrop_follows_undo_but_never_another_image_of_the_same_size() {
+        let image = || Arc::new(Pixels::from_image(image::RgbaImage::new(30, 20)).unwrap());
+        let (original, one, two, other) = (image(), image(), image(), image());
+        let mut tools = Tools::default();
+        tools.remember(&original, &one);
+        tools.remember(&one, &two);
+        assert!(Arc::ptr_eq(&tools.background(&one).unwrap(), &original));
+        assert!(Arc::ptr_eq(&tools.background(&two).unwrap(), &original));
+        assert!(tools.background(&other).is_none());
+        tools.clear_backdrop();
+        assert!(tools.background(&two).is_none());
+    }
+
     #[test]
     fn text_is_rasterized_at_document_resolution_with_real_glyph_coverage() {
         let ctx = egui::Context::default();

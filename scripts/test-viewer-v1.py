@@ -22,6 +22,7 @@ CASES = tuple("""
     main main.dark main.smallhigh fallback idle more more.smallhigh capture capture.dark capture.smallhigh
     capture-history capture-history.dark capture-history.smallhigh capture-settings capture-settings.smallhigh
     overlay overlay-mark overlay-mark.dark overlay-mark.smallhigh lens lens.dark
+    brush brush.smallhighdark overlay-brush overlay-brush.smallhighdark
     roll roll.dark roll.smallhigh roll-x native-pin native-pin.highdark pin-limit pin-limit.smallhigh
     sticker sticker-menu sticker-menu.highdark sticker-read sticker-read.dark
     sticker-zoom sticker-zoom.dark sticker-zoom.highdark tray
@@ -296,6 +297,10 @@ def run(exe, root, inputs, case):
     if tool == "fallback":
         require("microsoft" in report["adapter"].lower(), report["adapter"])
     if tool == "idle":
+        rect = report["canvas"]["image_rect"]
+        size = report["canvas"]["scaled_preview"]
+        require(size and all(abs(size[i] - (rect[i + 2] - rect[i]) * report["native_pixels_per_point"]) <= 1
+                             for i in (0, 1)), "Static preview never settled at physical resolution")
         require(report["idle_seconds"] == 5 and report["idle_frame_delta"] is not None, report["idle_seconds"])
         require(report["idle_frame_delta"] < 30, f"Unnecessary idle frames {report['idle_frame_delta']}")
     if tool in ("reading", "library", "commands"):
@@ -330,13 +335,18 @@ def run(exe, root, inputs, case):
         require(report["capture"]["held"], "Unplaced capture was lost")
     if tool in ("roll", "roll-x"):
         require(report["capture"]["scroll_exact"], "Did not stitch three samples")
-    if tool in ("overlay", "overlay-mark"):
+    if tool == "brush":
+        require(report["canvas"]["annotation"], "Brush panel did not open")
+        x1, _, x2, _ = report["canvas"]["image_rect"]
+        with Image.open(out / "window.png") as image:
+            require((x2 - x1) * report["ui_scale"] < image.width - 218, "Brush panel is clipped")
+    if tool in ("overlay", "overlay-mark", "overlay-brush"):
         with Image.open(out / "window.png") as image:
             colors = image.convert("RGB").getcolors(image.width * image.height)
             green = sum(n for n, (r,g,b) in colors if r < 55 and g >= 180 and 130 < b < 200)
             red = sum(n for n, (r,g,b) in colors if r >= 220 and g < 92 and b < 86)
             require(green > image.width, f"Missing selection border ({green} pixels)")
-            if tool == "overlay-mark":
+            if tool in ("overlay-mark", "overlay-brush"):
                 require(red > 750, f"Missing annotations ({red} pixels)")
     if tool.startswith("capture"):
         require(report["capture"]["page"] == tool, report["capture"])

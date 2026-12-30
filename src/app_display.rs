@@ -128,6 +128,7 @@ impl ImageApp {
         ctx: &egui::Context,
         cancel: &Cancellation,
     ) -> light_image_tool::Result<()> {
+        self.screen_preview.clear();
         // Only commit the new level once a complete, budgeted grid is ready.
         let display = image.prepare_display(cancel)?.clone();
         self.upload_display(display, ctx, cancel)?;

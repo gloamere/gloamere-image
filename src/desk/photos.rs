@@ -163,11 +163,11 @@ impl Desk {
                 ui.spinner();
             }
         });
-        let display = |ui: &mut Ui, p: &Photo, h: f32| {
+        let mut display = |ui: &mut Ui, p: &Photo, h: f32| {
             if !original && let Some((im, tiles)) = &p.sample {
-                picture(ui, tiles, im, h, false);
+                picture(ui, &mut self.screen, tiles, im, h, false);
             } else {
-                picture(ui, &self.tiles, &image, h, false);
+                picture(ui, &mut self.screen, &self.tiles, &image, h, false);
             }
         };
         let h = (self.height - 98.).max(280.);
@@ -213,7 +213,14 @@ impl Desk {
                 self.photo.corners = scan::FULL;
             }
         });
-        let (map, _) = picture(ui, &self.tiles, &img, (self.height - 144.).max(180.), false);
+        let (map, _) = picture(
+            ui,
+            &mut self.screen,
+            &self.tiles,
+            &img,
+            (self.height - 144.).max(180.),
+            false,
+        );
         let p = app_theme::palette(ui.ctx());
         let rect = map.rect;
         let mut points = self

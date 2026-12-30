@@ -143,7 +143,11 @@ impl ImageApp {
             }
             self.fit = false;
         }
-        if canvas_input && response.hovered() && (self.reader.active() || !self.browse_wheel(ui)) {
+        if canvas_input
+            && response.hovered()
+            && !self.marks.brush_wheel(ui)
+            && (self.reader.active() || !self.browse_wheel(ui))
+        {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y + i.zoom_delta().ln() * 500.0);
             if scroll.abs() > 0.01 {
                 if self.long_image && !ui.input(|i| i.modifiers.ctrl) {
@@ -226,7 +230,23 @@ impl ImageApp {
                 .pixels
                 .as_ref()
                 .is_some_and(|pixels| self.inspector.draw_alpha(&painter, rect, area, pixels));
-        for tile in self.tiles.iter().filter(|_| !alpha_drawn) {
+        let tiles = if !alpha_drawn
+            && self.playback.is_none()
+            && !self.loading
+            && self.inspector.texture_options() != egui::TextureOptions::NEAREST
+            && let Some(pixels) = &self.pixels
+        {
+            self.screen_preview.for_view(
+                ui.ctx(),
+                &light_image_tool::recognition::Source::Image(pixels.clone()),
+                rect,
+                &self.tiles,
+            )
+        } else {
+            self.screen_preview.clear();
+            &self.tiles[..]
+        };
+        for tile in tiles.iter().filter(|_| !alpha_drawn) {
             let dest = tile.destination(rect);
             if dest.intersects(area) {
                 painter.image(

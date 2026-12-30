@@ -114,6 +114,7 @@ mod tests {
         let mut frame = ctx.run_ui(Default::default(), |ui| {
             for (text, bg) in [("1", [235, 70, 54]), ("21", [255; 3]), ("128", [20; 3])] {
                 let layer = Layer {
+                    brush: Default::default(),
                     tool: Tool::Number,
                     color: bg,
                     width: 40,
@@ -141,6 +142,7 @@ mod tests {
         let mut board = Board::default();
         for n in 1..=3 {
             board.layers.push(Layer {
+                brush: Default::default(),
                 tool: Tool::Number,
                 color: [20; 3],
                 width: 32,

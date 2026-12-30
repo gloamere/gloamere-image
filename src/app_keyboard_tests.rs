@@ -419,6 +419,84 @@ fn finish_edit(app: &mut ImageApp, ctx: &egui::Context) {
 }
 
 #[test]
+fn brush_draw_undo_redo_and_erase_use_image_coordinates() {
+    let (_dir, mut app, ctx) = compact_editor();
+    let before = app.pixels.clone().unwrap();
+    app.close_inspector();
+    app.zoom_preset(24.);
+    action_key(&mut app, &ctx, egui::Key::B, egui::Modifiers::NONE);
+    assert!(app.editing && app.marks.enabled);
+    let stroke = |app: &mut ImageApp| {
+        action_frame(app, &ctx, vec![]);
+        let center = app.canvas_image_rect.unwrap().center();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let a = center - Vec2::new(36., 0.);
+        let b = center + Vec2::new(36., 0.);
+        action_frame(
+            app,
+            &ctx,
+            vec![egui::Event::PointerMoved(a), button(a, true)],
+        );
+        action_frame(app, &ctx, vec![egui::Event::PointerMoved(b)]);
+        action_frame(app, &ctx, vec![button(b, false)]);
+        finish_edit(app, &ctx);
+    };
+    stroke(&mut app);
+    let painted = app.pixels.clone().unwrap();
+    assert_eq!(painted.get_pixel(0, 1).0, [227, 65, 64, 255]);
+    assert_eq!(painted.get_pixel(3, 1).0, [227, 65, 64, 255]);
+    action_key(&mut app, &ctx, egui::Key::Z, egui::Modifiers::COMMAND);
+    finish_edit(&mut app, &ctx);
+    assert_eq!(app.pixels.as_ref().unwrap().as_raw(), before.as_raw());
+    action_key(&mut app, &ctx, egui::Key::Y, egui::Modifiers::COMMAND);
+    finish_edit(&mut app, &ctx);
+    assert_eq!(app.pixels.as_ref().unwrap().as_raw(), painted.as_raw());
+    let output = action_frame(&mut app, &ctx, vec![]);
+    let eraser = output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("橡皮"))
+        .unwrap()
+        .1
+        .bounds()
+        .unwrap();
+    let pos = Pos2::new(
+        ((eraser.x0 + eraser.x1) / 2.) as f32,
+        ((eraser.y0 + eraser.y1) / 2.) as f32,
+    );
+    for pressed in [true, false] {
+        action_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    stroke(&mut app);
+    assert_eq!(app.pixels.as_ref().unwrap().as_raw(), before.as_raw());
+    assert_eq!(
+        app.loaded.as_ref().unwrap().pixels.as_raw(),
+        before.as_raw()
+    );
+}
+
+#[test]
 fn focused_compact_editor_actions_support_advertised_shortcuts_and_more() {
     let (_directory, mut app, ctx) = compact_editor();
     focus_action(&mut app, &ctx, "顺时针旋转 90°");
@@ -461,10 +539,13 @@ fn compact_editor_pointer_actions_preserve_undo_restore_resize_and_sticky_crop()
     assert_eq!(app.dimensions(), [4, 3]);
     assert!(app.undo.is_empty() && !app.edited);
     click_action(&mut app, &ctx, "缩放参数");
+    assert!(!app.resize_text);
+    app.resize_text = true;
     app.resize = [2, 2];
     click_action(&mut app, &ctx, "应用缩放");
     finish_edit(&mut app, &ctx);
     assert_eq!(app.dimensions(), [2, 2]);
+    assert_eq!(app.history_labels.last().unwrap().1, "缩小并增强文字");
     click_action(&mut app, &ctx, "恢复原图");
     assert_eq!(app.pending_intent, Some(PendingIntent::Restore));
     app.resolve_pending_choice(2, &ctx);

@@ -84,6 +84,11 @@ impl ImageApp {
         let resized = self.dimensions() != [pixels.width(), pixels.height()];
         self.upload_pixels(&pixels, ctx, &Cancellation::default())?;
         if let Some(old) = self.pixels.replace(pixels.clone()) {
+            if label == "标注" {
+                self.marks.remember(&old, &pixels);
+            } else {
+                self.marks.clear_backdrop();
+            }
             self.record_edit_history(old);
         }
         self.history_labels
@@ -168,6 +173,7 @@ impl ImageApp {
         self.toast(ctx, "已切换编辑记录");
     }
     pub(super) fn clear_edit_history(&mut self) {
+        self.marks.clear_backdrop();
         self.history_labels.clear();
         self.undo.clear();
         self.redo.clear();

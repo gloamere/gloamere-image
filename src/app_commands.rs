@@ -110,7 +110,9 @@ impl Target {
                             Tool::History => "撤销 还原 历史",
                             Tool::Scan => "纠偏 透视 校正 扫描件",
                             Tool::Tone => "亮度 对比 饱和 锐化 灰度 调色",
-                            Tool::Markup => "编辑 画笔 箭头 矩形 标注 马赛克",
+                            Tool::Markup => {
+                                "编辑 画笔 铅笔 荧光笔 橡皮擦 直线 箭头 矩形 标注 马赛克"
+                            }
                             Tool::Components => "下载 模型包 组件 导入",
                             _ => "工具",
                         },

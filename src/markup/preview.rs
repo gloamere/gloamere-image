@@ -9,6 +9,7 @@ pub(super) struct Preview {
     source: Weak<Pixels>,
     zone: Option<Zone>,
     dirty: bool,
+    screen: screen_ui::Screen,
     pending: Option<tasks::Task<Arc<Pixels>>>,
     ready: Option<(Arc<Pixels>, Vec<Tile>)>,
 }
@@ -26,7 +27,7 @@ pub(in crate::app) fn region(
     let mut permit = memory::reserve(memory::rgba_bytes(zone.w, zone.h))?;
     let mut data = image::imageops::crop_imm(&**src, zone.x, zone.y, zone.w, zone.h).to_image();
     for command in commands {
-        command.render(&mut data, cancel)?;
+        command.render_over(&mut data, Some((src, [zone.x, zone.y])), cancel)?;
     }
     cancel.check()?;
     Pixels::from_reserved(data, &mut permit)
@@ -34,6 +35,7 @@ pub(in crate::app) fn region(
 
 impl Preview {
     pub(super) fn invalidate(&mut self) {
+        self.screen.clear();
         self.ready = None;
         self.dirty = true;
         if let Some(job) = &self.pending {
@@ -77,7 +79,7 @@ impl Board {
         if !self
             .layers
             .iter()
-            .any(|l| matches!(l.tool, Tool::Block | Tool::Blur))
+            .any(|l| matches!(l.tool, Tool::Block | Tool::Blur | Tool::Pen))
         {
             return;
         }
@@ -96,8 +98,8 @@ impl Board {
         }));
     }
 
-    pub(super) fn paint_preview(&self, ui: &egui::Ui, rect: Rect) -> bool {
-        let Some((_, tiles)) = &self.filter.ready else {
+    pub(super) fn paint_preview(&mut self, ui: &egui::Ui, rect: Rect) -> bool {
+        let Some((image, tiles)) = &self.filter.ready else {
             return false;
         };
         if tiles.first().is_some_and(|t| t._display.has_alpha) {
@@ -105,7 +107,13 @@ impl Board {
             let rgb = |c: Color32| [c.r(), c.g(), c.b()];
             viewer_ui::paint_checker(&ui.painter_at(rect), rect, (rgb(p.panel), rgb(p.border)));
         }
-        tasks::paint(ui, tiles, rect);
+        let resolved = self.filter.screen.for_view(
+            ui.ctx(),
+            &light_image_tool::recognition::Source::Image(image.clone()),
+            rect,
+            tiles,
+        );
+        tasks::paint(ui, resolved, rect);
         true
     }
 }
@@ -115,6 +123,49 @@ mod tests {
     use super::*;
     use image::{Rgba, RgbaImage};
     #[test]
+    fn erasing_a_mark_in_a_selection_restores_the_original_offset_and_alpha() {
+        let ctx = egui::Context::default();
+        let source = Pixels::from_image(RgbaImage::from_fn(115, 83, |x, y| {
+            Rgba([x as u8, y as u8, 91, (x + y) as u8])
+        }))
+        .unwrap();
+        let zone = Zone::new(19, 23, 68, 49);
+        let mut board = Board::default();
+        for (kind, points) in [
+            (BrushKind::Marker, vec![[2, 22], [61, 22]]),
+            (BrushKind::Eraser, vec![[32, 10], [32, 38]]),
+        ] {
+            let mut brush = brush_ui::Pen::default();
+            brush.kind = kind;
+            board.checkpoint();
+            board.layers.push(Layer {
+                brush,
+                tool: Tool::Pen,
+                color: brush.color,
+                width: 7,
+                text: String::new(),
+                points,
+            });
+        }
+        let render = |board: &Board| {
+            region(
+                &source,
+                zone,
+                &board.commands(&ctx).unwrap(),
+                &Cancellation::default(),
+            )
+            .unwrap()
+        };
+        let edited = render(&board);
+        assert_eq!(edited.get_pixel(32, 22), source.get_pixel(51, 45));
+        assert_ne!(edited.get_pixel(10, 22), source.get_pixel(29, 45));
+        board.undo(false);
+        assert_ne!(render(&board).get_pixel(32, 22), source.get_pixel(51, 45));
+        board.undo(true);
+        assert_eq!(render(&board).as_raw(), edited.as_raw());
+    }
+
+    #[test]
     fn previews_include_all_prior_layers_and_never_follow_an_undo_or_new_source() {
         let ctx = egui::Context::default();
         let zone = Zone::new(5, 8, 180, 90);
@@ -123,6 +174,7 @@ mod tests {
         );
         let mut board = Board::default();
         let mut mark = Layer {
+            brush: Default::default(),
             tool: Tool::Cover,
             color: [255, 72, 0],
             width: 8,

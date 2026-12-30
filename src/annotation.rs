@@ -4,6 +4,9 @@ use crate::{Cancellation, Result, ToolError};
 use image::{Rgba, RgbaImage};
 use std::sync::Arc;
 
+mod brush;
+pub use brush::BrushKind;
+
 pub type Point = [u32; 2];
 pub const MAX_POINTS: usize = 8192;
 
@@ -12,6 +15,11 @@ pub enum Shape {
     Arrow(Point, Point),
     Rectangle([u32; 4]),
     Pen(Vec<Point>),
+    Brush {
+        points: Vec<Point>,
+        kind: BrushKind,
+        opacity: u8,
+    },
     Highlight([u32; 4]),
     Cover([u32; 4]),
     Blur([u32; 4]),
@@ -66,6 +74,14 @@ pub fn arrow_wings(a: Point, b: Point, width: u32) -> [[f32; 2]; 2] {
 
 impl Mark {
     pub fn render(&self, image: &mut RgbaImage, cancel: &Cancellation) -> Result<()> {
+        self.render_over(image, None, cancel)
+    }
+    pub fn render_over(
+        &self,
+        image: &mut RgbaImage,
+        backdrop: Option<(&RgbaImage, Point)>,
+        cancel: &Cancellation,
+    ) -> Result<()> {
         cancel.check()?;
         let (w, h) = image.dimensions();
         let inside = |p: &Point| p[0] < w && p[1] < h;
@@ -74,6 +90,11 @@ impl Mark {
         }
         let point = |p: Point| p.map(|v| v as f32);
         match &self.shape {
+            Shape::Brush {
+                points,
+                kind,
+                opacity,
+            } => self.brush(image, points, *kind, *opacity, backdrop, cancel)?,
             Shape::Pen(points) => {
                 if points.is_empty() || points.len() > MAX_POINTS || !points.iter().all(inside) {
                     return Err(invalid());
@@ -214,6 +235,25 @@ impl Mark {
         end: [f32; 2],
         cancel: &Cancellation,
     ) -> Result<()> {
+        self.coverage(
+            [image.width(), image.height()],
+            start,
+            end,
+            cancel,
+            |x, y, alpha| {
+                blend(image.get_pixel_mut(x, y), self.color, alpha);
+            },
+        )
+    }
+
+    fn coverage(
+        &self,
+        size: Point,
+        start: [f32; 2],
+        end: [f32; 2],
+        cancel: &Cancellation,
+        mut plot: impl FnMut(u32, u32, u8),
+    ) -> Result<()> {
         cancel.check()?;
         // Walk the dominant axis. Even a diagonal across a very large image only
         // touches a narrow band of pixels on either side of the segment.
@@ -221,7 +261,7 @@ impl Mark {
         let axes = |v: [f32; 2]| if flip { [v[1], v[0]] } else { v };
         let [a, b] = axes(start);
         let [u, v] = axes(end);
-        let [w, h] = axes([image.width() as f32, image.height() as f32]);
+        let [w, h] = axes(size.map(|v| v as f32));
         let (dx, dy) = (u - a, v - b);
         let den = (dx * dx + dy * dy).max(f32::EPSILON);
         let radius = (self.width as f32 + 1.) * 0.5;
@@ -241,11 +281,7 @@ impl Mark {
                 let dist = (px - t * dx).hypot(py - t * dy);
                 if dist < radius {
                     let (i, j) = if flip { (y, x) } else { (x, y) };
-                    blend(
-                        image.get_pixel_mut(i, j),
-                        self.color,
-                        ((radius - dist).min(1.) * 255.).round() as u8,
-                    );
+                    plot(i, j, ((radius - dist).min(1.) * 255.).round() as u8);
                 }
             }
         }

@@ -5,11 +5,19 @@ impl Desk {
             note(ui, "打开图片后可在此添加标注。");
             return;
         };
+        if ui.is_enabled()
+            && !self.board.active_drag()
+            && !ui.ctx().text_edit_focused()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::B))
+        {
+            self.board.choose(markup::Tool::Pen);
+        }
         let start = ui.cursor().top();
         self.board.tool_row(ui);
         self.board.options(ui);
         let height = (self.height - (ui.cursor().top() - start) - 52.).max(156.);
-        let (map, response) = picture(ui, &self.tiles, &image, height, true);
+        let (map, response) = picture(ui, &mut self.screen, &self.tiles, &image, height, true);
         self.board.input(
             ui,
             &response,

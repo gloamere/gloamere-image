@@ -8,6 +8,8 @@ mod annotation_ui;
 mod batch_ui;
 #[path = "app_browse.rs"]
 mod browse_ui;
+#[path = "app_brush.rs"]
+mod brush_ui;
 #[path = "app_canvas.rs"]
 mod canvas_ui;
 #[cfg(windows)]
@@ -74,6 +76,8 @@ mod recognition_ui;
 mod rename_fs;
 #[path = "app_rename.rs"]
 mod rename_ui;
+#[path = "app_screen.rs"]
+mod screen_ui;
 #[path = "app_selection.rs"]
 mod selection;
 #[path = "app_settings.rs"]
@@ -546,6 +550,7 @@ pub struct ImageApp {
     inspector: inspector_ui::Inspector,
     reader: recognition_ui::Reader,
     detail: detail_ui::Detail,
+    screen_preview: screen_ui::Screen,
     strip: Option<strip_ui::Strip>,
     tabs: tab_ui::Tabs,
     library: library_ui::Library,
@@ -640,6 +645,7 @@ pub struct ImageApp {
     crop_apply_rect: Option<Rect>,
     resize: [u32; 2],
     keep_ratio: bool,
+    resize_text: bool,
     resize_tool: bool,
     marks: annotation_ui::Tools,
     format: ExportFormat,
@@ -896,6 +902,7 @@ impl ImageApp {
             inspector: inspector_ui::Inspector::default(),
             reader: recognition_ui::Reader::default(),
             detail: Default::default(),
+            screen_preview: Default::default(),
             strip: None,
             tabs: Default::default(),
             library: Default::default(),
@@ -994,6 +1001,7 @@ impl ImageApp {
             crop_apply_rect: None,
             resize: [1, 1],
             keep_ratio: true,
+            resize_text: false,
             resize_tool: false,
             marks: annotation_ui::Tools::default(),
             format: ExportFormat::Png,
@@ -1336,6 +1344,7 @@ impl ImageApp {
         }
     }
     fn retire_tiles(&mut self) {
+        self.screen_preview.clear();
         for tile in self.tiles.drain(..) {
             self.retired_texture_reservations
                 .push((self.frames + 2, tile._reservation));
@@ -1656,6 +1665,7 @@ impl ImageApp {
             EditOp::FlipHorizontal => "水平翻转",
             EditOp::Crop { .. } => "裁剪",
             EditOp::Resize { .. } => "调整尺寸",
+            EditOp::ResizeText { .. } => "缩小并增强文字",
             EditOp::Annotate(_) => "标注",
         };
         let extra = match edit::extra_bytes(&pixels, &op) {
@@ -1666,14 +1676,19 @@ impl ImageApp {
             }
         };
         let (output_w, output_h) = match &op {
-            EditOp::Crop { width, height, .. } | EditOp::Resize { width, height } => {
-                (*width, *height)
-            }
+            EditOp::Crop { width, height, .. }
+            | EditOp::Resize { width, height }
+            | EditOp::ResizeText { width, height } => (*width, *height),
             EditOp::Rotate90 | EditOp::Rotate270 => (pixels.height(), pixels.width()),
             EditOp::FlipHorizontal | EditOp::Annotate(_) => pixels.dimensions(),
         };
         let display_peak = light_image_tool::memory::rgba_bytes(output_w, output_h) * 3
             + light_image_tool::memory::OVERHEAD;
+        let backdrop = if matches!(op, EditOp::Annotate(_)) {
+            self.marks.background(&pixels)
+        } else {
+            None
+        };
         self.evict_history(extra.max(display_peak));
         let cancel = Cancellation::default();
         let token = cancel.clone();
@@ -1681,7 +1696,12 @@ impl ImageApp {
         let thread = std::thread::spawn(move || {
             let result = protected(
                 || {
-                    let edited = edit::apply(&pixels, &op, &token)?;
+                    let edited = edit::apply_over(
+                        &pixels,
+                        &op,
+                        backdrop.as_deref().map(std::ops::Deref::deref),
+                        &token,
+                    )?;
                     edited.prepare_display(&token)?;
                     Ok(edited)
                 },
@@ -2245,7 +2265,8 @@ impl ImageApp {
         });
     }
     fn inspector_panel(&mut self, ui: &mut egui::Ui) {
-        let short = self.editing && ui.available_height() < 235.;
+        let short =
+            self.editing && ui.available_height() < if self.marks.enabled { 330. } else { 235. };
         if short {
             ui.spacing_mut().item_spacing = Vec2::splat(3.);
         } else {
@@ -2265,7 +2286,7 @@ impl ImageApp {
             self.crop_apply_rect = None;
         }
         let footer = if short {
-            48.
+            43.
         } else if self.editing {
             58.
         } else {
@@ -2986,7 +3007,7 @@ impl eframe::App for ImageApp {
                     report["window_chrome"] = serde_json::json!({"custom_frame":true,"height":chrome_ui::HEIGHT,"pin_hit_size":chrome_ui::BUTTON,"pin_glyph_size":16,"document_name":self.document_name(),"file_path":self.current_file_path(),"rename_open":self.rename.is_open(),"rename_busy":self.rename.is_busy()});
                     report["memory_breakdown"] = self.memory_breakdown();
                     report["viewer_ui"] = serde_json::json!({"toolbar_buttons":self.toolbar_layout.as_ref().map(|layout| layout.buttons.map(|r| [r.min.x,r.min.y,r.max.x,r.max.y])),"more_menu_open":self.more_open,"context_menu_open":egui::Popup::is_any_open(ctx),"single_row_toolbar":true,"reference_on_top":self.reference_on_top,"stickers":self.stickers.diagnostics(),"comparison":{"active":self.comparison.active(),"swapped":self.comparison.swapped,"sync":self.comparison.sync,"reference_name":self.comparison.pinned.as_ref().map(|p| &p.name)},"inspector":self.inspector.diagnostics()});
-                    report["canvas"] = serde_json::json!({"image_rect":self.canvas_image_rect.map(|r| [r.min.x,r.min.y,r.max.x,r.max.y]),"crop":self.crop,"crop_selecting":self.crop_selecting,"zoom":self.zoom,"pan":[self.pan.x,self.pan.y]});
+                    report["canvas"] = serde_json::json!({"scaled_preview":self.screen_preview.ready_size(),"annotation":self.marks.enabled,"image_rect":self.canvas_image_rect.map(|r| [r.min.x,r.min.y,r.max.x,r.max.y]),"crop":self.crop,"crop_selecting":self.crop_selecting,"zoom":self.zoom,"pan":[self.pan.x,self.pan.y]});
                     if report["error"].is_null()
                         && let Some(message) = report["viewer_ui"]["stickers"]["error"].as_str()
                     {
@@ -3286,9 +3307,10 @@ impl eframe::App for ImageApp {
                 #[cfg(windows)]
                 "pin-limit" => self.preview_pin_limit(&ctx),
                 #[cfg(windows)]
-                "overlay" | "overlay-mark" | "lens" => (),
+                "overlay" | "overlay-mark" | "overlay-brush" | "lens" => (),
                 "detail" => self.actual_pixels(),
                 "sticker-menu" | "roll" | "roll-x" | "formats" => (),
+                "brush" => self.open_brush(),
                 "reading" => self.start_strip(&ctx),
                 "commands" => self.search_tools(),
                 "keys" => self.settings_page = Some(settings_ui::Page::Keyboard),

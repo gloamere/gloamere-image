@@ -44,6 +44,11 @@ impl<T: Send + 'static> Task<T> {
     pub fn cancel(&self) {
         self.token.cancel();
     }
+    pub fn finished(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
+    }
     pub fn poll(&self, ctx: &egui::Context) -> Option<Result<T>> {
         match self.result.try_recv() {
             Ok(value) => Some(value),

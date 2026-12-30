@@ -35,7 +35,9 @@ impl ImageApp {
                 self.crop_selecting = false;
                 self.crop_anchor = None;
             }
-            let annotation = ui.selectable_label(self.marks.enabled, "标注");
+            let annotation = ui
+                .selectable_label(self.marks.enabled, "标注")
+                .on_hover_text("箭头、画笔、荧光笔和橡皮擦 · B 快速打开画笔");
             #[cfg(windows)]
             probe_ui::record(&ctx, "annotate".into(), "标注", &annotation, false, true);
             if annotation.clicked() {
@@ -189,6 +191,12 @@ impl ImageApp {
         }
         let [width, height] = self.resize;
         let valid = light_image_tool::pipeline::validate_dimensions(width, height);
+        let shrinking = width <= w && height <= h && (w, h) != (width, height);
+        ui.add_enabled(
+            shrinking,
+            egui::Checkbox::new(&mut self.resize_text, "缩小时增强文字"),
+        )
+        .on_hover_text("适合截图、表格和文档。仅缩小时生效，导出副本也会保留增强效果。");
         if let Err(error) = &valid {
             ui.colored_label(app_theme::palette(ui.ctx()).warning, error.to_string());
         }
@@ -199,7 +207,12 @@ impl ImageApp {
             )
             .clicked()
         {
-            self.start_edit(EditOp::Resize { width, height }, &ui.ctx().clone());
+            let op = if shrinking && self.resize_text {
+                EditOp::ResizeText { width, height }
+            } else {
+                EditOp::Resize { width, height }
+            };
+            self.start_edit(op, &ui.ctx().clone());
         }
     }
 }

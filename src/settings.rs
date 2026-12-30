@@ -219,14 +219,47 @@ pub(crate) fn write_settings(path: &Path, settings: &impl Serialize) -> Result<(
         .map_err(|e| ToolError::Invalid(e.to_string()))?;
     temporary.write_all(b"\n")?;
     temporary.as_file().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|e| ToolError::Io(e.error))?;
-    Ok(())
+    persist_profile_file(temporary, path)
+}
+
+// The installed launcher holds a deny-write directory handle for its session.
+// Publish through the verified, already-open file without reopening its parent
+// for FILE_ADD_FILE. The same helper retains atomic replacement on other OSes.
+pub(crate) fn persist_profile_file(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    crate::updater::storage::persist_replace(file, path).map_err(|error| match error {
+        crate::updater::UpdateError::Io(e) => ToolError::Io(e),
+        _ => ToolError::Invalid(format!("无法安全保存本地配置或索引 · {error}")),
+    })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(windows)]
+    fn installed_profile_writes_keep_directory_locked_and_replace_existing_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("viewer-settings.json");
+        let _pin = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir.path())
+            .unwrap();
+        for ui_percent in [90, 125] {
+            let options = ViewerOptions {
+                ui_percent,
+                ..Default::default()
+            };
+            options.save(&path).unwrap();
+            assert_eq!(ViewerOptions::load(&path).unwrap(), options);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn viewer_settings_round_trip_without_overwriting_unknown_future_fields() {
         let dir = tempfile::tempdir().unwrap();

@@ -266,7 +266,7 @@ impl ImageApp {
             .on_hover_text(if self.playback.is_some() {
                 "提取当前帧为静态副本 · E"
             } else {
-                "裁剪、缩放、标注 · E"
+                "编辑 · E\n画笔工具 · B"
             })
             .clicked()
         {

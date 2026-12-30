@@ -634,7 +634,7 @@ impl Controller {
                 .map_err(|e| ToolError::Invalid(e.to_string()))?;
             temp.write_all(b"\n")?;
             temp.as_file().sync_all()?;
-            temp.persist(path).map_err(|e| e.error)?;
+            crate::settings::persist_profile_file(temp, path)?;
             Ok(())
         })();
         if let Err(e) = result {
@@ -1220,7 +1220,7 @@ impl Controller {
                 .map_err(|e| ToolError::Invalid(e.to_string()))?;
             temp.write_all(b"\n")?;
             temp.as_file().sync_all()?;
-            temp.persist(path).map_err(|e| e.error)?;
+            crate::settings::persist_profile_file(temp, path)?;
         }
         Ok(())
     }

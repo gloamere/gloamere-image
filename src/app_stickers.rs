@@ -101,6 +101,7 @@ struct MotionCapture {
 
 #[derive(Default)]
 struct Controls {
+    screen_preview: screen_ui::Screen,
     actions: actions::Actions,
     view: View,
     reader: recognition_ui::Reader,
@@ -1098,7 +1099,9 @@ fn draw_sticker(
         }
     }
     painter.multiply_opacity(opacity);
-    for tile in &snapshot.tiles {
+    let mut preview = std::mem::take(&mut lock(controls).screen_preview);
+    let tiles = preview.for_view(&ctx, &snapshot.pixels, image_rect, &snapshot.tiles);
+    for tile in tiles {
         let rect = tile.destination(image_rect);
         if rect.intersects(area) {
             painter.image(
@@ -1109,6 +1112,7 @@ fn draw_sticker(
             );
         }
     }
+    lock(controls).screen_preview = preview;
     if reader.active() {
         let visible = native_work_area(Some(actual), ppp)
             .map(local)
