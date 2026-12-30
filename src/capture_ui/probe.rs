@@ -14,7 +14,7 @@ pub(super) struct Probe {
 impl Probe {
     fn visible(&self) -> bool {
         // The eframe root owns this window until after the final smoke report.
-        unsafe { IsWindowVisible(self.main as _) != 0 }
+        unsafe { IsWindowVisible(self.main as _) != 0 && !host::cloaked(self.main as _) }
     }
     pub(super) fn scene(&mut self) -> Still {
         self.hidden = !self.visible();

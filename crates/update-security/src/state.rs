@@ -73,6 +73,7 @@ pub struct LockedState {
     directory: PathBuf,
     _lock: File,
     pub(crate) state: TrustState,
+    pub(crate) local_app_failures: BTreeSet<u64>,
 }
 
 impl LockedState {
@@ -115,6 +116,7 @@ impl LockedState {
         let mut result = Self {
             directory: path.to_path_buf(),
             _lock: lock,
+            local_app_failures: BTreeSet::new(),
             state,
         };
         result.commit(result.state.clone())?;
@@ -144,6 +146,7 @@ impl LockedState {
             directory: path.to_path_buf(),
             _lock: lock,
             state: saved.payload,
+            local_app_failures: BTreeSet::new(),
         })
     }
 
@@ -152,6 +155,28 @@ impl LockedState {
     }
     pub fn directory(&self) -> &Path {
         &self.directory
+    }
+
+    /// Reapply the host's local rollback exclusions on each open. A different
+    /// repository may not have authenticated any releases yet. Local history
+    /// can veto a target, but cannot establish a signed release identity.
+    pub fn apply_app_failure_history(&mut self, failed: &[u64]) -> Result<()> {
+        if failed
+            .iter()
+            .any(|id| !(1..=MAX_METADATA_VERSION).contains(id))
+        {
+            return Err(Error::Policy("invalid failed application release"));
+        }
+        self.local_app_failures.extend(failed.iter().copied());
+        Ok(())
+    }
+
+    pub(crate) fn app_release_blocked(&self, sequence: u64) -> bool {
+        self.state.quarantined_app_sequences.contains(&sequence)
+            || self
+                .local_app_failures
+                .last()
+                .is_some_and(|id| sequence <= *id)
     }
 
     /// Invoke after a failed installation/health rollback. This does not lower

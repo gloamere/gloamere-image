@@ -133,16 +133,14 @@ fn independent_path(source: &Path) -> bool {
 }
 
 pub(super) fn unrelated_deletions(bytes: &[u8], protected: &[&Path]) -> bool {
-    if bytes.len() > 65536 || !bytes.len().is_multiple_of(2) || protected.is_empty() {
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if bytes.len() > 65536 || !remainder.is_empty() || protected.is_empty() {
         return false;
     }
     if bytes.iter().all(|byte| *byte == 0) {
         return true;
     }
-    let units: Vec<_> = bytes
-        .chunks_exact(2)
-        .map(|v| u16::from_le_bytes([v[0], v[1]]))
-        .collect();
+    let units: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
     let Ok(value) = String::from_utf16(&units) else {
         return false;
     };

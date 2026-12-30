@@ -7,10 +7,15 @@ use light_image_tool::{
     recognition::Zone,
 };
 use std::{
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tasks::Task;
+#[path = "capture_ui/host.rs"]
+mod host;
 #[path = "capture_ui/overlay.rs"]
 mod overlay;
 #[path = "capture_ui/panel.rs"]
@@ -94,6 +99,8 @@ struct Window {
     id: egui::ViewportId,
     builder: egui::ViewportBuilder,
     content: Arc<Mutex<Content>>,
+    painted: Arc<AtomicBool>,
+    created: Instant,
     result: mpsc::Receiver<Result<Done>>,
     tx: mpsc::SyncSender<Result<Done>>,
 }
@@ -112,14 +119,18 @@ impl Window {
             id: egui::ViewportId::from_hash_of(("screen", serial)),
             builder,
             content: Arc::new(Mutex::new(content)),
+            painted: Arc::new(AtomicBool::new(false)),
+            created: Instant::now(),
             result,
             tx,
         }
     }
     fn show(&self, ctx: &egui::Context) {
         let handle = Arc::downgrade(&self.content);
+        let painted = self.painted.clone();
         let tx = self.tx.clone();
         ctx.show_viewport_deferred(self.id, self.builder.clone(), move |ui, class| {
+            painted.store(true, Ordering::Relaxed);
             let Some(handle) = handle.upgrade() else {
                 return;
             };
@@ -155,7 +166,7 @@ pub(super) struct Capture {
     listener: Option<capture::Listener>,
     events: Option<mpsc::Receiver<Signal>>,
     pending: Option<(Scope, Instant)>,
-    temporarily_hidden: bool,
+    temporarily_hidden: Option<host::HiddenViewer>,
     probe: Option<probe::Probe>,
     shot: Option<Task<Still>>,
     other: Option<Task<Done>>,
@@ -170,8 +181,23 @@ pub(super) struct Capture {
 }
 impl Capture {
     pub(super) fn uses_key(&self, key: &str) -> bool {
-        self.options.shortcuts && self.options.keys.iter().any(|k| k.label() == key)
+        self.listener.is_some() && self.options.active_keys().iter().any(|k| k.label() == key)
     }
+    pub(super) fn shortcut_hint(&self, bindings: &settings::bindings::Bindings) -> String {
+        let local = bindings.named(settings::bindings::Action::Capture, "窗口内截图");
+        if self.options.shortcuts && self.listener.is_some() {
+            format!("{local}    ·    全局截图  {}", self.options.keys[0].label())
+        } else if self.options.shortcuts {
+            format!("{local}    ·    全局快捷键注册失败，请在偏好中更换")
+        } else {
+            format!("{local}    ·    可在偏好中启用全局截图")
+        }
+    }
+    pub(super) fn registration_error(&self) -> Option<&str> {
+        (self.options.shortcuts && self.listener.is_none() && !self.warning.is_empty())
+            .then_some(self.warning.as_str())
+    }
+
     pub(super) fn auto_read(&self) -> bool {
         self.options.pick_text
     }
@@ -193,20 +219,18 @@ impl Capture {
     }
     fn check_keys(options: &Options, bindings: &settings::bindings::Bindings) -> Result<()> {
         options.validate()?;
-        if options.shortcuts {
-            for key in options.keys {
-                let chord = key.label();
-                if let Some(action) = bindings.action(&chord) {
-                    return Err(ToolError::Invalid(format!(
-                        "{chord} 已用于「{}」，请换一个组合",
-                        action.title()
-                    )));
-                }
-                if !settings::bindings::valid_chord(&chord) {
-                    return Err(ToolError::Invalid(format!(
-                        "{chord} 是保留按键，请换一个组合"
-                    )));
-                }
+        for key in options.active_keys() {
+            let chord = key.label();
+            if let Some(action) = bindings.action(&chord) {
+                return Err(ToolError::Invalid(format!(
+                    "{chord} 已用于「{}」，请换一个组合",
+                    action.title()
+                )));
+            }
+            if !settings::bindings::valid_chord(&chord) {
+                return Err(ToolError::Invalid(format!(
+                    "{chord} 是保留按键，请换一个组合"
+                )));
             }
         }
         Ok(())
@@ -221,7 +245,10 @@ impl Capture {
         if let Some(path) = &self.path {
             match Options::load(path) {
                 Ok(o) => self.options = o,
-                Err(e) => self.warning = e.to_string(),
+                Err(e) => {
+                    self.options.shortcuts = false;
+                    self.warning = e.to_string();
+                }
             }
         }
         if let Err(e) = Self::check_keys(&self.options, bindings) {
@@ -256,11 +283,13 @@ impl Capture {
             Signal::TogglePins,
             Signal::RecoverPins,
         ];
-        let keys = if self.options.shortcuts {
-            self.options.keys.into_iter().zip(commands).collect()
-        } else {
-            Vec::new()
-        };
+        let keys = self
+            .options
+            .active_keys()
+            .iter()
+            .copied()
+            .zip(commands)
+            .collect();
         self.listener = Some(capture::listen(keys, self.options.tray, tx, move || {
             wake.request_repaint_of(egui::ViewportId::ROOT)
         })?);
@@ -291,19 +320,6 @@ impl Capture {
                 return Ok(Some(Done::Cancel));
             }
             let remaining = at.saturating_duration_since(Instant::now());
-            if self.options.hide_viewer
-                && !self.temporarily_hidden
-                && !self.tray_minimized
-                && remaining <= Duration::from_millis(225)
-                && !ctx.input(|i| i.viewport().minimized == Some(true))
-            {
-                self.temporarily_hidden = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                let settle = remaining.max(Duration::from_millis(135));
-                self.pending = Some((scope, Instant::now() + settle));
-                ctx.request_repaint_after(settle);
-                return Ok(None);
-            }
             if !remaining.is_zero() {
                 if remaining > Duration::from_millis(270) {
                     egui::Area::new("timer".into())
@@ -397,6 +413,16 @@ impl Capture {
                     done => return Ok(Some(done)),
                 }
             } else {
+                // A deferred viewport gets its native window on the next event.
+                // Nothing else may wake the event loop while the viewer is cloaked.
+                if !w.painted.load(Ordering::Relaxed) {
+                    if w.created.elapsed() >= Duration::from_secs(5) {
+                        ctx.send_viewport_cmd_to(w.id, egui::ViewportCommand::Close);
+                        self.window = None;
+                        return Err(ToolError::Invalid("截图窗口未能启动，请重试".into()));
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                }
                 w.show(ctx);
             }
         }
@@ -452,7 +478,7 @@ impl ImageApp {
         }
         Ok(())
     }
-    pub(super) fn capture_tick(&mut self, ctx: &egui::Context) {
+    pub(super) fn capture_logic(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let signal = self.capture.events.as_ref().and_then(|s| s.try_recv().ok());
         if let Some(event) = signal {
             ctx.request_repaint();
@@ -467,10 +493,7 @@ impl ImageApp {
                 }
                 Signal::Show => self.restore_viewer(ctx),
                 Signal::RecoverPins => {
-                    self.capture.tray_minimized = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.restore_viewer(ctx);
                     self.stickers.recover();
                 }
                 Signal::TogglePins => self.stickers.toggle_hidden(),
@@ -479,10 +502,49 @@ impl ImageApp {
                 _ => self.toast(ctx, "请先处理当前对话框"),
             }
         }
+        if self.capture.temporarily_hidden.is_some() {
+            return;
+        }
+        let guard = if let Some((scope, at)) = self.capture.pending {
+            let remaining = at.saturating_duration_since(Instant::now());
+            if remaining > Duration::from_millis(225) {
+                return;
+            }
+            let result = host::HiddenViewer::prepare(
+                frame,
+                ctx,
+                self.capture.options.hide_viewer,
+                self.capture.tray_minimized,
+            );
+            if matches!(result, Ok(Some(_))) {
+                let settle = remaining.max(Duration::from_millis(135));
+                self.capture.pending = Some((scope, Instant::now() + settle));
+                ctx.request_repaint_after(settle);
+            }
+            result
+        } else if self.capture.other.is_some() && self.capture.tray_minimized {
+            host::HiddenViewer::prepare(frame, ctx, false, true)
+        } else {
+            return;
+        };
+        match guard {
+            Ok(guard) => self.capture.temporarily_hidden = guard,
+            Err(e) => {
+                self.capture.pending = None;
+                self.capture.other = None;
+                self.restore_viewer(ctx);
+                self.error = Some(e.to_string());
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    pub(super) fn capture_tick(&mut self, ctx: &egui::Context) {
         let ready = self.capture.poll(ctx);
-        if self.capture.temporarily_hidden && (!self.capture.busy() || ready.is_err()) {
-            self.capture.temporarily_hidden = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        if (!self.capture.busy() || ready.is_err())
+            && let Some(guard) = self.capture.temporarily_hidden.take()
+        {
+            guard.restore(ctx);
             ctx.request_repaint();
         }
         let result = ready.and_then(|v| v.map_or(Ok(()), |d| self.receive(ctx, d)));
@@ -525,6 +587,9 @@ impl ImageApp {
         });
     }
     fn restore_viewer(&mut self, ctx: &egui::Context) {
+        if let Some(guard) = &mut self.capture.temporarily_hidden {
+            guard.keep_open();
+        }
         self.capture.tray_minimized = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));

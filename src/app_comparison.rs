@@ -354,6 +354,7 @@ impl ImageApp {
         let nearest = smoke.nearest_pixels;
         let reference = smoke.reference_on_top;
         let read_sticker = smoke.sticker_read_smoke;
+        let select_sticker = smoke.sticker_select_smoke;
         let menu_sticker = smoke.isolated_input && smoke.tool.as_deref() == Some("sticker-menu");
         let show_sticker =
             menu_sticker || smoke.show_sticker || smoke.sticker_image.is_some() || read_sticker;
@@ -363,6 +364,7 @@ impl ImageApp {
         let show_rename = smoke.show_rename;
         if stage == 0 && self.loaded.is_some() && show_sticker {
             self.stickers.configure_smoke(sticker_directory);
+            self.stickers.auto_read = select_sticker;
             self.stickers.configure_zoom_smoke(zoom_smoke);
             self.create_sticker(ctx);
             if menu_sticker {

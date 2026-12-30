@@ -22,6 +22,20 @@ fn sticker_panel(view: Rect, image: Rect) -> Rect {
     Rect::from_min_size(start.min(inner.max - size).max(inner.min), size)
 }
 
+fn text_tools_rect(view: Rect, anchor: Rect, occupied: impl Fn(Rect) -> bool) -> Rect {
+    let preferred = popup_rect(view, anchor, 200., 40.);
+    if preferred.top() >= anchor.bottom() && occupied(preferred) {
+        let above = Rect::from_min_size(
+            Pos2::new(preferred.left(), anchor.top() - preferred.height() - 9.),
+            preferred.size(),
+        );
+        if view.shrink(6.).contains_rect(above) && !occupied(above) {
+            return above;
+        }
+    }
+    preferred
+}
+
 fn surface(ui: &mut Ui, rect: Rect, salt: &str) -> Ui {
     let p = app_theme::palette(ui.ctx());
     let painter = ui.painter();
@@ -251,7 +265,14 @@ impl Reader {
                         && enabled
                         && !response.dragged_by(PointerButton::Primary)
                     {
-                        let popup = popup_rect(view, a, 200., 40.);
+                        let popup = text_tools_rect(view, a, |candidate| {
+                            self.direct
+                                && self
+                                    .flow
+                                    .runs
+                                    .iter()
+                                    .any(|(r, _)| map.project(*r).intersects(candidate))
+                        });
                         self.popup = sticker.then_some(popup);
                         let mut bar = surface(ui, popup, "read-selection");
                         if button(
@@ -342,7 +363,7 @@ impl Reader {
             );
             content.set_clip_rect(panel);
             self.contents(&mut content);
-        } else if self.popup.is_none() && (self.region || self.collapsed) {
+        } else if !self.direct && self.popup.is_none() && (self.region || self.collapsed) {
             self.mini(ui, view, sticker.then_some(area));
         }
         if let Some((message, _)) = &self.notice
@@ -491,6 +512,18 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn floating_copy_avoids_the_next_line_when_there_is_space_above() {
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(680., 480.));
+        let title = Rect::from_min_size(Pos2::new(220., 90.), Vec2::new(45., 19.));
+        let next = title.translate(Vec2::new(0., 36.));
+        let popup = text_tools_rect(view, title, |r| r.intersects(next));
+        assert!(view.contains_rect(popup) && popup.bottom() < title.top());
+        let at_top = title.translate(Vec2::new(0., -82.));
+        let popup = text_tools_rect(view, at_top, |_| true);
+        assert!(view.contains_rect(popup) && popup.top() > at_top.bottom());
+    }
+
     #[test]
     fn reverse_drag_on_zoomed_image_respects_the_image_origin() {
         let map = Map {

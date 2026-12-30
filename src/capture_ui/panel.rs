@@ -86,9 +86,13 @@ impl Capture {
     }
     fn preferences(&mut self, ui: &mut Ui) {
         let o = &mut self.draft;
-        ui.checkbox(&mut o.shortcuts, "启用全局快捷键");
-        dialog_ui::note(ui, "仅在应用运行时有效。点击按键框后按下新的组合键。");
+        ui.checkbox(&mut o.shortcuts, "允许在其他应用中按快捷键截图");
+        dialog_ui::note(ui, "看图程序运行时生效。点击按键框，再按下新的组合键。");
         ui.add_enabled_ui(o.shortcuts, |ui| {
+            let mut extra = !o.capture_only;
+            if ui.checkbox(&mut extra, "同时启用贴图快捷键").changed() {
+                o.capture_only = !extra;
+            }
             egui::Grid::new("bindings")
                 .num_columns(2)
                 .spacing([24., 6.])
@@ -102,6 +106,9 @@ impl Capture {
                     .into_iter()
                     .enumerate()
                     {
+                        if i != 0 && o.capture_only {
+                            break;
+                        }
                         ui.label(label);
                         let id = ui.id().with(("record-key", i));
                         let active = ui
@@ -170,7 +177,7 @@ impl Capture {
         ui.checkbox(&mut o.snap, "自动选择鼠标下的窗口");
         ui.checkbox(&mut o.hide_viewer, "截图时临时隐藏看图窗口")
             .on_hover_text("结束或取消后自动恢复。如需截取当前图片，可取消勾选。");
-        ui.checkbox(&mut o.pick_text, "贴图后自动识别文字并允许拖选")
+        ui.checkbox(&mut o.pick_text, "贴图后在本机识别文字，直接拖选复制")
             .on_hover_text("仅在本机识别，Alt 拖动贴图");
         ui.horizontal(|ui| {
             ui.label("延时截图");
@@ -425,22 +432,7 @@ impl ImageApp {
                                         }
                                     });
                                     ui.add_space(3.);
-                                    let hint = if c.options.shortcuts && c.listener.is_some() {
-                                        format!(
-                                            "全局截图    {}    ·    恢复贴图    {}",
-                                            c.options.keys[0].label(),
-                                            c.options.keys[3].label()
-                                        )
-                                    } else {
-                                        format!(
-                                            "{}。跨应用使用可在偏好中启用全局快捷键。",
-                                            bindings.named(
-                                                settings::bindings::Action::Capture,
-                                                "当前窗口截图"
-                                            )
-                                        )
-                                    };
-                                    dialog_ui::note(ui, hint);
+                                    dialog_ui::note(ui, c.shortcut_hint(bindings));
                                     ui.add_space(5.);
                                     ui.separator();
                                     ui.label(
@@ -506,7 +498,7 @@ impl ImageApp {
                             if let Err(e) = c.apply_settings(ctx, bindings) {
                                 c.warning = e.to_string();
                             }
-                            self.stickers.auto_read = c.options.pick_text;
+                            self.stickers.set_auto_read(c.options.pick_text);
                         }
                         if action(ui, Tone::Secondary, "取消", true).clicked() {
                             c.show_page(Page::Start);

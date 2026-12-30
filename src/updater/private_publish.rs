@@ -299,6 +299,27 @@ mod tests {
     }
 
     #[test]
+    fn completed_download_publishes_without_releasing_the_task_parent() {
+        let directory = test_support::tempdir().unwrap();
+        let parent = directory.path().join("downloads");
+        fs::create_dir(&parent).unwrap();
+        let pin = parent_pin(&parent);
+        for leaf in ["installer.exe", "model.zip"] {
+            let part = parent.join(format!("{leaf}.part"));
+            let target = parent.join(leaf);
+            fs::write(&part, b"checked bytes").unwrap();
+            storage::publish_download(&part, &target).unwrap();
+            assert!(!part.exists());
+            assert_eq!(std::fs::read(&target).unwrap(), b"checked bytes");
+            fs::write(&part, b"unrelated").unwrap();
+            assert!(storage::publish_download(&part, &target).is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"checked bytes");
+            assert_eq!(std::fs::read(&part).unwrap(), b"unrelated");
+        }
+        drop(pin);
+    }
+
+    #[test]
     fn nonreplacement_collision_preserves_both_files() {
         let directory = test_support::tempdir().unwrap();
         let pin = parent_pin(directory.path());

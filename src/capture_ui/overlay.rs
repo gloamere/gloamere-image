@@ -360,7 +360,7 @@ impl Overlay {
                     self.snap = !self.snap;
                     self.pick.set(None);
                 }
-                if ctx.input(|i| i.key_pressed(egui::Key::A) && i.modifiers.command) {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
                     self.pick.set(Some(Zone::new(0, 0, size[0], size[1])));
                 }
                 if ctx.input(|i| i.key_pressed(egui::Key::M)) {
@@ -369,29 +369,9 @@ impl Overlay {
                 }
                 self.pick.key(ctx, size);
             }
-            cmd = ctx.input(|i| {
-                use egui::Key;
-                if i.modifiers.command && i.key_pressed(Key::T) {
-                    Some(Command::Pin)
-                } else if i.modifiers.command && i.key_pressed(Key::S) {
-                    Some(Command::Save)
-                } else if i.key_pressed(Key::Enter)
-                    || (i.modifiers.command && i.key_pressed(Key::C))
-                {
-                    Some(Command::Copy)
-                } else if i.key_pressed(Key::C) && i.modifiers.shift_only() {
-                    Some(Command::Read)
-                } else if i.key_pressed(Key::C) && i.modifiers.is_none() {
-                    Some(Command::Color)
-                } else if i.key_pressed(Key::L) && i.modifiers.is_none() {
-                    Some(Command::Long)
-                } else {
-                    None
-                }
-            });
-            if copied(ctx) {
-                cmd = Some(Command::Copy);
-            }
+            // A quick chord can be pressed and released in one frame. Match
+            // the modifiers recorded on the key event, not the end-of-frame state.
+            cmd = ctx.input(|i| i.events.iter().find_map(shortcut));
             if cmd == Some(Command::Color) && !outside {
                 cmd = None;
             }
@@ -913,6 +893,33 @@ impl ImageApp {
         }
     }
 }
+fn shortcut(event: &egui::Event) -> Option<Command> {
+    use egui::{Event, Key};
+    if matches!(event, Event::Copy) {
+        return Some(Command::Copy);
+    }
+    let Event::Key {
+        key,
+        pressed: true,
+        repeat: false,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    match key {
+        Key::T if modifiers.command_only() => Some(Command::Pin),
+        Key::S if modifiers.command_only() => Some(Command::Save),
+        Key::Enter => Some(Command::Copy),
+        Key::C if modifiers.command_only() => Some(Command::Copy),
+        Key::C if modifiers.shift_only() => Some(Command::Read),
+        Key::C if modifiers.is_none() => Some(Command::Color),
+        Key::L if modifiers.is_none() => Some(Command::Long),
+        _ => None,
+    }
+}
+
 fn copied(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
 }

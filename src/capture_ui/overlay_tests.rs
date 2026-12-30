@@ -128,6 +128,25 @@ fn hover_ocr_freezes_source_without_a_click() {
 }
 
 #[test]
+fn quick_pin_uses_modifiers_at_keydown_even_when_released_in_the_same_frame() {
+    let (ctx, mut overlay) = scene();
+    let z = Zone::new(224, 152, 776, 378);
+    overlay.pick.set(Some(z));
+    let mut events = press(Key::T, Modifiers::CTRL);
+    events.push(Event::ModifiersChanged(Modifiers::NONE));
+    tick(&ctx, &mut overlay, events);
+    assert!(
+        overlay.task.is_some(),
+        "Ctrl+T should still pin the selected area"
+    );
+    let Done::Pin(pixels, Some(at)) = poll(&ctx, &overlay) else {
+        panic!("expected a pin at the selection");
+    };
+    assert_eq!(pixels.dimensions(), (z.w, z.h));
+    assert_eq!((at.x, at.y), (-1312, 22));
+}
+
+#[test]
 fn drag_nudge_annotate_and_pin_preserve_screen_position_and_original() {
     let (ctx, mut overlay) = scene();
     drag(

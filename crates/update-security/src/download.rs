@@ -533,6 +533,14 @@ struct ResumeState {
     sha256: [u8; 32],
     etag: String,
 }
+/// The host's atomic same-directory rename for a verified file. This must
+/// never replace an existing destination, release parent locks or defer work.
+pub type PublishFile = fn(&Path, &Path) -> std::io::Result<()>;
+
+pub(crate) fn rename_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::rename(source, destination)
+}
+
 #[derive(Debug, Clone)]
 pub struct Downloader {
     policy: HttpsPolicy,
@@ -550,13 +558,26 @@ impl Downloader {
         destination: &Path,
         cancel: &CancellationToken,
     ) -> Result<VerifiedDownload, DownloadError> {
+        self.download_with_publisher(url, expected, destination, cancel, rename_file)
+            .await
+    }
+
+    pub(crate) async fn download_with_publisher(
+        &self,
+        url: &str,
+        expected: &ExpectedTarget,
+        destination: &Path,
+        cancel: &CancellationToken,
+        publish: PublishFile,
+    ) -> Result<VerifiedDownload, DownloadError> {
         let url = self.policy.parse_url(url)?;
         if expected.length > self.policy.limits.max_target_bytes {
             return Err(DownloadError::TooLarge);
         }
         let deadline = Instant::now() + self.policy.limits.total_timeout;
         guarded(async {}, cancel, deadline).await?;
-        let paths = DownloadPaths::new(destination)?;
+        let mut paths = DownloadPaths::new(destination)?;
+        paths.publish = publish;
         paths.validate_directory()?;
         let _lock = DownloadLock::acquire(&paths.lock)?;
         if regular_file_size(destination)?.is_some() {
@@ -594,34 +615,18 @@ impl Downloader {
             paths.clear_partial()?;
             return Err(DownloadError::TooLarge);
         }
-        let mut hash = Sha256::new();
-        let mut prefix = Vec::new();
-        if offset > 0 {
-            let mut previous =
-                guarded(tokio::fs::File::open(&paths.part), cancel, deadline).await??;
-            let mut count = 0u64;
-            let mut buffer = vec![0; 64 * 1024];
-            loop {
-                let size = guarded(previous.read(&mut buffer), cancel, deadline).await??;
-                if size == 0 {
-                    break;
-                }
-                count = count
-                    .checked_add(size as u64)
-                    .ok_or(DownloadError::TooLarge)?;
-                if count > offset {
-                    return Err(DownloadError::TooLarge);
-                }
-                inspect_prefix(&mut prefix, &buffer[..size])?;
-                hash.update(&buffer[..size]);
-            }
-            if count != offset {
-                return Err(DownloadError::Length {
-                    expected: offset,
-                    actual: count,
-                });
-            }
-        }
+        let (mut hash, mut prefix) = if offset > 0 {
+            hash_partial(
+                &paths.part,
+                offset,
+                offset == expected.length,
+                cancel,
+                deadline,
+            )
+            .await?
+        } else {
+            (Sha256::new(), Vec::new())
+        };
         let mut resumed_from = offset;
         if offset == expected.length && resume.is_some() {
             return finish(paths, expected, hash, resumed_from, cancel, deadline).await;
@@ -752,6 +757,7 @@ fn validate_range(headers: &HeaderMap, offset: u64, total: u64) -> Result<(), Do
 }
 
 struct DownloadPaths {
+    publish: PublishFile,
     destination: PathBuf,
     part: PathBuf,
     state: PathBuf,
@@ -805,6 +811,7 @@ impl DownloadPaths {
             PathBuf::from(name)
         };
         let paths = Self {
+            publish: rename_file,
             destination: destination.into(),
             part: sibling(".part"),
             state: sibling(".part.json"),
@@ -938,6 +945,75 @@ async fn read_resume(
     }
     Ok(Some(state))
 }
+async fn hash_partial(
+    path: &Path,
+    length: u64,
+    sync: bool,
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> Result<(Sha256, Vec<u8>), DownloadError> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true).write(sync);
+    let mut file = guarded(options.open(path), cancel, deadline).await??;
+    let mut hash = Sha256::new();
+    let mut prefix = Vec::new();
+    let mut count = 0u64;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let size = guarded(file.read(&mut buffer), cancel, deadline).await??;
+        if size == 0 {
+            break;
+        }
+        count = count
+            .checked_add(size as u64)
+            .ok_or(DownloadError::TooLarge)?;
+        if count > length {
+            return Err(DownloadError::TooLarge);
+        }
+        inspect_prefix(&mut prefix, &buffer[..size])?;
+        hash.update(&buffer[..size]);
+    }
+    if count != length {
+        return Err(DownloadError::Length {
+            expected: length,
+            actual: count,
+        });
+    }
+    // An interrupted, already complete part needs a sync before promotion.
+    if sync {
+        file.sync_all().await?;
+    }
+    Ok((hash, prefix))
+}
+
+async fn promote(
+    paths: &DownloadPaths,
+    expected: &ExpectedTarget,
+    retry: bool,
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> Result<(), DownloadError> {
+    guarded(async {}, cancel, deadline).await?;
+    paths.validate_directory()?;
+    if regular_file_size(&paths.part)? != Some(expected.length) {
+        return Err(DownloadError::UnsafePath);
+    }
+    if retry {
+        let (hash, _) = hash_partial(&paths.part, expected.length, false, cancel, deadline).await?;
+        if <[u8; 32]>::from(hash.finalize()) != expected.sha256 {
+            return Err(DownloadError::Hash);
+        }
+    }
+    guarded(async {}, cancel, deadline).await?;
+    paths.validate_directory()?;
+    if regular_file_size(&paths.destination)?.is_some() {
+        return Err(DownloadError::DestinationExists);
+    }
+    // Never detach a rename: cancellation must not race a background promotion.
+    (paths.publish)(&paths.part, &paths.destination)?;
+    Ok(())
+}
+
 async fn finish(
     paths: &DownloadPaths,
     expected: &ExpectedTarget,
@@ -950,29 +1026,31 @@ async fn finish(
     if actual != expected.sha256 {
         return Err(DownloadError::Hash);
     }
-    guarded(async {}, cancel, deadline).await?;
-    paths.validate_directory()?;
-    if regular_file_size(&paths.part)? != Some(expected.length) {
-        return Err(DownloadError::UnsafePath);
+    // Fresh writes are already synced. Reopening the completed EXE for
+    // writing here races Windows readers which allow only read sharing.
+    let mut backoff = [40, 80, 160, 320, 640, 1000, 1000, 1000, 1000].into_iter();
+    let mut retry = false;
+    loop {
+        let result = promote(paths, expected, retry, cancel, deadline).await;
+        match result {
+            Err(DownloadError::Io(e)) if cfg!(windows) && e.raw_os_error() == Some(32) => {
+                let Some(ms) = backoff.next() else {
+                    return Err(DownloadError::Io(e));
+                };
+                guarded(
+                    tokio::time::sleep(Duration::from_millis(ms)),
+                    cancel,
+                    deadline,
+                )
+                .await?;
+                retry = true;
+            }
+            other => {
+                other?;
+                break;
+            }
+        }
     }
-    if regular_file_size(&paths.destination)?.is_some() {
-        return Err(DownloadError::DestinationExists);
-    }
-    // Sync even when finalizing a previously complete, interrupted partial.
-    let file = guarded(
-        tokio::fs::OpenOptions::new().write(true).open(&paths.part),
-        cancel,
-        deadline,
-    )
-    .await??;
-    file.sync_all().await?;
-    guarded(async {}, cancel, deadline).await?;
-    drop(file);
-    // Cancellation must not detach a rename and report failure after promotion.
-    // This bounded local metadata operation is synchronous under the lock.
-    guarded(async {}, cancel, deadline).await?;
-    paths.validate_directory()?;
-    std::fs::rename(&paths.part, &paths.destination)?;
     remove_if_present(&paths.state)?;
     Ok(VerifiedDownload {
         path: paths.destination.clone(),
@@ -1233,6 +1311,154 @@ mod tests {
         assert!(path.exists());
         assert!(DownloadLock::acquire(&path).is_ok());
     }
+    #[cfg(windows)]
+    fn held_download() -> (tempfile::TempDir, DownloadPaths, std::fs::File) {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = private_tempdir();
+        let paths = DownloadPaths::new(&dir.path().join("setup.exe")).unwrap();
+        std::fs::write(&paths.part, b"signed bytes").unwrap();
+        // Simulate a brief post-write scan with no delete sharing.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&paths.part)
+            .unwrap();
+        (dir, paths, reader)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn sharing_violation_on_promotion_retries_without_downloading_again() {
+        let (_dir, paths, reader) = held_download();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(reader);
+        });
+        let result = finish(
+            &paths,
+            &expected(b"signed bytes"),
+            Sha256::new_with_prefix(b"signed bytes"),
+            0,
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(4),
+        )
+        .await
+        .unwrap();
+        release.await.unwrap();
+        assert_eq!(std::fs::read(result.path).unwrap(), b"signed bytes");
+        assert!(!paths.part.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn sharing_violation_on_promotion_honors_cancellation() {
+        let (_dir, paths, _reader) = held_download();
+        let cancel = CancellationToken::new();
+        let signal = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            signal.cancel();
+        });
+        let result = finish(
+            &paths,
+            &expected(b"signed bytes"),
+            Sha256::new_with_prefix(b"signed bytes"),
+            0,
+            &cancel,
+            Instant::now() + Duration::from_secs(4),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(DownloadError::Cancelled)),
+            "{result:?}"
+        );
+        assert!(!paths.destination.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn sharing_violation_on_promotion_checks_file_integrity_and_destination_again() {
+        for change_source in [true, false] {
+            let (_dir, paths, reader) = held_download();
+            let path = if change_source {
+                paths.part.clone()
+            } else {
+                paths.destination.clone()
+            };
+            let change = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                std::fs::write(path, b"edited bytes").unwrap();
+                drop(reader);
+            });
+            let result = finish(
+                &paths,
+                &expected(b"signed bytes"),
+                Sha256::new_with_prefix(b"signed bytes"),
+                0,
+                &CancellationToken::new(),
+                Instant::now() + Duration::from_secs(4),
+            )
+            .await;
+            change.await.unwrap();
+            if change_source {
+                assert!(matches!(result, Err(DownloadError::Hash)), "{result:?}");
+                assert!(!paths.destination.exists());
+            } else {
+                assert!(
+                    matches!(result, Err(DownloadError::DestinationExists)),
+                    "{result:?}"
+                );
+                assert_eq!(std::fs::read(paths.destination).unwrap(), b"edited bytes");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn sharing_violation_on_promotion_honors_original_download_deadline() {
+        let (_dir, paths, _reader) = held_download();
+        let result = finish(
+            &paths,
+            &expected(b"signed bytes"),
+            Sha256::new_with_prefix(b"signed bytes"),
+            0,
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_millis(80),
+        )
+        .await;
+        assert!(matches!(result, Err(DownloadError::Timeout)), "{result:?}");
+        assert!(!paths.destination.exists());
+    }
+
+    #[tokio::test]
+    async fn host_rename_runs_only_after_integrity_checks_and_cannot_fail_open() {
+        let temp = private_tempdir();
+        let path = temp.path().join("app.exe");
+        let (downloader, _) = downloader(vec![
+            response(200, &[], &[b"bad"]),
+            response(200, &[], &[b"yes"]),
+        ]);
+        let publish: PublishFile = |source, dest| {
+            assert_eq!(source, dest.with_extension("exe.part"));
+            assert_eq!(std::fs::read(source).unwrap(), b"yes");
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        };
+        let target = expected(b"yes");
+        let cancel = CancellationToken::new();
+        let bad = downloader
+            .download_with_publisher(TARGET, &target, &path, &cancel, publish)
+            .await;
+        assert!(matches!(bad, Err(DownloadError::Hash)), "{bad:?}");
+        let good = downloader
+            .download_with_publisher(TARGET, &target, &path, &cancel, publish)
+            .await;
+        assert!(
+            matches!(good, Err(DownloadError::Io(ref e)) if e.kind()==std::io::ErrorKind::PermissionDenied),
+            "{good:?}"
+        );
+        assert!(!path.exists());
+    }
+
     #[tokio::test]
     async fn complete_download_checks_hash_and_length() {
         let temp = private_tempdir();

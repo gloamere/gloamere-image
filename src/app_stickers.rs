@@ -58,6 +58,7 @@ impl Default for View {
 }
 
 struct SmokeCapture {
+    selection_step: Option<u8>,
     directory: PathBuf,
     started: Instant,
     requested: bool,
@@ -101,6 +102,7 @@ struct MotionCapture {
 
 #[derive(Default)]
 struct Controls {
+    auto_read: bool,
     screen_preview: screen_ui::Screen,
     actions: actions::Actions,
     view: View,
@@ -251,10 +253,6 @@ impl Stickers {
         } else {
             background.colors()
         };
-        let mut reader = recognition_ui::Reader::default();
-        if self.auto_read {
-            reader.start(pixels.clone(), recognition_ui::Action::Text, true, false);
-        }
         self.stickers.push(Sticker {
             serial,
             id,
@@ -270,9 +268,10 @@ impl Stickers {
                 _window_reservation: Mutex::new(reservation),
             }),
             controls: Arc::new(Mutex::new(Controls {
-                reader,
+                auto_read: self.auto_read,
                 zoom_smoke: self.zoom_smoke.is_some(),
                 smoke: self.smoke_directory.as_ref().map(|directory| SmokeCapture {
+                    selection_step: self.auto_read.then_some(0),
                     directory: directory.clone(),
                     started: Instant::now(),
                     requested: false,
@@ -438,6 +437,7 @@ impl Stickers {
         self.smoke_error = None;
         for sticker in &self.stickers {
             lock(&sticker.controls).smoke = Some(SmokeCapture {
+                selection_step: None,
                 directory: directory.clone(),
                 started: Instant::now(),
                 requested: false,
@@ -446,6 +446,75 @@ impl Stickers {
                 motion: Default::default(),
             });
             self.ctx.request_repaint_of(sticker.id);
+        }
+    }
+
+    pub(super) fn set_auto_read(&mut self, enabled: bool) {
+        if self.auto_read == enabled {
+            return;
+        }
+        self.auto_read = enabled;
+        for sticker in &self.stickers {
+            let mut controls = lock(&sticker.controls);
+            controls.auto_read = enabled;
+            if !enabled && controls.reader.is_direct() {
+                controls.reader.close();
+            }
+            self.ctx.request_repaint_of(sticker.id);
+        }
+    }
+
+    // Replay a reverse drag across the fixture title and click its floating
+    // copy button. Isolated runs discard all OS input, including clipboard keys.
+    pub(super) fn selection_smoke_input(&self, input: &mut egui::RawInput) {
+        use gloamere_ui_probe::Command;
+        let Some(pin) = self.stickers.iter().find(|pin| pin.id == input.viewport_id) else {
+            return;
+        };
+        let mut controls = lock(&pin.controls);
+        let Some(rect) = controls.image_rect else {
+            return;
+        };
+        if !controls.reader.is_direct() || controls.reader.busy() {
+            return;
+        }
+        let popup = controls.reader.popup;
+        let Some(smoke) = controls.smoke.as_mut() else {
+            return;
+        };
+        let Some(step) = smoke.selection_step else {
+            return;
+        };
+        let at = |x: f32| rect.min + rect.size() * Vec2::new(x / 1440., 149. / 920.);
+        let start = at(377.);
+        let end = at(341.);
+        let command = match step {
+            0 => Command::MoveTo(start.x, start.y),
+            1 => Command::Pointer {
+                x: start.x,
+                y: start.y,
+                pressed: true,
+            },
+            2 => Command::MoveTo(end.x, end.y),
+            3 => Command::Pointer {
+                x: end.x,
+                y: end.y,
+                pressed: false,
+            },
+            _ => {
+                let Some(popup) = popup else { return };
+                let button = popup.left_center() + Vec2::new(56., 0.);
+                if step == 4 {
+                    Command::MoveTo(button.x, button.y)
+                } else {
+                    Command::ClickAt(button.x, button.y)
+                }
+            }
+        };
+        if let Ok(events) = gloamere_ui_probe::input::events(&command, None) {
+            input.events.extend(events);
+            smoke.selection_step = (step < 5).then_some(step + 1);
+            self.ctx.request_repaint_of(pin.id);
         }
     }
 
@@ -824,7 +893,8 @@ fn draw_sticker(
     if locked && native_close {
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
     }
-    if !locked && (native_close || (escape && !reader.active() && !egui::Popup::is_any_open(&ctx)))
+    if !locked
+        && (native_close || (escape && !reader.owns_copy() && !egui::Popup::is_any_open(&ctx)))
     {
         close_sticker(&ctx, id, closed, controls);
         return;
@@ -832,7 +902,7 @@ fn draw_sticker(
     if escape {
         if egui::Popup::is_any_open(&ctx) {
             egui::Popup::close_all(&ctx);
-        } else {
+        } else if reader.owns_copy() {
             reader.escape();
         }
     }
@@ -910,12 +980,7 @@ fn draw_sticker(
             reader.start(snapshot.pixels.clone(), action, true, isolated);
         }
         reader.key(&ctx);
-        if reader.active()
-            && ctx.input(|i| {
-                i.modifiers.command && i.key_pressed(egui::Key::C)
-                    || i.events.iter().any(|e| matches!(e, egui::Event::Copy))
-            })
-        {
+        if reader.owns_copy() && actions::copy_requested(&ctx) {
             reader.copy();
         }
     }
@@ -948,13 +1013,13 @@ fn draw_sticker(
         reader.open_find();
     }
     let mut command = if keys && !isolated {
-        actions::shortcut(&ctx, reader.active())
+        actions::shortcut(&ctx, reader.owns_copy())
     } else {
         None
     };
     let double = !view.locked
-        && !reader.active()
-        && response.double_clicked_by(egui::PointerButton::Primary);
+        && response.double_clicked_by(egui::PointerButton::Primary)
+        && !reader.wants_pointer(response.rect, pointer);
     fold |= double && ctx.input(|i| i.modifiers.shift_only());
     let mut close = double && ctx.input(|i| i.modifiers.is_none());
     let mut restore = false;
@@ -974,7 +1039,7 @@ fn draw_sticker(
             ui,
             snapshot.dimensions,
             &mut view,
-            reader.active(),
+            reader.active() && !reader.is_direct(),
             resize_error.as_deref(),
         ) {
             match pick {
@@ -1011,13 +1076,21 @@ fn draw_sticker(
         && !view.passthrough
         && !menu_was_open
         && !menu_open
-        && (!reader.active() || ui.input(|i| i.modifiers.alt))
-        && response.drag_started_by(egui::PointerButton::Primary);
+        && response.drag_started_by(egui::PointerButton::Primary)
+        && ui.input(|i| {
+            i.modifiers.alt || !reader.wants_pointer(response.rect, i.pointer.press_origin())
+        });
     if move_window || menu_open && !restore {
         zoom.lose_focus(now);
     }
     if was_passthrough != view.passthrough {
-        reader.close();
+        if reader.is_direct() {
+            if reader.owns_copy() {
+                reader.escape();
+            }
+        } else {
+            reader.close();
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(view.passthrough));
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
@@ -1125,12 +1198,16 @@ fn draw_sticker(
             &response,
             image_rect,
             visible,
-            !menu_was_open && !menu_open,
+            !menu_was_open && !menu_open && !view.passthrough,
             true,
         );
     }
     {
         let mut state = lock(controls);
+        if state.auto_read && !reader.active() && !view.hidden && !view.passthrough && !close {
+            reader.start_direct(snapshot.pixels.clone(), isolated);
+            ctx.request_repaint();
+        }
         if view.passthrough && !was_passthrough {
             state.actions.show(&ctx, "已穿透 · 在主窗口恢复贴图");
         } else if view.locked != initial.locked {
@@ -1310,6 +1387,10 @@ fn draw_sticker(
                 .elapsed()
                 >= std::time::Duration::from_millis(250);
         let ready = region_ready
+            && controls
+                .smoke
+                .as_ref()
+                .is_none_or(|s| s.selection_step.is_none())
             && !controls.reader.busy()
             && !controls.region.needs_repaint()
             && controls.draws >= 2
@@ -1979,6 +2060,110 @@ mod tests {
                     .contains(&egui::ViewportCommand::StartDrag)
             );
         }
+    }
+
+    #[test]
+    fn direct_sticker_drag_selects_text_and_blank_space_still_moves() {
+        let (ctx, mut stickers, tile, _) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        stickers.configure_smoke(dir.path().to_path_buf());
+        push(&mut stickers, &tile);
+        let id = stickers.stickers[0].id;
+        let output = root_pass(&ctx, &mut stickers, 1);
+        let item = &stickers.stickers[0];
+        let controls = &item.controls;
+        lock(controls).reader =
+            recognition_ui::Reader::inline_fixture(item.snapshot.pixels.clone());
+        child_pass(&ctx, &output, id, vec![], false);
+        let send = |cmd| {
+            let events =
+                gloamere_ui_probe::input::events(&gloamere_ui_probe::parse(cmd).unwrap(), None)
+                    .unwrap();
+            let out = child_pass(&ctx, &output, id, events, false);
+            out.viewport_output[&id]
+                .commands
+                .contains(&egui::ViewportCommand::StartDrag)
+        };
+        assert!(lock(controls).reader.popup.is_none());
+        assert!(!lock(controls).reader.owns_copy());
+        for cmd in ["press 200 79", "move 85 79", "release 85 79"] {
+            assert!(!send(cmd));
+        }
+        {
+            let mut state = lock(controls);
+            assert_eq!(
+                state.reader.diagnostics()["selection"],
+                serde_json::json!({"start":0, "end":2})
+            );
+            assert!(state.reader.owns_copy());
+            assert!(state.reader.popup.is_some());
+            state.reader.copy();
+            assert_eq!(state.reader.copied_for_test.as_deref(), Some("中A"));
+        }
+        let esc = || {
+            gloamere_ui_probe::input::events(
+                &gloamere_ui_probe::Command::Key("escape".into()),
+                None,
+            )
+            .unwrap()
+        };
+        child_pass(&ctx, &output, id, esc(), false);
+        assert!(lock(controls).reader.active());
+        assert!(!lock(controls).reader.owns_copy());
+        assert!(!item.closed.load(Ordering::Acquire));
+        for cmd in ["press 218 76", "move 254 76", "release 254 76"] {
+            assert!(!send(cmd));
+        }
+        assert!(lock(controls).reader.owns_copy());
+        child_pass(&ctx, &output, id, vec![egui::Event::Copy], false);
+        assert_eq!(lock(controls).reader.copied_for_test.as_deref(), Some("A"));
+        let all = gloamere_ui_probe::input::events(
+            &gloamere_ui_probe::Command::Key("ctrl+a".into()),
+            None,
+        )
+        .unwrap();
+        child_pass(&ctx, &output, id, all, false);
+        child_pass(&ctx, &output, id, vec![egui::Event::Copy], false);
+        assert_eq!(
+            lock(controls).reader.copied_for_test.as_deref(),
+            Some("中A")
+        );
+        child_pass(&ctx, &output, id, esc(), false);
+        send("press 90 220");
+        assert!(send("move 210 220"));
+        send("release 210 220");
+        child_pass(&ctx, &output, id, esc(), false);
+        assert!(item.closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn manual_reader_returns_to_direct_selection_when_enabled() {
+        let (ctx, mut stickers, tile, _) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        stickers.configure_smoke(dir.path().to_path_buf());
+        push(&mut stickers, &tile);
+        let id = stickers.stickers[0].id;
+        let controls = stickers.stickers[0].controls.clone();
+        lock(&controls).reader =
+            recognition_ui::Reader::inline_fixture(stickers.stickers[0].snapshot.pixels.clone());
+        stickers.set_auto_read(true);
+        let output = root_pass(&ctx, &mut stickers, 1);
+        let send = |key: &str| {
+            let events = gloamere_ui_probe::input::events(
+                &gloamere_ui_probe::Command::Key(key.into()),
+                None,
+            )
+            .unwrap();
+            child_pass(&ctx, &output, id, events, false);
+        };
+        send("shift+c");
+        assert!(!lock(&controls).reader.is_direct());
+        assert!(lock(&controls).reader.owns_copy());
+        send("escape");
+        assert!(lock(&controls).reader.is_direct());
+        stickers.set_auto_read(false);
+        assert!(!lock(&controls).reader.active());
+        assert!(!stickers.stickers[0].closed.load(Ordering::Acquire));
     }
 
     #[test]

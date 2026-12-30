@@ -97,9 +97,7 @@ pub fn open_trust(root: &Path, config: &ProductionConfig) -> Result<LockedState>
     if failed.len() > 1024 {
         return Err(UpdateError::Security("失败发行隔离记录过大".into()));
     }
-    for id in failed {
-        state.quarantine_app_release(id).map_err(security)?;
-    }
+    state.apply_app_failure_history(&failed).map_err(security)?;
     Ok(state)
 }
 pub fn compatibility(root: &Path) -> Result<Compatibility> {
@@ -218,8 +216,14 @@ impl Job {
                     resumed_from: length,
                 }
             } else {
-                safeupdate_core::blocking_download(&config, &target, &path, &cancel)
-                    .map_err(security)?
+                safeupdate_core::blocking_download_with_publisher(
+                    &config,
+                    &target,
+                    &path,
+                    &cancel,
+                    storage::publish_download,
+                )
+                .map_err(security)?
             };
             if cancel.is_cancelled() {
                 return Err(UpdateError::Deferred("下载已取消".into()));
@@ -381,14 +385,26 @@ pub struct ExitTicket {
     pub release_id: u64,
     pub normal: bool,
 }
+fn exit_preferences(root: &Path) -> Result<super::client::Preferences> {
+    let parent = root
+        .parent()
+        .ok_or_else(|| UpdateError::Security("更新目录无效".into()))?;
+    // A first manual download does not write settings. Missing preferences must
+    // impose the same opt-out defaults in the UI and in both helper checks.
+    match super::client::Preferences::load(&parent.join("update-settings.json")) {
+        Err(UpdateError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(Default::default())
+        }
+        other => other,
+    }
+}
 pub fn record_normal_exit(root: &Path, nonce: &str, process: u32) -> Result<()> {
     if nonce.is_empty() || nonce.len() > 128 {
         return Err(UpdateError::Security("退出握手无效".into()));
     }
     let pending: PendingUpdate = storage::read_json(&root.join("pending.json"))?;
     pending.validate()?;
-    let preferences =
-        super::client::Preferences::load(&root.parent().unwrap().join("update-settings.json"))?;
+    let preferences = exit_preferences(root)?;
     match pending.authorization {
         Authorization::AutomaticApp if !preferences.automatic_app_updates => {
             return Err(UpdateError::Deferred("自动更新已关闭".into()));
@@ -521,8 +537,7 @@ pub fn run_helper(args: Vec<std::ffi::OsString>) -> Result<i32> {
     if std::fs::read_to_string(installation.join("LIGHT-IMAGE-INSTALL.txt"))? != super::PRODUCT_ID {
         return Err(UpdateError::Security("安装目录归属不匹配".into()));
     }
-    let preferences =
-        super::client::Preferences::load(&root.parent().unwrap().join("update-settings.json"))?;
+    let preferences = exit_preferences(&root)?;
     let resources = super::platform::download_resources(&root, false)?;
     if resources.on_battery_low || resources.energy_saver {
         return Err(UpdateError::Deferred(
@@ -555,8 +570,7 @@ pub fn run_helper(args: Vec<std::ffi::OsString>) -> Result<i32> {
         &target,
         &mut trust,
     )?;
-    let preferences =
-        super::client::Preferences::load(&root.parent().unwrap().join("update-settings.json"))?;
+    let preferences = exit_preferences(&root)?;
     if pending.authorization == Authorization::AutomaticInstalledModel
         || (pending.authorization == Authorization::AutomaticApp
             && !preferences.automatic_app_updates)
@@ -595,6 +609,16 @@ pub fn reconcile_native_outcome(root: &Path, installation: &Path) -> Result<()> 
     let Some(outcome) = super::installer_native::last_outcome(installation)? else {
         return Ok(());
     };
+    record_native_outcome(root, installation, outcome)
+}
+
+// The commit path has the verified journal and holds maintenance.lock. It must
+// not try to take that lock a second time through last_outcome().
+pub(super) fn record_native_outcome(
+    root: &Path,
+    installation: &Path,
+    outcome: super::installer_native::NativeOutcome,
+) -> Result<()> {
     let grant: ExecutionGrant = match storage::read_json(&root.join("execution-grant.json")) {
         Ok(v) => v,
         Err(UpdateError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -745,6 +769,32 @@ mod retention_tests {
         storage::atomic_json(&path.with_extension("exe.task.json"), &pending).unwrap();
         (directory, pending)
     }
+    #[test]
+    fn first_manual_update_needs_no_saved_preferences_but_honors_refusals() {
+        let (d, mut pending) = fixture();
+        let root = d.path().join("updater-state");
+        ensure_private_directory(&root).unwrap();
+        let path = root.join("pending.json");
+        let preferences = d.path().join("update-settings.json");
+        storage::atomic_json(&path, &pending).unwrap();
+        record_normal_exit(&root, "manual", 42).unwrap();
+        let ticket: ExitTicket = storage::read_json(&root.join("exit-ticket.json")).unwrap();
+        assert_eq!(ticket.release_id, pending.release_id);
+        assert!(!preferences.exists());
+        pending.authorization = Authorization::AutomaticApp;
+        storage::atomic_json(&path, &pending).unwrap();
+        assert!(matches!(
+            record_normal_exit(&root, "automatic", 42),
+            Err(UpdateError::Deferred(_))
+        ));
+        pending.authorization = Authorization::ExplicitApp;
+        storage::atomic_json(&path, &pending).unwrap();
+        fs::write(&preferences, b"{").unwrap();
+        assert!(record_normal_exit(&root, "malformed", 42).is_err());
+        let ticket: ExitTicket = storage::read_json(&root.join("exit-ticket.json")).unwrap();
+        assert_eq!(ticket.nonce, "manual");
+    }
+
     #[test]
     fn healthy_package_cleanup_is_exact_idempotent_and_keeps_new_pending() {
         let (d, old) = fixture();

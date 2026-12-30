@@ -3,7 +3,7 @@ name = "light-image-tool"
 # Keep the library/package identity for source compatibility; ship only the branded binary.
 autobins = false
 description = "gloamere-image: bounded local image and animation viewer with safe static-copy editing"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"

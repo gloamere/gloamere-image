@@ -16,7 +16,7 @@
 #endif
 #define ProductId "9CCB6F43-7782-4F69-9E91-67C6D144737B"
 #ifndef ProductVersion
-  #define ProductVersion "1.0.0"
+  #define ProductVersion "1.0.1"
 #endif
 #define ProductExe "gloamere-image.exe"
 #define ProductWorker "runtime\gloamere-image-worker.exe"
@@ -87,7 +87,7 @@ Source: "{#TransactionPlan}"; DestName: "installer-plan.json"; Flags: dontcopy
 #include PayloadFileList
 
 [Icons]
-Name: "{userprograms}\gloamere-image\gloamere-image"; Filename: "{app}\{#ProductExe}"; IconFilename: "{app}\assets\gloamere-image.ico"; AppUserModelID: "LightImageTool.Image"; Flags: uninsneveruninstall
+Name: "{userprograms}\gloamere-image\gloamere-image"; Filename: "{app}\{#ProductExe}"; IconFilename: "{app}\assets\gloamere-image.ico"; AppUserModelID: "LightImageTool.Image"; Flags: uninsneveruninstall; Check: NeedsProductShortcut
 
 [Registry]
 ; Registration is written through guarded tracked code after the full snapshot.
@@ -202,6 +202,15 @@ begin
 end;
 
 #include "migration.iss"
+
+function NeedsProductShortcut: Boolean;
+begin
+  // Preflight and native readback check ownership. Rewriting an existing link
+  // only changes shell metadata and adds a Start Menu write to rollback.
+  Result := not FileOrDirExists(ProductShortcut(False)) and
+    MigrationRegularPath(ProductShortcut(False)) and ShortcutCompanionsSafe(False);
+end;
+
 #include "recovery.iss"
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

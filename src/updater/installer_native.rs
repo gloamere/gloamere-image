@@ -56,6 +56,9 @@ pub struct InstallPlan {
     pub product_id: String,
     pub version: String,
     pub launcher_protocol: u32,
+    /// Only an embedded plan may opt into a transition from this exact older entry point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_launcher_sha256: Option<String>,
     pub files: Vec<PlanFile>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,6 +269,18 @@ impl InstallPlan {
                 return Err(refused("Required native payload missing"));
             }
         }
+        if let Some(digest) = &self.replace_launcher_sha256
+            && (digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || self
+                    .files
+                    .iter()
+                    .any(|f| f.path == LAUNCHER && f.sha256 == *digest))
+        {
+            return Err(refused("Invalid previous stable launcher digest"));
+        }
         if self.files.iter().any(|f| {
             generated_path(&f.path)
                 || matches!(
@@ -472,6 +487,12 @@ fn reconcile_previous(state: &Path, installation: &Path) -> Result<()> {
     }
 }
 impl Transaction {
+    fn launcher_changes(&self) -> bool {
+        self.journal
+            .files
+            .iter()
+            .any(|f| f.path == LAUNCHER && f.before != f.after)
+    }
     fn validate(&self) -> Result<()> {
         let j = &self.journal;
         storage::plain_path(&self.directory)?;
@@ -641,12 +662,24 @@ impl Transaction {
             .map(|f| (f.path.clone(), f.identity()))
             .collect();
         if !bootstrap {
-            after.insert(
-                LAUNCHER.into(),
-                old.get(LAUNCHER)
-                    .ok_or_else(|| refused("Stable launcher absent from prior owned layout"))?
-                    .clone(),
-            );
+            let current = old
+                .get(LAUNCHER)
+                .ok_or_else(|| refused("Stable launcher absent from prior owned layout"))?;
+            if let Some(pin) = &plan.replace_launcher_sha256 {
+                // Repeating a completed migration is safe. A different managed launcher
+                // needs its own reviewed transition, never an unrestricted overwrite.
+                if current != &helper_id && current.sha256 != *pin {
+                    return Err(refused(
+                        "Installed launcher does not match the pinned predecessor",
+                    ));
+                }
+            } else {
+                after.insert(LAUNCHER.into(), current.clone());
+            }
+        } else if version.is_some() && plan.replace_launcher_sha256.is_some() {
+            return Err(refused(
+                "A pinned launcher transition requires an owned stable layout",
+            ));
         }
         for (name, id) in &old {
             if generated_path(name) {
@@ -839,7 +872,9 @@ impl Transaction {
         faultpoint()?;
         // Install the only recovery entry atomically, before any other payload
         // changes. Until this succeeds the complete old root pair stays intact.
-        if self.journal.bootstrap {
+        // A pinned trust transition also replaces the launcher, but retains the
+        // modern integration profile and its complete rollback preimages.
+        if self.journal.bootstrap || self.launcher_changes() {
             let root = self.journal.installation.join(LAUNCHER);
             let id = self
                 .journal
@@ -848,6 +883,11 @@ impl Transaction {
                 .find(|f| f.path == LAUNCHER)
                 .and_then(|f| f.after.as_ref())
                 .ok_or_else(|| refused("Missing bootstrap launcher"))?;
+            if id != &self.journal.helper {
+                return Err(refused(
+                    "Stable launcher is not the verified recovery helper",
+                ));
+            }
             copy_durable(
                 &self.directory.join("recovery-helper.exe"),
                 &root,
@@ -1107,6 +1147,16 @@ impl Transaction {
         storage::atomic_bytes(&state.join(LAUNCHER_STAMP), launcher_stamp.as_bytes())?;
         self.journal.phase = Phase::Committed;
         self.persist()?;
+        // The UI waits for this receipt. Retiring old snapshots can take much
+        // longer than the health handshake, especially on a slow disk.
+        if let Err(error) = super::engine::record_native_outcome(
+            state,
+            &self.journal.installation,
+            NativeOutcome::Committed(self.ticket()),
+        ) {
+            // The native commit is durable. Startup retries reconciliation.
+            log::warn!("升级已通过健康检查，下次启动时重试记录结果：{error}");
+        }
         retention::best_effort(state, &self.journal);
         Ok(())
     }
@@ -1150,14 +1200,7 @@ fn native_file_unlocked(path: &Path) -> Result<()> {
     }
 }
 fn recovery_start(mut txn: Transaction, state: &Path, reason: &str) -> Result<Startup> {
-    if txn.journal.bootstrap
-        && txn
-            .journal
-            .files
-            .iter()
-            .any(|f| f.path == LAUNCHER && f.before != f.after)
-        && std::env::current_exe()?.starts_with(&txn.journal.installation)
-    {
+    if txn.launcher_changes() && std::env::current_exe()?.starts_with(&txn.journal.installation) {
         let helper = txn.directory.join("recovery-helper.exe");
         if FileIdentity::read(&helper)? != txn.journal.helper {
             return txn.block("Recovery helper changed; preserve snapshot");
@@ -1884,6 +1927,7 @@ mod tests {
                 product_id: PRODUCT_ID.into(),
                 version: env!("CARGO_PKG_VERSION").into(),
                 launcher_protocol: 1,
+                replace_launcher_sha256: None,
                 files,
             };
             let parent = ProcessIdentity {
@@ -2070,6 +2114,61 @@ mod tests {
         f.old_intact();
     }
     #[test]
+    fn healthy_commit_publishes_the_matching_receipt_before_returning_to_the_launcher() {
+        use crate::updater::{
+            client::Authorization,
+            engine::{ExecutionGrant, PendingUpdate},
+            recovery::InstalledState,
+        };
+
+        for matching in [false, true] {
+            let f = Fixture::new();
+            let mut txn = f.prepare();
+            let pending = PendingUpdate {
+                schema: 1,
+                release_id: 2,
+                version: txn.journal.version.clone(),
+                target: "releases/windows-x64/stable/2/Setup.exe".into(),
+                sha256: if matching {
+                    txn.journal.package.sha256.clone()
+                } else {
+                    "0".repeat(64)
+                },
+                length: txn.journal.package.length,
+                authorization: Authorization::AutomaticApp,
+            };
+            let grant = ExecutionGrant {
+                schema: 1,
+                installation: f.installation.clone(),
+                pending: pending.clone(),
+                previous_version: "0.6.0".into(),
+            };
+            storage::atomic_json(&f.state.join("execution-grant.json"), &grant).unwrap();
+            let task = f.state.join("pending.json");
+            storage::atomic_json(&task, &pending).unwrap();
+            let receipt = f.state.join("transactions/installed.state");
+
+            txn.begin().unwrap();
+            f.installed();
+            txn.pending_health().unwrap();
+            assert!(!receipt.exists() && task.exists());
+            txn.journal.health_attempted = true;
+            txn.journal.phase = Phase::CommittingHealth;
+            txn.persist().unwrap();
+            txn.finish_commit(&f.state).unwrap();
+            assert_eq!(txn.journal.phase, Phase::Committed);
+            assert_eq!(receipt.exists(), matching);
+            assert_ne!(task.exists(), matching);
+            if matching {
+                let state: InstalledState = storage::read_json(&receipt).unwrap();
+                assert_eq!(state.package_sha256, pending.sha256);
+                assert_eq!(state.version, pending.version);
+                assert_eq!(state.previous_healthy_version, "0.6.0");
+                assert_eq!(state.release_id, 2);
+            }
+        }
+    }
+    #[test]
     fn committed_layout_keeps_stable_launcher_on_next_release() {
         let f = Fixture::new();
         let mut t = f.prepare();
@@ -2106,6 +2205,65 @@ mod tests {
             FileIdentity::read(&f.installation.join(LAUNCHER)).unwrap(),
             original
         );
+    }
+    #[test]
+    fn pinned_launcher_upgrade_preserves_modern_journal_and_can_roll_back() {
+        let f = Fixture::new();
+        let mut t = f.prepare();
+        t.begin().unwrap();
+        f.installed();
+        t.pending_health().unwrap();
+        t.journal.phase = Phase::CommittingHealth;
+        t.persist().unwrap();
+        t.finish_commit(&f.state).unwrap();
+        drop(t);
+        let path = f.installation.join(LAUNCHER);
+        let original = FileIdentity::read(&path).unwrap();
+        fs::write(&f.helper, b"stable launcher with provisioned trust").unwrap();
+        let updated = FileIdentity::read(&f.helper).unwrap();
+        let mut plan = f.plan.clone();
+        let launcher = plan.files.iter_mut().find(|p| p.path == LAUNCHER).unwrap();
+        launcher.length = updated.length;
+        launcher.sha256 = updated.sha256.clone();
+        let prepare = |digest: &str| {
+            let mut value = serde_json::to_value(&plan).unwrap();
+            value["replace_launcher_sha256"] = serde_json::json!(digest);
+            Transaction::prepare(
+                &f.state,
+                &f.installation,
+                serde_json::from_value(value)?,
+                f.parent.clone(),
+                &f.helper,
+                &f.package,
+                false,
+            )
+        };
+        for wrong in ["", &"1".repeat(64), &updated.sha256] {
+            assert!(prepare(wrong).is_err());
+            assert_eq!(FileIdentity::read(&path).unwrap(), original);
+        }
+        let mut next = prepare(&original.sha256).unwrap();
+        assert!(!next.journal.bootstrap);
+        next.begin().unwrap();
+        assert_eq!(FileIdentity::read(&path).unwrap(), updated);
+        drop(next);
+        let mut next = active(&f.state, &f.installation).unwrap().unwrap();
+        next.rollback("interrupted trust migration").unwrap();
+        assert_eq!(FileIdentity::read(&path).unwrap(), original);
+        let mut retry = prepare(&original.sha256).unwrap();
+        retry.begin().unwrap();
+        f.installed();
+        retry.pending_health().unwrap();
+        retry.journal.phase = Phase::CommittingHealth;
+        retry.persist().unwrap();
+        retry.finish_commit(&f.state).unwrap();
+        assert_eq!(FileIdentity::read(&path).unwrap(), updated);
+        assert_eq!(
+            fs::read_to_string(f.state.join(LAUNCHER_STAMP)).unwrap(),
+            format!("{PRODUCT_ID}\n{}\n", updated.sha256)
+        );
+        drop(retry);
+        assert!(prepare(&original.sha256).is_ok());
     }
     #[test]
     fn invalid_plan_cannot_touch_settings_or_escape() {

@@ -138,7 +138,12 @@ impl Hotkey {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
+    // An old profile that explicitly opted out must stay opted out. Profiles
+    // with the original opt-in enabled all four shortcuts as one group.
+    #[serde(default)]
     pub shortcuts: bool,
+    #[serde(default)]
+    pub capture_only: bool,
     pub keys: [Hotkey; 4],
     pub history: bool,
     pub days: u32,
@@ -151,22 +156,33 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            shortcuts: false,
+            shortcuts: true,
+            capture_only: true,
             keys: Hotkey::default_keys(),
             history: false,
             days: 14,
             delay: 3,
             snap: true,
             hide_viewer: true,
-            pick_text: false,
+            pick_text: true,
             tray: false,
         }
     }
 }
 impl Options {
+    pub fn active_keys(&self) -> &[Hotkey] {
+        if !self.shortcuts {
+            &[]
+        } else if self.capture_only {
+            &self.keys[..1]
+        } else {
+            &self.keys
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         for (i, k) in self.keys.iter().enumerate() {
-            if !k.valid() || self.keys[..i].contains(k) {
+            if !k.valid() || (!self.capture_only && self.keys[..i].contains(k)) {
                 return Err(ToolError::Invalid(
                     "快捷键重复或无效，请使用 Ctrl 或 Alt 组合键".into(),
                 ));
@@ -195,6 +211,50 @@ impl Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_run_enables_only_region_capture_and_keeps_old_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.json");
+        let fresh = Options::load(&path).unwrap();
+        assert!(
+            fresh.shortcuts,
+            "a fresh profile must register the capture shortcut"
+        );
+        assert_eq!(fresh.active_keys(), &Hotkey::default_keys()[..1]);
+        assert_eq!(fresh.keys[0].label(), "Ctrl+Shift+1");
+        assert!(!fresh.history && !fresh.tray);
+        assert!(
+            fresh.pick_text,
+            "New stickers must support immediate text selection"
+        );
+        let disabled = serde_json::from_str::<Options>(r#"{"pick_text":false}"#).unwrap();
+        assert!(!disabled.pick_text);
+        assert!(!path.exists());
+        for enabled in [false, true] {
+            let old: Options =
+                serde_json::from_value(serde_json::json!({"shortcuts": enabled})).unwrap();
+            assert_eq!(old.shortcuts, enabled);
+            assert_eq!(old.active_keys().len(), if enabled { 4 } else { 0 });
+        }
+        fresh.save(&path).unwrap();
+        assert_eq!(Options::load(&path).unwrap(), fresh);
+        assert!(
+            serde_json::from_str::<Options>("{}")
+                .unwrap()
+                .active_keys()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn disabled_sticker_shortcuts_do_not_reserve_capture_keys() {
+        let mut options = Options::default();
+        options.keys[0] = options.keys[1];
+        assert!(options.validate().is_ok());
+        options.capture_only = false;
+        assert!(options.validate().is_err());
+    }
+
     #[test]
     fn clips_offscreen_windows_in_negative_desktop_coordinates() {
         let left = Bounds {

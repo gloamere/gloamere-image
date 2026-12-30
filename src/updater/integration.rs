@@ -92,12 +92,13 @@ fn classes_hive(parts: &[&str], link: &RawValue, sid: &str) -> Result<String> {
     const REG_LINK_KIND: u32 = 6;
     let name = format!("{sid}_Classes");
     let expected = format!(r"\REGISTRY\USER\{name}");
+    let (units, remainder) = link.bytes.as_chunks::<2>();
     if parts != ["Software", "Classes"]
         || link.kind != REG_LINK_KIND
-        || link.bytes.len() != 2 * expected.len()
-        || !link
-            .bytes
-            .chunks_exact(2)
+        || !remainder.is_empty()
+        || units.len() != expected.len()
+        || !units
+            .iter()
             .zip(expected.bytes())
             .all(|(unit, byte)| unit[1] == 0 && unit[0].eq_ignore_ascii_case(&byte))
     {

@@ -138,10 +138,7 @@ pub fn run(args: Vec<std::ffi::OsString>) -> Result<i32> {
                     ticket,
                     &handshake.report,
                 ) {
-                    Ok(()) => {
-                        super::engine::reconcile_native_outcome(&state, installation)?;
-                        healthy = true;
-                    }
+                    Ok(()) => healthy = true,
                     Err(error) => log::error!("健康确认失败：{error}"),
                 }
                 break;

@@ -288,6 +288,24 @@ pub fn blocking_download_model(
     destination: &Path,
     cancel: &CancellationToken,
 ) -> Result<VerifiedDownload> {
+    blocking_download_model_with_publisher(
+        config,
+        target,
+        destination,
+        cancel,
+        crate::download::rename_file,
+    )
+}
+
+/// As [`blocking_download_model`], using the host's same-directory rename while
+/// the download directory remains pinned for the entire operation.
+pub fn blocking_download_model_with_publisher(
+    config: &ProductionConfig,
+    target: &VerifiedModelTarget,
+    destination: &Path,
+    cancel: &CancellationToken,
+    publish: crate::download::PublishFile,
+) -> Result<VerifiedDownload> {
     if target.configuration_binding != config.binding() {
         return Err(Error::State("model target/configuration mismatch"));
     }
@@ -305,7 +323,7 @@ pub fn blocking_download_model(
         .enable_all()
         .build()?;
     let output = runtime
-        .block_on(downloader.download(
+        .block_on(downloader.download_with_publisher(
             &target.url,
             &ExpectedTarget {
                 length: target.length,
@@ -313,6 +331,7 @@ pub fn blocking_download_model(
             },
             destination,
             cancel,
+            publish,
         ))
         .map_err(|e| Error::Download(e.to_string()))?;
     target.ensure_fresh_at(jiff::Timestamp::now().as_second())?;

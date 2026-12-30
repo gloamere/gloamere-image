@@ -24,7 +24,7 @@ CASES = tuple("""
     overlay overlay-mark overlay-mark.dark overlay-mark.smallhigh lens lens.dark
     brush brush.smallhighdark overlay-brush overlay-brush.smallhighdark
     roll roll.dark roll.smallhigh roll-x native-pin native-pin.highdark pin-limit pin-limit.smallhigh
-    sticker sticker-menu sticker-menu.highdark sticker-read sticker-read.dark
+    sticker sticker-menu sticker-menu.highdark sticker-read sticker-read.dark sticker-select sticker-select.highdark
     sticker-zoom sticker-zoom.dark sticker-zoom.highdark tray
     sticker-zoom.nw-highdark sticker-zoom.ne-highdark sticker-zoom.sw-highdark sticker-zoom.se-highdark
     commands commands.dark keys keys.smallhigh help help.smallhigh
@@ -173,9 +173,14 @@ def verify_pin(out, report, tool, corner):
         with Image.open(out / "sticker-1.png") as pin:
             alpha = pin.getchannel("A").histogram()
             require(sum(alpha[96:246]) * 50 < sum(alpha[246:]), "Pin menu is still fading in")
-    if tool == "sticker-read":
+    if tool in {"sticker-read", "sticker-select"}:
         reader = window["reader"]
         require(reader["open"] and not reader["error"] and reader["chars"] > 40, reader)
+        if tool == "sticker-select":
+            require(reader["direct"] and not reader["panel"] and reader["selection"], reader)
+            require(reader["receipt"] == [2, [0, 0]], reader)
+            require(reader["isolated_sha256"] == hashlib.sha256("素材".encode()).hexdigest(), reader)
+            require(window["move_requests"] == 0, "Selecting text moved the sticker")
     if tool == "sticker-zoom":
         require(pins["zoom_smoke_ready"] and window["motion_screenshots_ready"], "Missing motion")
         verify_frame = verify_zoom_path(window, record, corner)
@@ -273,7 +278,7 @@ def run(exe, root, inputs, case):
         args += ["--show-export", "--jpeg-preview"]
     elif tool == "more":
         args += ["--show-more", "--idle-seconds", "1"]
-    elif tool in {"sticker", "sticker-read", "sticker-zoom"}:
+    elif tool in {"sticker", "sticker-read", "sticker-select", "sticker-zoom"}:
         args.append("--show-sticker")
         if tool != "sticker":
             args.append(f"--{tool}-smoke")

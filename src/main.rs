@@ -175,6 +175,8 @@ fn main() {
                     _ => egui::Align2::CENTER_CENTER,
                 });
             }
+            smoke.sticker_select_smoke =
+                smoke.isolated_input && args.iter().any(|v| v == "--sticker-select-smoke");
             smoke.sticker_read_smoke =
                 smoke.isolated_input && args.iter().any(|v| v == "--sticker-read-smoke");
             smoke.sticker_image = args

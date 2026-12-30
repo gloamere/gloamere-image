@@ -475,6 +475,11 @@ impl Client {
             }
         }
     }
+    // The launcher's health check completes asynchronously. Keep an otherwise
+    // idle UI awake briefly even when the new release has no repository yet.
+    pub fn needs_completion_poll(&self, health_launch: bool, elapsed_secs: u64) -> bool {
+        health_launch && elapsed_secs < 60 && !matches!(self.state, State::Committed(_))
+    }
     pub fn take_completion_notice(&mut self) -> Option<String> {
         self.completion_notice.take()
     }
@@ -668,6 +673,38 @@ mod tests {
                 .permission(ExitReason::NormalUserExit)
                 .is_ok()
         );
+    }
+    #[test]
+    fn first_launch_polls_for_a_late_receipt_and_announces_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("update-settings.json");
+        let mut client = Client::load(Some(settings.clone()));
+        assert!(!client.needs_completion_poll(false, 1));
+        assert!(client.needs_completion_poll(true, 1));
+        assert!(!client.needs_completion_poll(true, 60));
+        client.poll(1, false);
+        assert!(client.take_completion_notice().is_none());
+
+        let root = dir.path().join("updater-state");
+        let state = crate::updater::recovery::InstalledState {
+            schema: 1,
+            product_id: crate::updater::PRODUCT_ID.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            previous_healthy_version: "1.0.0".into(),
+            release_id: 2,
+            package_sha256: "b".repeat(64),
+            failed_releases: vec![1],
+        };
+        storage::atomic_json(&root.join("transactions/installed.state"), &state).unwrap();
+        client.poll(2, false);
+        let message = client.take_completion_notice().unwrap();
+        assert!(message.contains(&state.version));
+        assert!(!client.needs_completion_poll(true, 2));
+        client.poll(3, false);
+        assert!(client.take_completion_notice().is_none());
+        let mut reopened = Client::load(Some(settings));
+        reopened.poll(1, false);
+        assert!(reopened.take_completion_notice().is_none());
     }
     #[test]
     fn update_preferences_do_not_modify_v06_settings() {

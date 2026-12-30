@@ -18,11 +18,12 @@ pub use config::{
 };
 pub use metadata::{
     Compatibility, ReleaseMetadata, TrustedRepository, VerifiedTarget, blocking_check,
-    blocking_download, refresh, revalidate_for_execution,
+    blocking_download, blocking_download_with_publisher, refresh, revalidate_for_execution,
 };
 pub use models::{
     ModelCompatibility, ModelReleaseMetadata, VerifiedModelTarget, blocking_check_model,
-    blocking_download_model, revalidate_model_for_activation,
+    blocking_download_model, blocking_download_model_with_publisher,
+    revalidate_model_for_activation,
 };
 pub use state::{LockedState, MetadataFloor, TrustState};
 pub use tokio_util::sync::CancellationToken;

@@ -106,12 +106,25 @@ impl Actions {
         p.galley(from, galley, Color32::WHITE);
     }
 }
-pub(super) fn shortcut(ctx: &egui::Context, reading: bool) -> Option<Action> {
+pub(super) fn copy_requested(ctx: &egui::Context) -> bool {
     ctx.input(|i| {
-        if !reading
-            && (i.modifiers.command && i.key_pressed(egui::Key::C)
-                || i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
-        {
+        i.events.iter().any(|e| match e {
+            egui::Event::Copy => true,
+            egui::Event::Key {
+                key: egui::Key::C,
+                modifiers,
+                pressed: true,
+                repeat: false,
+                ..
+            } => modifiers.command_only(),
+            _ => false,
+        })
+    })
+}
+pub(super) fn shortcut(ctx: &egui::Context, reading: bool) -> Option<Action> {
+    let copy = !reading && copy_requested(ctx);
+    ctx.input(|i| {
+        if copy {
             Some(Action::Copy)
         } else if i.modifiers.command && i.key_pressed(egui::Key::S) {
             Some(Action::Save)
@@ -163,6 +176,34 @@ pub(super) fn menu(ui: &mut egui::Ui) -> Option<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copy_reaches_the_picture_only_when_text_does_not_own_it() {
+        let ctx = egui::Context::default();
+        for event in [
+            egui::Event::Copy,
+            egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            },
+        ] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |_| {
+                    assert!(copy_requested(&ctx));
+                    assert!(shortcut(&ctx, false) == Some(Action::Copy));
+                    assert!(shortcut(&ctx, true).is_none());
+                },
+            );
+            output.textures_delta.clear();
+        }
+    }
+
     #[test]
     fn save_ignores_zoom_and_keeps_unassociated_alpha_bytes() {
         let ctx = egui::Context::default();

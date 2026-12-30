@@ -472,6 +472,29 @@ class NativeInstallerContracts(unittest.TestCase):
             self.assertNotIn("command",plan)
             self.assertNotIn("registry",plan)
 
+    def test_launcher_transition_is_explicit_and_limited_to_one_digest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "MANIFEST.json").write_bytes(b"manifest")
+            manifest = {"files": [{"path": "gloamere-image.exe", "size_bytes": 1, "sha256": "b"*64}]}
+            normal = build.generate_transaction_plan(root, manifest, root)
+            self.assertNotIn("replace_launcher_sha256", json.loads(normal.read_text()))
+            pinned = build.generate_transaction_plan(root, manifest, root, replace_launcher_sha256="a"*64)
+            self.assertEqual(json.loads(pinned.read_text())["replace_launcher_sha256"], "a"*64)
+            for value in ("", "a"*63, "A"*64, "?"*64, "b"*64):
+                with self.assertRaises(ValueError):
+                    build.generate_transaction_plan(root, manifest, root, replace_launcher_sha256=value)
+
+    def test_stable_shortcut_survives_update_and_rollback_without_a_rewrite(self):
+        icons = MAIN.split("[Icons]", 1)[1].split("[Registry]", 1)[0]
+        self.assertIn("Check: NeedsProductShortcut", icons)
+        guard = routine(MAIN, "NeedsProductShortcut")
+        self.assertIn("not FileOrDirExists(ProductShortcut(False))", guard)
+        self.assertIn("ShortcutCompanionsSafe(False)", guard)
+        self.assertIn("MigrationRegularPath(ProductShortcut(False))", guard)
+        self.assertNotIn("DeleteFile", guard)
+        self.assertIn("MigrationPreflight", routine(MAIN, "PrepareToInstall"))
+
     def test_setup_keeps_snapshots_until_ui_health(self):
         self.assertNotIn("RecoveryCleanup",RECOVERY)
         self.assertIn("if CurStep = ssPostInstall then begin",MAIN)

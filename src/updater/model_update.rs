@@ -648,8 +648,13 @@ fn prepare(
             return Err(security("已有模型下载与可信目标冲突，保留现场"));
         }
     } else {
-        let download =
-            safeupdate_core::blocking_download_model(&config, &target, &archive, &cancel);
+        let download = safeupdate_core::blocking_download_model_with_publisher(
+            &config,
+            &target,
+            &archive,
+            &cancel,
+            storage::publish_download,
+        );
         if cancel.is_cancelled() {
             if !keep_partial.load(Ordering::Acquire) {
                 clear_cancelled_partial(&archive)?;

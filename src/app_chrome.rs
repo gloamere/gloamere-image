@@ -209,12 +209,8 @@ impl ImageApp {
                         .add_enabled_ui(list_enabled, |ui| {
                             ui.put(
                                 target,
-                                CompactAction::new(Icon::Region, "截图与贴图").help(
-                                    &self
-                                        .commands
-                                        .bindings
-                                        .named(settings::bindings::Action::Capture, "截图与贴图"),
-                                ),
+                                CompactAction::new(Icon::Region, "截图与贴图")
+                                    .help(&self.capture.shortcut_hint(&self.commands.bindings)),
                             )
                         })
                         .inner;

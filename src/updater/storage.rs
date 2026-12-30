@@ -102,6 +102,28 @@ pub fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     sync_directory(parent)?;
     Ok(())
 }
+pub(super) fn publish_download(part: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        // The task retains a deny-write pin on the parent. A path-based rename
+        // would request FILE_ADD_FILE on that same directory and fail with 32.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(part)?;
+        super::private_publish::rename_same_directory(&file, part, destination, false).map_err(
+            |error| match error {
+                UpdateError::Io(io) => io,
+                other => std::io::Error::other(other),
+            },
+        )
+    }
+    #[cfg(not(windows))]
+    std::fs::rename(part, destination)
+}
+
 pub fn persist_replace(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
     persist(temp, path, true)
 }

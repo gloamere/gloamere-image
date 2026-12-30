@@ -65,6 +65,16 @@ class SafeRoot:
     def close(self) -> None:
         os.close(self.fd)
 
+    @property
+    def publication(self):
+        # Presence is not proof of authenticity, freshness or a complete release.
+        try:
+            stream, size = self.open_file(("metadata", "timestamp.json"))
+        except OSError:
+            return "not_configured"
+        with stream:
+            return "timestamp_present" if size else "not_configured"
+
     def open_file(self, parts: tuple[str, ...]):
         if not parts or any(not SEGMENT.fullmatch(part) or part in (".", "..") for part in parts):
             raise ValueError("invalid public path")
@@ -163,7 +173,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400, "Invalid public path")
             return
         if parts == ("healthz",):
-            body = json.dumps({"service": "gloamere-image-updates", "status": "ok", "publication": "not_configured"}, separators=(",", ":")).encode("ascii")
+            status = getattr(self.server.root, "publication", "not_configured")
+            body = json.dumps({"service": "gloamere-image-updates", "status": "ok",
+                               "publication": status}, separators=(",", ":")).encode("ascii")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -210,7 +222,7 @@ def main():
     root = SafeRoot(options.root)
     try:
         with Origin((options.listen, options.port), root) as server:
-            LOG.info("listening on IPv4 loopback port %d; no signed repository configured", server.server_port)
+            LOG.info("listening on IPv4 loopback port %d; %s", server.server_port, root.publication)
             try:
                 server.serve_forever(poll_interval=0.5)
             except KeyboardInterrupt:

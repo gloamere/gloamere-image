@@ -25,6 +25,9 @@ const CHECK_ONLY: &str = "GLOAMERE_WINDOWS_RESOURCE_CHECK_ONLY";
 
 pub fn build(project_root: &Path, product: Product) {
     println!("cargo:rerun-if-changed=build.rs");
+    // A shared Windows target can still contain a worker built for a different
+    // package version when switching between an upgrade pair.
+    println!("cargo:rerun-if-changed=Cargo.toml");
     for file in [
         "build-support/windows_resources.rs",
         "assets/gloamere-image.ico",

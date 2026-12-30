@@ -579,6 +579,51 @@ async fn compatibility_is_separate_from_authenticity() {
 }
 
 #[tokio::test]
+async fn previous_app_failures_do_not_prevent_a_fresh_repository_check() {
+    for failed in [1, 71, 72] {
+        let mut f = Fixture::new();
+        let c = f.config();
+        let (p, mut s) = initialized(&c);
+        assert!(s.quarantine_app_release(failed).is_err());
+        assert!(s.apply_app_failure_history(&[0]).is_err());
+        s.apply_app_failure_history(&[failed]).unwrap();
+        assert!(s.state.releases.is_empty());
+        assert!(s.state.quarantined_app_sequences.is_empty());
+        let candidate = load(&f, &c, &mut s)
+            .await
+            .unwrap()
+            .select_app(&c, &mut s, &compatibility())
+            .unwrap();
+        assert_eq!(candidate.is_some(), failed < 71);
+        assert_eq!(s.state.releases.values().next().unwrap().sequence, 71);
+        assert_eq!(
+            s.state.quarantined_app_sequences.contains(&failed),
+            failed <= 71
+        );
+        if let Some(candidate) = candidate {
+            s.apply_app_failure_history(&[71]).unwrap();
+            assert!(revalidate_for_execution(&c, &candidate, &mut s).is_err());
+        }
+        drop(s);
+        let mut reopened = LockedState::open(&p.path().join("trust"), &c).unwrap();
+        assert_eq!(
+            reopened.state.quarantined_app_sequences.contains(&failed),
+            failed <= 71
+        );
+        reopened.apply_app_failure_history(&[failed]).unwrap();
+        f.publish(2, 73);
+        let next = load(&f, &c, &mut reopened)
+            .await
+            .unwrap()
+            .select_app(&c, &mut reopened, &compatibility())
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.release().release_id, 73);
+        assert!(reopened.state.quarantined_app_sequences.contains(&failed));
+    }
+}
+
+#[tokio::test]
 async fn health_rollback_keeps_floors_and_quarantines_release() {
     let f = Fixture::new();
     let c = f.config();

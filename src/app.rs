@@ -425,6 +425,7 @@ pub struct Smoke {
     pub show_rename: bool,
     pub sticker_zoom_smoke: Option<egui::Align2>,
     pub sticker_read_smoke: bool,
+    pub sticker_select_smoke: bool,
     context_menu_started: Option<Instant>,
     feature_stage: u8,
     pub destroy_device: bool,
@@ -481,6 +482,7 @@ impl Smoke {
             show_rename: false,
             sticker_zoom_smoke: None,
             sticker_read_smoke: false,
+            sticker_select_smoke: false,
             context_menu_started: None,
             feature_stage: 0,
             destroy_device: false,
@@ -772,6 +774,13 @@ impl ImageApp {
                     app.settings_path.as_deref(),
                     &app.commands.bindings,
                 );
+                if let Some(error) = app.capture.registration_error() {
+                    let fallback = app
+                        .commands
+                        .bindings
+                        .named(settings::bindings::Action::Capture, "窗口内截图");
+                    app.toast(&cc.egui_ctx, format!("{error}  ·  {fallback}"));
+                }
                 app.stickers.auto_read = app.capture.auto_read();
             }
             app.updater = light_image_tool::updater::client::Client::load(
@@ -2825,10 +2834,8 @@ fn capture_viewport(ctx: &egui::Context, frame: &eframe::Frame, token: egui::Use
 
 impl eframe::App for ImageApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        if self
-            .smoke
-            .as_ref()
-            .is_some_and(|smoke| smoke.isolated_input)
+        if let Some(smoke) = &self.smoke
+            && smoke.isolated_input
         {
             // A diagnostic window must not receive a desktop user's editing or
             // clipboard shortcuts. Keep capture replies and inject probe events last.
@@ -2838,6 +2845,9 @@ impl eframe::App for ImageApp {
             input.dropped_files.clear();
             input.hovered_files.clear();
             input.focused = true;
+            if smoke.sticker_select_smoke {
+                self.stickers.selection_smoke_input(input);
+            }
         }
         #[cfg(windows)]
         self.probe_raw_input(ctx, input);
@@ -2848,6 +2858,8 @@ impl eframe::App for ImageApp {
         [0.0; 4]
     }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.capture_logic(ctx, _frame);
         let appearance = app_theme::preference(self.preferences.appearance);
         if ctx.options(|options| options.theme_preference) != appearance {
             ctx.set_theme(appearance);
@@ -2946,111 +2958,111 @@ impl eframe::App for ImageApp {
         // A manual probe screenshot must not complete an unrelated smoke capture.
         if let Some(smoke) = &self.smoke
             && let Some(reply) = &smoke.root_reply
+            && let Ok(screenshot) = reply.try_recv()
         {
-            if let Ok(screenshot) = reply.try_recv() {
-                let result = (|| -> std::result::Result<(), Box<dyn std::error::Error>> {
-                    std::fs::create_dir_all(&smoke.directory)?;
-                    let bytes: Vec<u8> = screenshot
-                        .pixels
-                        .iter()
-                        .flat_map(|p| p.to_array())
-                        .collect();
-                    image::save_buffer(
-                        smoke.directory.join("window.png"),
-                        &bytes,
-                        screenshot.size[0] as u32,
-                        screenshot.size[1] as u32,
-                        image::ColorType::Rgba8,
-                    )?;
-                    let mut report = serde_json::json!({"adapter":self.adapter,"image_dimensions":self.dimensions(),"image_loaded":self.loaded.is_some(),"error":self.error,"frames":self.frames,"elapsed_ms":self.start.elapsed().as_millis(),"ui_scale":smoke.scale,"ui_input_tested":false,"workflow":smoke.workflow_result,"idle_seconds":smoke.idle_seconds,"idle_frame_delta":smoke.idle_frames,"idle_focus_start":smoke.idle_focus_start,"idle_lost_focus":smoke.idle_lost_focus,"resident_estimate_bytes":self.resident_estimate(),"owned_budget_bytes":light_image_tool::memory::in_use(),"owned_budget_peak_bytes":light_image_tool::memory::peak(),"evidence":self.evidence});
-                    report["browser"] = serde_json::json!({"list_visible":self.preferences.list_visible,"directory_count":self.siblings.len(),"position":self.position,"directory_scanning":self.directory_scanning,"warning":self.directory_warning,"thumbnail_cache_entries":self.thumbnail_cache.len(),"thumbnail_busy":self.thumbnail_busy.is_some(),"background":self.preferences.background});
-                    report["appearance"] = serde_json::json!({"preference":self.preferences.appearance,"effective":format!("{:?}",ctx.theme()),"canvas_colors":self.canvas_colors(ctx),"toolbar_island":self.toolbar_layout.as_ref().map(|layout|[layout.island.left(),layout.island.top(),layout.island.width(),layout.island.height()])});
-                    report["image_format"] =
-                        self.loaded.as_ref().map(tiff_ui::image_format_label).into();
-                    report["displayed_rgba_sha256"] = self
-                        .pixels
-                        .as_ref()
-                        .map(|pixels| {
-                            use sha2::Digest;
-                            format!("{:x}", sha2::Sha256::digest(pixels.as_raw()))
-                        })
-                        .into();
-                    report["icon"] = self.loaded.as_ref().and_then(|image| image.icon.as_ref()).map(|icon| serde_json::json!({"selected_index":icon.selected_index,"entries":icon.entries.iter().map(|entry| serde_json::json!({"index":entry.index,"width":entry.width,"height":entry.height,"bit_depth":entry.bit_depth,"encoding":entry.encoding.label()})).collect::<Vec<_>>()})).into();
-                    report["tiff"] = self.loaded.as_ref().and_then(|image| image.tiff.as_ref()).map(|tiff| serde_json::json!({"selected_index":tiff.selected_index,"big_tiff":tiff.big_tiff,"entries":tiff.entries.iter().map(|page| serde_json::json!({"index":page.index,"width":page.width,"height":page.height,"bit_depth":page.bit_depth,"samples":page.samples,"orientation":page.orientation,"has_alpha":page.has_alpha})).collect::<Vec<_>>()})).into();
-                    report["raw"] = self.raw_preview_metadata().into();
-                    report["pdf"] = self
-                        .pdf_page()
-                        .map(|pdf| serde_json::json!({"page":pdf.page,"pages":pdf.pages}))
-                        .into();
-                    report["preview_source"] = self
-                        .loaded
-                        .as_ref()
-                        .and_then(|image| image.preview_source)
-                        .into();
-                    #[cfg(windows)]
-                    {
-                        report["capture"] = self.capture.panel_report();
-                    }
-                    #[cfg(windows)]
-                    if let Some(report_item) = self.capture.screenshot_report() {
-                        report["screen_pin"] = report_item;
-                    }
-                    #[cfg(windows)]
-                    if let Some(state) = &self.capture.tray_probe {
-                        report["tray"] = serde_json::json!({"hidden":state.load(std::sync::atomic::Ordering::Acquire)==1,"restored":!self.capture.tray_minimized});
-                    }
-                    report["original_detail"] = serde_json::json!({"shown":self.detail.visible(),"error":self.detail.error()});
-                    if let Some(desk) = &self.desk {
-                        report["tools"] = desk.smoke_report();
-                    }
-                    report["comparison_mode"] = self.comparison.layers.mode.into();
-                    report["comparison_changed_pixels"] = self.comparison.layers.changed.into();
-                    report["workspace"] = serde_json::json!({
-                        "tabs": self.tabs.report(),
-                        "reading": self.strip.is_some(),
-                        "library": self.library.open(),
-                        "commands": self.commands.search.is_some(),
-                        "settings": self.settings_page.map(|page| format!("{page:?}")),
-                        "export_preview": self.export_dialog && self.preview_texture.is_some(),
-                    });
-                    report["playback"] = self.playback.as_ref().map(|playback| serde_json::json!({"frame_index":playback.frame_index,"traversal":playback.traversal,"elapsed_ms":playback.elapsed.as_millis(),"frame_delay_ms":playback.frame_delay.as_millis(),"ended":playback.ended,"manual_paused":playback.manual_paused,"suspended":playback.suspended,"warning":playback.warning,"loop_policy":format!("{:?}",playback.source.loops)})).into();
-                    report["window_chrome"] = serde_json::json!({"custom_frame":true,"height":chrome_ui::HEIGHT,"pin_hit_size":chrome_ui::BUTTON,"pin_glyph_size":16,"document_name":self.document_name(),"file_path":self.current_file_path(),"rename_open":self.rename.is_open(),"rename_busy":self.rename.is_busy()});
-                    report["memory_breakdown"] = self.memory_breakdown();
-                    report["viewer_ui"] = serde_json::json!({"toolbar_buttons":self.toolbar_layout.as_ref().map(|layout| layout.buttons.map(|r| [r.min.x,r.min.y,r.max.x,r.max.y])),"more_menu_open":self.more_open,"context_menu_open":egui::Popup::is_any_open(ctx),"single_row_toolbar":true,"reference_on_top":self.reference_on_top,"stickers":self.stickers.diagnostics(),"comparison":{"active":self.comparison.active(),"swapped":self.comparison.swapped,"sync":self.comparison.sync,"reference_name":self.comparison.pinned.as_ref().map(|p| &p.name)},"inspector":self.inspector.diagnostics()});
-                    report["canvas"] = serde_json::json!({"scaled_preview":self.screen_preview.ready_size(),"annotation":self.marks.enabled,"image_rect":self.canvas_image_rect.map(|r| [r.min.x,r.min.y,r.max.x,r.max.y]),"crop":self.crop,"crop_selecting":self.crop_selecting,"zoom":self.zoom,"pan":[self.pan.x,self.pan.y]});
-                    if report["error"].is_null()
-                        && let Some(message) = report["viewer_ui"]["stickers"]["error"].as_str()
-                    {
-                        report["error"] = format!("贴图验证未完成 · {message}").into();
-                    }
-                    report["native_pixels_per_point"] =
-                        serde_json::json!(ctx.native_pixels_per_point());
-                    std::fs::write(
-                        smoke.directory.join("runtime.json"),
-                        serde_json::to_vec_pretty(&report)?,
-                    )?;
-                    Ok(())
-                })();
-                match result {
-                    Ok(()) => log::info!(
-                        "Windows rendering smoke saved to {}",
-                        smoke.directory.display()
-                    ),
-                    Err(e) => log::error!("smoke output failed: {e}"),
-                }
-                self.rename.cancel_dialog();
-                self.commands.search = None;
-                self.settings_page = None;
-                self.strip = None;
-                self.tabs = Default::default();
-                self.library = Default::default();
-                self.desk = None;
+            let result = (|| -> std::result::Result<(), Box<dyn std::error::Error>> {
+                std::fs::create_dir_all(&smoke.directory)?;
+                let bytes: Vec<u8> = screenshot
+                    .pixels
+                    .iter()
+                    .flat_map(|p| p.to_array())
+                    .collect();
+                image::save_buffer(
+                    smoke.directory.join("window.png"),
+                    &bytes,
+                    screenshot.size[0] as u32,
+                    screenshot.size[1] as u32,
+                    image::ColorType::Rgba8,
+                )?;
+                let mut report = serde_json::json!({"adapter":self.adapter,"image_dimensions":self.dimensions(),"image_loaded":self.loaded.is_some(),"error":self.error,"frames":self.frames,"elapsed_ms":self.start.elapsed().as_millis(),"ui_scale":smoke.scale,"ui_input_tested":false,"workflow":smoke.workflow_result,"idle_seconds":smoke.idle_seconds,"idle_frame_delta":smoke.idle_frames,"idle_focus_start":smoke.idle_focus_start,"idle_lost_focus":smoke.idle_lost_focus,"resident_estimate_bytes":self.resident_estimate(),"owned_budget_bytes":light_image_tool::memory::in_use(),"owned_budget_peak_bytes":light_image_tool::memory::peak(),"evidence":self.evidence});
+                report["browser"] = serde_json::json!({"list_visible":self.preferences.list_visible,"directory_count":self.siblings.len(),"position":self.position,"directory_scanning":self.directory_scanning,"warning":self.directory_warning,"thumbnail_cache_entries":self.thumbnail_cache.len(),"thumbnail_busy":self.thumbnail_busy.is_some(),"background":self.preferences.background});
+                report["appearance"] = serde_json::json!({"preference":self.preferences.appearance,"effective":format!("{:?}",ctx.theme()),"canvas_colors":self.canvas_colors(ctx),"toolbar_island":self.toolbar_layout.as_ref().map(|layout|[layout.island.left(),layout.island.top(),layout.island.width(),layout.island.height()])});
+                report["image_format"] =
+                    self.loaded.as_ref().map(tiff_ui::image_format_label).into();
+                report["displayed_rgba_sha256"] = self
+                    .pixels
+                    .as_ref()
+                    .map(|pixels| {
+                        use sha2::Digest;
+                        format!("{:x}", sha2::Sha256::digest(pixels.as_raw()))
+                    })
+                    .into();
+                report["icon"] = self.loaded.as_ref().and_then(|image| image.icon.as_ref()).map(|icon| serde_json::json!({"selected_index":icon.selected_index,"entries":icon.entries.iter().map(|entry| serde_json::json!({"index":entry.index,"width":entry.width,"height":entry.height,"bit_depth":entry.bit_depth,"encoding":entry.encoding.label()})).collect::<Vec<_>>()})).into();
+                report["tiff"] = self.loaded.as_ref().and_then(|image| image.tiff.as_ref()).map(|tiff| serde_json::json!({"selected_index":tiff.selected_index,"big_tiff":tiff.big_tiff,"entries":tiff.entries.iter().map(|page| serde_json::json!({"index":page.index,"width":page.width,"height":page.height,"bit_depth":page.bit_depth,"samples":page.samples,"orientation":page.orientation,"has_alpha":page.has_alpha})).collect::<Vec<_>>()})).into();
+                report["raw"] = self.raw_preview_metadata().into();
+                report["pdf"] = self
+                    .pdf_page()
+                    .map(|pdf| serde_json::json!({"page":pdf.page,"pages":pdf.pages}))
+                    .into();
+                report["preview_source"] = self
+                    .loaded
+                    .as_ref()
+                    .and_then(|image| image.preview_source)
+                    .into();
                 #[cfg(windows)]
                 {
-                    self.capture = Default::default();
+                    report["capture"] = self.capture.panel_report();
                 }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                #[cfg(windows)]
+                if let Some(report_item) = self.capture.screenshot_report() {
+                    report["screen_pin"] = report_item;
+                }
+                #[cfg(windows)]
+                if let Some(state) = &self.capture.tray_probe {
+                    report["tray"] = serde_json::json!({"hidden":state.load(std::sync::atomic::Ordering::Acquire)==1,"restored":!self.capture.tray_minimized});
+                }
+                report["original_detail"] =
+                    serde_json::json!({"shown":self.detail.visible(),"error":self.detail.error()});
+                if let Some(desk) = &self.desk {
+                    report["tools"] = desk.smoke_report();
+                }
+                report["comparison_mode"] = self.comparison.layers.mode.into();
+                report["comparison_changed_pixels"] = self.comparison.layers.changed.into();
+                report["workspace"] = serde_json::json!({
+                    "tabs": self.tabs.report(),
+                    "reading": self.strip.is_some(),
+                    "library": self.library.open(),
+                    "commands": self.commands.search.is_some(),
+                    "settings": self.settings_page.map(|page| format!("{page:?}")),
+                    "export_preview": self.export_dialog && self.preview_texture.is_some(),
+                });
+                report["playback"] = self.playback.as_ref().map(|playback| serde_json::json!({"frame_index":playback.frame_index,"traversal":playback.traversal,"elapsed_ms":playback.elapsed.as_millis(),"frame_delay_ms":playback.frame_delay.as_millis(),"ended":playback.ended,"manual_paused":playback.manual_paused,"suspended":playback.suspended,"warning":playback.warning,"loop_policy":format!("{:?}",playback.source.loops)})).into();
+                report["window_chrome"] = serde_json::json!({"custom_frame":true,"height":chrome_ui::HEIGHT,"pin_hit_size":chrome_ui::BUTTON,"pin_glyph_size":16,"document_name":self.document_name(),"file_path":self.current_file_path(),"rename_open":self.rename.is_open(),"rename_busy":self.rename.is_busy()});
+                report["memory_breakdown"] = self.memory_breakdown();
+                report["viewer_ui"] = serde_json::json!({"toolbar_buttons":self.toolbar_layout.as_ref().map(|layout| layout.buttons.map(|r| [r.min.x,r.min.y,r.max.x,r.max.y])),"more_menu_open":self.more_open,"context_menu_open":egui::Popup::is_any_open(ctx),"single_row_toolbar":true,"reference_on_top":self.reference_on_top,"stickers":self.stickers.diagnostics(),"comparison":{"active":self.comparison.active(),"swapped":self.comparison.swapped,"sync":self.comparison.sync,"reference_name":self.comparison.pinned.as_ref().map(|p| &p.name)},"inspector":self.inspector.diagnostics()});
+                report["canvas"] = serde_json::json!({"scaled_preview":self.screen_preview.ready_size(),"annotation":self.marks.enabled,"image_rect":self.canvas_image_rect.map(|r| [r.min.x,r.min.y,r.max.x,r.max.y]),"crop":self.crop,"crop_selecting":self.crop_selecting,"zoom":self.zoom,"pan":[self.pan.x,self.pan.y]});
+                if report["error"].is_null()
+                    && let Some(message) = report["viewer_ui"]["stickers"]["error"].as_str()
+                {
+                    report["error"] = format!("贴图验证未完成 · {message}").into();
+                }
+                report["native_pixels_per_point"] =
+                    serde_json::json!(ctx.native_pixels_per_point());
+                std::fs::write(
+                    smoke.directory.join("runtime.json"),
+                    serde_json::to_vec_pretty(&report)?,
+                )?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => log::info!(
+                    "Windows rendering smoke saved to {}",
+                    smoke.directory.display()
+                ),
+                Err(e) => log::error!("smoke output failed: {e}"),
             }
+            self.rename.cancel_dialog();
+            self.commands.search = None;
+            self.settings_page = None;
+            self.strip = None;
+            self.tabs = Default::default();
+            self.library = Default::default();
+            self.desk = None;
+            #[cfg(windows)]
+            {
+                self.capture = Default::default();
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -3097,11 +3109,22 @@ impl eframe::App for ImageApp {
             self.start.elapsed().as_secs(),
             self.work.is_some() || blocked,
         );
-        if let Some(notice) = self.updater.take_completion_notice() {
+        if !self.loading
+            && self.work.is_none()
+            && let Some(notice) = self.updater.take_completion_notice()
+        {
+            let duration = std::time::Duration::from_secs(5);
             self.status = notice;
+            self.notice_until = Some(Instant::now() + duration);
+            ctx.request_repaint_after(duration);
         }
         if self.updater.is_busy() || self.model_updater.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if self.updater.needs_completion_poll(
+            self.update_health_probe.is_some(),
+            self.start.elapsed().as_secs(),
+        ) {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         } else if self.updater.is_waiting_for_resources()
             || (self.updater.is_configured()
                 && (self.updater.preferences.automatic_app_updates

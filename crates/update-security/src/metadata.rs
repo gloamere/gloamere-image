@@ -191,13 +191,18 @@ impl TrustedRepository {
                 identity: identity.clone(),
             },
         );
+        // Persist exclusions only through the authenticated application floor.
+        // Model metadata never supplies authority for an application release.
+        next.quarantined_app_sequences.extend(
+            state
+                .local_app_failures
+                .range(..=release.release_id)
+                .copied(),
+        );
         next.last_observed_unix_seconds = now;
         state.commit(next)?;
         if release.release_id <= compatibility.installed_release_id
-            || state
-                .state
-                .quarantined_app_sequences
-                .contains(&release.release_id)
+            || state.app_release_blocked(release.release_id)
         {
             return Ok(None);
         }
@@ -379,11 +384,7 @@ pub fn revalidate_for_execution(
             "target no longer matches highest trusted release",
         ));
     }
-    if state
-        .state
-        .quarantined_app_sequences
-        .contains(&target.release.release_id)
-    {
+    if state.app_release_blocked(target.release.release_id) {
         return Err(Error::Policy("failed release is quarantined"));
     }
     let mut next = state.state.clone();
@@ -397,6 +398,24 @@ pub fn blocking_download(
     destination: &Path,
     cancel: &CancellationToken,
 ) -> Result<VerifiedDownload> {
+    blocking_download_with_publisher(
+        config,
+        target,
+        destination,
+        cancel,
+        crate::download::rename_file,
+    )
+}
+
+/// As [`blocking_download`], using the host's same-directory rename while
+/// the download directory remains pinned for the entire operation.
+pub fn blocking_download_with_publisher(
+    config: &ProductionConfig,
+    target: &VerifiedTarget,
+    destination: &Path,
+    cancel: &CancellationToken,
+    publish: crate::download::PublishFile,
+) -> Result<VerifiedDownload> {
     if target.configuration_binding != config.binding() {
         return Err(Error::State("target/configuration mismatch"));
     }
@@ -407,7 +426,7 @@ pub fn blocking_download(
         .enable_all()
         .build()?;
     let result = runtime
-        .block_on(downloader.download(
+        .block_on(downloader.download_with_publisher(
             &target.url,
             &ExpectedTarget {
                 length: target.length,
@@ -415,6 +434,7 @@ pub fn blocking_download(
             },
             destination,
             cancel,
+            publish,
         ))
         .map_err(|e| Error::Download(e.to_string()))?;
     target.ensure_fresh_at(jiff::Timestamp::now().as_second())?;

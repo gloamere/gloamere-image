@@ -23,18 +23,21 @@ pub(super) enum Action {
 impl Action {
     pub(super) fn shortcut(ctx: &egui::Context) -> Option<Self> {
         ctx.input(|i| {
-            if !i.modifiers.shift_only() {
-                return None;
-            }
-            if i.key_pressed(egui::Key::C) {
-                Some(Self::Text)
-            } else if i.key_pressed(egui::Key::X) {
-                Some(Self::Region)
-            } else if i.key_pressed(egui::Key::D) {
-                Some(Self::Codes)
-            } else {
-                None
-            }
+            i.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } if modifiers.shift_only() => match key {
+                    egui::Key::C => Some(Self::Text),
+                    egui::Key::X => Some(Self::Region),
+                    egui::Key::D => Some(Self::Codes),
+                    _ => None,
+                },
+                _ => None,
+            })
         })
     }
 }
@@ -80,6 +83,8 @@ pub(super) struct Reader {
     sync_cursor: bool,
     floating: bool,
     collapsed: bool,
+    direct: bool,
+    pub(super) copied_for_test: Option<String>,
     reveal: bool,
     report: Option<Document>,
     flow: Flow,
@@ -108,6 +113,55 @@ impl Reader {
     }
     pub(super) fn active(&self) -> bool {
         self.pixels.is_some()
+    }
+    #[cfg(test)]
+    pub(super) fn inline_fixture(source: Source) -> Self {
+        let mut reader = Self {
+            pixels: Some(source),
+            mode: Some(Mode::Text),
+            collapsed: true,
+            direct: true,
+            isolated: true,
+            report: Some(Document {
+                lines: vec![recognition::Line::plain("中A", Zone::new(0, 0, 2, 1))],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        reader.format();
+        reader
+    }
+
+    // Passive OCR must not steal image shortcuts or the first Escape.
+    pub(super) fn owns_copy(&self) -> bool {
+        self.active() && (!self.direct || self.selection.is_some())
+    }
+    pub(super) fn is_direct(&self) -> bool {
+        self.direct
+    }
+    pub(super) fn wants_pointer(&self, rect: Rect, pos: Option<Pos2>) -> bool {
+        if !self.direct {
+            return self.active();
+        }
+        let Some(pos) = pos.filter(|pos| rect.is_positive() && rect.contains(*pos)) else {
+            return false;
+        };
+        let map = crate::app::selection::Map {
+            rect,
+            size: self.dimensions(),
+        };
+        let q = map.point(pos);
+        self.flow.hit(q.x, q.y).is_some()
+    }
+    pub(super) fn start_direct(&mut self, pixels: Source, isolated: bool) {
+        *self = Self {
+            pixels: Some(pixels),
+            direct: true,
+            collapsed: true,
+            isolated,
+            ..Default::default()
+        };
+        self.request(Mode::Text, None);
     }
     pub(super) fn panel_open(&self) -> bool {
         self.active() && !self.collapsed && !self.region
@@ -166,6 +220,13 @@ impl Reader {
         true
     }
     pub(super) fn start(&mut self, pixels: Source, action: Action, compact: bool, isolated: bool) {
+        if self.direct {
+            self.direct = false;
+            self.collapsed = compact;
+            if self.error.is_some() {
+                self.close();
+            }
+        }
         if matches!((&self.pixels, &pixels),
             (Some(Source::Sticker(old)), Source::Sticker(new)) if Arc::ptr_eq(old, new))
             && self.reuse_whole(action)
@@ -228,7 +289,13 @@ impl Reader {
         self.baseline.clear();
         self.flow = Flow::default();
         let area = bounds.unwrap_or_else(|| self.everything());
+        let direct = self.direct;
         self.launch(true, move |token| {
+            // Reserve the second OCR worker for explicit requests, even when
+            // three stickers are created one after the other.
+            static BACKGROUND: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _slot = direct.then(|| BACKGROUND.lock().unwrap_or_else(|e| e.into_inner()));
+            token.check()?;
             recognition::recognize(src, area, mode, token).map(Output::Report)
         });
     }
@@ -349,6 +416,9 @@ impl Reader {
         let count = text.chars().count();
         let message = format!("已复制 {count} 个字符");
         if self.isolated {
+            if self.direct {
+                self.copied_for_test = Some(text);
+            }
             self.copy_receipt = Some((count, [0, 0]));
             self.notify(message);
             return;
@@ -424,11 +494,15 @@ impl Reader {
     }
     pub(super) fn diagnostics(&self) -> serde_json::Value {
         serde_json::json!({
-            "open":self.active(),"panel":self.panel_open(),"region":self.region,
+            "open":self.active(),"panel":self.panel_open(),"region":self.region,"direct":self.direct,
             "pending":self.task.is_some(),"bounds":self.bounds,"selection":self.selection,
             "lines":self.flow.runs.len(),"chars":self.edited.chars().count(),
             "codes":self.report.as_ref().map_or(0,|d|d.codes.len()),
-            "error":self.error.is_some(),"changed":self.changed(),"receipt":self.copy_receipt
+            "error":self.error.is_some(),"changed":self.changed(),"receipt":self.copy_receipt,
+            "isolated_sha256":self.copied_for_test.as_ref().map(|text| {
+                use sha2::Digest;
+                format!("{:x}", sha2::Sha256::digest(text.as_bytes()))
+            })
         })
     }
 }
@@ -567,7 +641,7 @@ impl Reader {
             && !ctx.text_edit_focused()
             && self.mode == Some(Mode::Text)
             && !self.region
-            && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A))
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A))
         {
             self.select_all();
         }

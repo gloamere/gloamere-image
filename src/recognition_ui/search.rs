@@ -38,6 +38,7 @@ impl Reader {
         if !self.active() || self.region {
             return;
         }
+        self.direct = false;
         self.switch_tab(Mode::Text);
         self.collapsed = false;
         self.find.open = true;

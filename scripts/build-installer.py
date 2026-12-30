@@ -460,7 +460,8 @@ def generate_includes(paths: list[str], directory: Path) -> tuple[Path, Path]:
     return file_list, recovery_list
 
 
-def generate_transaction_plan(payload: Path, manifest: dict, directory: Path) -> Path:
+def generate_transaction_plan(payload: Path, manifest: dict, directory: Path, *,
+                              replace_launcher_sha256: str | None = None) -> Path:
     records = [{"path": entry["path"], "length": entry["size_bytes"], "sha256": entry["sha256"]}
                for entry in manifest["files"]]
     records.append({"path": "MANIFEST.json", "length": (payload / "MANIFEST.json").stat().st_size,
@@ -471,6 +472,13 @@ def generate_transaction_plan(payload: Path, manifest: dict, directory: Path) ->
         raise ValueError("Installer plan exceeds native transaction bounds")
     plan = {"schema": 1, "product_id": PRODUCT_ID, "version": VERSION,
             "launcher_protocol": 1, "files": sorted(records, key=lambda entry: entry["path"])}
+    if replace_launcher_sha256 is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", replace_launcher_sha256):
+            raise ValueError("Expected one lowercase SHA-256 of the previous stable launcher")
+        launchers = [r for r in records if r["path"] == "gloamere-image.exe"]
+        if len(launchers) != 1 or replace_launcher_sha256 == launchers[0]["sha256"]:
+            raise ValueError("A launcher transition must pin a distinct previous launcher")
+        plan["replace_launcher_sha256"] = replace_launcher_sha256
     path = directory / "installer-plan.json"
     path.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", "utf-8")
     return path
@@ -614,7 +622,8 @@ def validate_setup_filename(name: str) -> None:
 
 
 def compile_installer(compiler: Path, payload: Path, output: Path,
-                      artifact_root: Path | None = None) -> dict:
+                      artifact_root: Path | None = None, *,
+                      replace_launcher_sha256: str | None = None) -> dict:
     if not running_on_windows():
         raise ValueError("Inno compilation requires Windows; use --validate-only elsewhere")
     payload = ensure_under_artifact_root(payload, PROJECT, artifact_root)
@@ -646,7 +655,8 @@ def compile_installer(compiler: Path, payload: Path, output: Path,
         marker.write_text(PRODUCT_ID, "ascii")
         file_list, recovery_list = generate_includes(
             [entry["path"] for entry in manifest["files"]] + ["MANIFEST.json"], internal)
-        plan_file = generate_transaction_plan(payload, manifest, internal)
+        plan_file = generate_transaction_plan(payload, manifest, internal,
+                                              replace_launcher_sha256=replace_launcher_sha256)
         # Recheck immediately before the compiler reads the exact generated list.
         validate_payload(payload)
         require_compiler_snapshot(compiler, component_hashes)
@@ -680,6 +690,8 @@ def compile_installer(compiler: Path, payload: Path, output: Path,
             "limitations": ["Unsigned test build; no signing or trust validation claimed.",
                             "Local path/hash checks do not provide atomic protection against concurrent mutation."],
         }
+        if replace_launcher_sha256 is not None:
+            result["replace_launcher_sha256"] = replace_launcher_sha256
         built.rename(installer)
     hash_file.write_text(f'{result["sha256"]}  {INSTALLER_NAME}\n', "ascii")
     report_file.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", "utf-8")
@@ -692,6 +704,8 @@ def main(argv=None) -> int:
     parser.add_argument("--payload", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--artifact-root", type=Path, help="Explicit absolute artifact root; payload and output must remain below it")
+    parser.add_argument("--replace-launcher-sha256",
+                        help="Explicit migration only: SHA-256 of the installed stable launcher to replace")
     parser.add_argument("--stage-test-codecs", action="store_true")
     parser.add_argument("--codecs-root", type=Path)
     parser.add_argument("--binary-root", type=Path)
@@ -716,7 +730,9 @@ def main(argv=None) -> int:
     else:
         if args.compiler is None or args.output is None:
             parser.error("--compiler and --output are required unless --validate-only")
-        print(json.dumps(compile_installer(args.compiler, args.payload, args.output, args.artifact_root), indent=2))
+        result = compile_installer(args.compiler, args.payload, args.output, args.artifact_root,
+                                   replace_launcher_sha256=args.replace_launcher_sha256)
+        print(json.dumps(result, indent=2))
     return 0
 
 
