@@ -84,6 +84,30 @@ pub struct RawValue {
     pub kind: u32,
     pub bytes: Vec<u8>,
 }
+// On Windows HKCU\Software\Classes can be a kernel link to the current
+// user's separate classes hive. Only accept that exact, unterminated REG_LINK.
+// The returned hive name is derived from TokenUser, never from registry data.
+#[cfg(any(windows, test))]
+fn classes_hive(parts: &[&str], link: &RawValue, sid: &str) -> Result<String> {
+    const REG_LINK_KIND: u32 = 6;
+    let name = format!("{sid}_Classes");
+    let expected = format!(r"\REGISTRY\USER\{name}");
+    if parts != ["Software", "Classes"]
+        || link.kind != REG_LINK_KIND
+        || link.bytes.len() != 2 * expected.len()
+        || !link
+            .bytes
+            .chunks_exact(2)
+            .zip(expected.bytes())
+            .all(|(unit, byte)| unit[1] == 0 && unit[0].eq_ignore_ascii_case(&byte))
+    {
+        return Err(security(
+            "Registry symbolic-link or ambiguous link marker refused",
+        ));
+    }
+    Ok(name)
+}
+
 impl RawValue {
     fn sz(value: &str) -> Self {
         Self {
@@ -651,11 +675,12 @@ impl Snapshot {
     }
     /// Read-only global preflight for the parent transaction. Call this before
     /// restoring any payload file; `restore` repeats it before integration writes.
-    pub fn preflight_restore(&self, installation: &Path, directory: &Path) -> Result<()> {
+    /// Returns true only for the exact, completed pre-copy format registration.
+    pub(super) fn preflight_restore(&self, installation: &Path, directory: &Path) -> Result<bool> {
         self.validate(installation, directory)?;
         #[cfg(all(windows, not(test)))]
         {
-            self.check_live(&mut native::Native::new()?)
+            Ok(!self.check_live(&mut native::Native::new()?)?.is_empty())
         }
         #[cfg(any(not(windows), test))]
         {
@@ -664,7 +689,7 @@ impl Snapshot {
                     "Native integration preflight requires Windows".into(),
                 ));
             }
-            Ok(())
+            Ok(false)
         }
     }
     pub fn restore(&self, installation: &Path, directory: &Path) -> Result<()> {
@@ -1265,7 +1290,66 @@ impl Snapshot {
             || (!self.sealed && record.legacy && current.is_none())
             || (self.write_intent && !self.sealed && record.before.is_some())
     }
-    fn check_live(&self, backend: &mut impl Backend) -> Result<()> {
+    // ssInstall writes the 17-format menus before Inno copies the payload.
+    // Only recognize that complete intermediate state of a five-format upgrade.
+    // Unsealed keys with incomplete contents, other owners or different commands
+    // remain outside the rollback plan. Never infer ownership from a name alone.
+    fn completed_menu_bridge(
+        &self,
+        backend: &mut impl Backend,
+    ) -> Result<BTreeMap<String, KeyImage>> {
+        if self.sealed
+            || !self.write_intent
+            || !self.explorer
+            || self.launcher_bridge_snapshot()?.is_none()
+        {
+            return Err(repair("No complete format upgrade in progress"));
+        }
+        let legacy: BTreeSet<_> = fixed_keys_for(Profile::Legacy).into_iter().collect();
+        let uninstall = uninstall_key();
+        let mut added = BTreeMap::new();
+        for record in &self.keys {
+            let current = backend
+                .key(&record.key)?
+                .ok_or_else(|| repair("Incomplete registration during format upgrade"))?;
+            if legacy.contains(&record.key) {
+                if record.before.as_ref() != Some(&current) {
+                    return Err(repair(
+                        "Original registration security changed during format upgrade",
+                    ));
+                }
+            } else {
+                // legacy_projection already verified absence in the snapshot.
+                added.insert(record.key.clone(), current);
+            }
+        }
+        for record in &self.registry {
+            let expected = if record.key == uninstall {
+                &record.before
+            } else {
+                &record.expected
+            };
+            if backend.value(&record.key, &record.name)? != *expected {
+                return Err(repair(
+                    "Incomplete or changed registration during format upgrade",
+                ));
+            }
+        }
+        for record in &self.shortcuts {
+            if !files_equal(&backend.shortcut(record.legacy)?, &record.before)
+                || !directory_equal(
+                    &backend.shortcut_directory(record.legacy)?,
+                    &record.directory_before,
+                )
+                || backend.directory_other_entries(record.legacy)? != record.other_entries
+            {
+                return Err(repair("Shortcut changed during format upgrade"));
+            }
+        }
+        Ok(added)
+    }
+
+    fn check_live(&self, backend: &mut impl Backend) -> Result<BTreeMap<String, KeyImage>> {
         if backend.programs() != self.programs {
             return Err(repair("Start Menu location changed; retain recovery data"));
         }
@@ -1278,12 +1362,22 @@ impl Snapshot {
                 )));
             }
         }
+        let mut added = BTreeMap::new();
         for record in &self.keys {
-            if !self.key_admissible(record, &backend.key(&record.key)?) {
-                return Err(repair(format!(
-                    "Foreign or unsealed registry key/security retained: {}",
-                    record.key
-                )));
+            let current = backend.key(&record.key)?;
+            if !self.key_admissible(record, &current) {
+                if added.is_empty() {
+                    added = self.completed_menu_bridge(backend)?;
+                }
+                if !current
+                    .as_ref()
+                    .is_some_and(|image| added.get(&record.key) == Some(image))
+                {
+                    return Err(repair(format!(
+                        "Foreign or unsealed registry key/security retained: {}",
+                        record.key
+                    )));
+                }
             }
         }
         for record in &self.shortcuts {
@@ -1309,7 +1403,7 @@ impl Snapshot {
                 ));
             }
         }
-        Ok(())
+        Ok(added)
     }
     fn verify_unsealed_shortcut(
         &self,
@@ -1341,7 +1435,7 @@ impl Snapshot {
     fn restore_with(&self, backend: &mut impl Backend) -> Result<()> {
         self.validate_structure(&self.installation)?;
         // Crucially, nothing is written if any unrelated change already exists.
-        self.check_live(backend)?;
+        let added = self.check_live(backend)?;
         for record in &self.keys {
             if let Some(before) = &record.before
                 && backend.key(&record.key)?.is_none()
@@ -1355,6 +1449,11 @@ impl Snapshot {
         }
         for record in &self.registry {
             let current = backend.value(&record.key, &record.name)?;
+            if let Some(image) = added.get(&record.key)
+                && backend.key(&record.key)?.as_ref() != Some(image)
+            {
+                return Err(repair("Menu security changed immediately before restore"));
+            }
             if !self.value_admissible(record, &current) {
                 return Err(repair("Registry changed immediately before restore"));
             }
@@ -1367,7 +1466,11 @@ impl Snapshot {
         }
         for record in &self.keys {
             let current = backend.key(&record.key)?;
-            if !self.key_admissible(record, &current) {
+            if !self.key_admissible(record, &current)
+                && !current
+                    .as_ref()
+                    .is_some_and(|image| added.get(&record.key) == Some(image))
+            {
                 return Err(repair(
                     "Registry security changed immediately before restore",
                 ));
@@ -1379,7 +1482,15 @@ impl Snapshot {
             }
         }
         for record in self.keys.iter().rev() {
-            if record.before.is_none() && backend.key(&record.key)?.is_some() {
+            if record.before.is_none()
+                && let Some(current) = backend.key(&record.key)?
+            {
+                if added
+                    .get(&record.key)
+                    .is_some_and(|image| image != &current)
+                {
+                    return Err(repair("Menu changed before empty key removal"));
+                }
                 backend.delete_empty_key(&record.key)?;
             }
             if backend.key(&record.key)? != record.before {
@@ -1672,7 +1783,7 @@ mod native {
             std::slice::from_raw_parts(path, len)
         }));
         storage::plain_path(&path)?;
-        platform::verify_current_user_path(&path)?;
+        platform::verify_programs_parent(&path)?;
         Ok(path)
     }
     pub(super) struct Native {
@@ -1713,6 +1824,34 @@ mod native {
         }
         fn user_sid(&self) -> PSID {
             unsafe { (*self.token.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        }
+        fn classes_key(&self, parts: &[&str], link: &RawValue, access: u32) -> Result<RegKey> {
+            let mut text = ptr::null_mut();
+            if unsafe { ConvertSidToStringSidW(self.user_sid(), &mut text) } == 0 {
+                return Err(last_error());
+            }
+            let _memory = Local(text.cast());
+            let length = (0..256)
+                .find(|i| unsafe { *text.add(*i) == 0 })
+                .ok_or_else(|| security("TokenUser SID exceeds bound"))?;
+            let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(text, length) })
+                .map_err(|_| security("Invalid TokenUser SID"))?;
+            let hive = classes_hive(parts, link, &sid)?;
+            let mut handle = ptr::null_mut();
+            check(unsafe {
+                RegOpenKeyExW(
+                    HKEY_USERS,
+                    wide(hive).as_ptr(),
+                    REG_OPTION_OPEN_LINK,
+                    access | KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+                    &mut handle,
+                )
+            })?;
+            let key = RegKey(handle);
+            if Self::read_raw(key.0, "SymbolicLinkValue")?.is_some() {
+                return Err(security("Unexpected classes hive link"));
+            }
+            Ok(key)
         }
         fn path(&self, legacy: bool) -> PathBuf {
             if legacy {
@@ -1761,12 +1900,10 @@ mod native {
                 }
                 check(result)?;
                 let key = RegKey(handle);
-                if Self::read_raw(key.0, "SymbolicLinkValue")?.is_some() {
-                    return Err(security(
-                        "Registry symbolic-link or ambiguous link marker refused",
-                    ));
-                }
-                owned = Some(key);
+                owned = Some(match Self::read_raw(key.0, "SymbolicLinkValue")? {
+                    Some(link) => self.classes_key(&components[..=index], &link, wanted)?,
+                    None => key,
+                });
             }
             Ok(owned)
         }
@@ -2346,6 +2483,34 @@ mod native {
 mod tests {
     use super::*;
     use crate::updater::test_support::{self, fs};
+
+    #[test]
+    fn classes_alias_must_match_the_current_users_exact_hive() {
+        let parts = ["Software", "Classes"];
+        let sid = "S-1-5-21-1001";
+        let mut link = RawValue {
+            kind: 6,
+            bytes: r"\Registry\User\S-1-5-21-1001_CLASSES"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        };
+        assert_eq!(
+            classes_hive(&parts, &link, sid).unwrap(),
+            format!("{sid}_Classes")
+        );
+        assert!(classes_hive(&parts, &link, "S-1-5-21-1002").is_err());
+        assert!(classes_hive(&["Software", "Classes", "Other"], &link, sid).is_err());
+        assert!(classes_hive(&["Software", "Other"], &link, sid).is_err());
+        link.kind = 1;
+        assert!(classes_hive(&parts, &link, sid).is_err());
+        link.kind = 6;
+        link.bytes.push(0);
+        assert!(classes_hive(&parts, &link, sid).is_err());
+        link.bytes.push(0);
+        assert!(classes_hive(&parts, &link, sid).is_err());
+    }
+
     #[derive(Clone)]
     struct MemoryBackend {
         programs: PathBuf,
@@ -2593,6 +2758,44 @@ mod tests {
             }
         }
         (directory, installation, memory)
+    }
+
+    #[test]
+    fn interrupted_copy_only_reverts_the_complete_owned_registration() {
+        let (_directory, app, mut memory) = legacy_fixture();
+        let original = memory.clone();
+        let snapshot = begin(&mut memory, &app, true);
+        // Setup has written the static registrations but has not touched the
+        // uninstall entry or Start Menu link yet.
+        memory.install(&app, true, "0.6.0");
+        memory.files = original.files.clone();
+        memory.directories = original.directories.clone();
+        memory.writes = 0;
+        let mut partial = memory.clone();
+        partial
+            .values
+            .remove(&(menu_key(".apng"), "OwnerId".into()));
+        assert!(snapshot.restore_with(&mut partial).is_err());
+        assert_eq!(partial.writes, 0);
+        let mut changed = memory.clone();
+        changed.values.insert(
+            (format!(r"{}\command", menu_key(".heic")), "".into()),
+            RawValue::sz("other"),
+        );
+        assert!(snapshot.restore_with(&mut changed).is_err());
+        assert_eq!(changed.writes, 0);
+        let mut missing = memory.clone();
+        missing.keys.remove(&menu_key(".tif"));
+        assert!(snapshot.restore_with(&mut missing).is_err());
+        assert_eq!(missing.writes, 0);
+        let mut stale = snapshot.clone();
+        stale.write_intent = false;
+        assert!(stale.restore_with(&mut memory).is_err());
+        assert_eq!(memory.writes, 0);
+        assert_eq!(snapshot.check_live(&mut memory).unwrap().len(), 24);
+        snapshot.restore_with(&mut memory).unwrap();
+        assert_eq!(memory.values, original.values);
+        assert_eq!(memory.keys, original.keys);
     }
 
     #[test]

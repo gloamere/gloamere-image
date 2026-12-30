@@ -8,6 +8,8 @@ use std::{
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod windows;
+#[cfg(all(windows, not(test)))]
+pub(super) use windows::verify_programs_parent;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilePermissions {
@@ -307,13 +309,14 @@ pub fn installer_arguments(installation: &Path, log: &Path) -> Vec<std::ffi::OsS
     args.push(logfile);
     args
 }
-pub fn reboot_operations_clear() -> Result<bool> {
+pub fn reboot_operations_clear(installation: &Path) -> Result<bool> {
     #[cfg(all(windows, not(test)))]
     {
-        windows::reboot_operations_clear()
+        windows::reboot_operations_clear(installation)
     }
     #[cfg(any(not(windows), test))]
     {
+        let _ = installation;
         Ok(true)
     } // Controlled filesystem fixture adapter only; no EXE execution on this platform.
 }

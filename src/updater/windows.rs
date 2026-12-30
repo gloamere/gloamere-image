@@ -223,6 +223,17 @@ pub fn restore_sddl(path: &Path, sddl: &str) -> Result<()> {
     Ok(())
 }
 pub fn verify_owner(path: &Path) -> Result<()> {
+    verify_path_access(path, false)
+}
+
+/// Programs is a shared shell container. The actual product group and shortcut
+/// are checked separately with the full private writer policy.
+pub fn verify_programs_parent(path: &Path) -> Result<()> {
+    storage::plain_path(path)?;
+    verify_path_access(path, true)
+}
+
+fn verify_path_access(path: &Path, shared_parent: bool) -> Result<()> {
     let mut token = ptr::null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err(os_error());
@@ -308,7 +319,9 @@ pub fn verify_owner(path: &Path) -> Result<()> {
             return Err(os_error());
         }
         let header = unsafe { &*ace.cast::<ACE_HEADER>() };
-        if header.AceType == 1 {
+        if header.AceType == 1
+            || (shared_parent && u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0)
+        {
             continue;
         } // A deny entry does not expand access.
         if !matches!(header.AceType, 0 | 4 | 5 | 9 | 11) {
@@ -524,6 +537,7 @@ fn read_registry(root: HKEY, key: &str, name: &str) -> Result<(u32, Option<Vec<u
     if code != 0 || size > 65536 {
         return Err(UpdateError::Security("登记快照无法读取或过大".into()));
     }
+    let original_kind = kind;
     let mut bytes = vec![0u8; size as usize];
     let code = unsafe {
         RegQueryValueExW(
@@ -538,7 +552,9 @@ fn read_registry(root: HKEY, key: &str, name: &str) -> Result<(u32, Option<Vec<u
     if code != 0 {
         return Err(std::io::Error::from_raw_os_error(code as i32).into());
     }
-    bytes.truncate(size as usize);
+    if kind != original_kind || bytes.len() != size as usize {
+        return Err(UpdateError::Security("读取期间登记项发生变化".into()));
+    }
     Ok((kind, Some(bytes)))
 }
 pub fn capture_integration(installation: &Path) -> Result<IntegrationSnapshot> {
@@ -572,13 +588,25 @@ pub fn restore_integration(snapshot: &IntegrationSnapshot, installation: &Path) 
     }
     Ok(())
 }
-pub fn reboot_operations_clear() -> Result<bool> {
-    let (_, bytes) = read_registry(
+pub fn reboot_operations_clear(installation: &Path) -> Result<bool> {
+    let (kind, bytes) = read_registry(
         HKEY_LOCAL_MACHINE,
         "SYSTEM\\CurrentControlSet\\Control\\Session Manager",
         "PendingFileRenameOperations",
     )?;
-    Ok(bytes.is_none_or(|b| b.iter().all(|x| *x == 0)))
+    let Some(bytes) = bytes else { return Ok(true) };
+    if kind != REG_MULTI_SZ {
+        return Ok(false);
+    }
+    let state = current_user_update_root()?;
+    let programs = known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Programs)?;
+    let app = state
+        .parent()
+        .ok_or_else(|| UpdateError::Security("更新目录无父路径".into()))?;
+    Ok(super::super::reboot::unrelated_deletions(
+        &bytes,
+        &[installation, app, &programs],
+    ))
 }
 
 pub fn metered_network() -> bool {
@@ -838,17 +866,17 @@ pub fn pin_directories(path: &Path) -> Result<Vec<File>> {
 }
 
 pub fn current_user_update_root() -> Result<PathBuf> {
-    use windows_sys::Win32::{
-        System::Com::CoTaskMemFree,
-        UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
-    };
+    Ok(
+        known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)?
+            .join("LightImageTool/updater-state"),
+    )
+}
+fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf> {
+    use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::SHGetKnownFolderPath};
     let mut text = ptr::null_mut();
-    let result =
-        unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, ptr::null_mut(), &mut text) };
+    let result = unsafe { SHGetKnownFolderPath(id, 0, ptr::null_mut(), &mut text) };
     if result < 0 || text.is_null() {
-        return Err(UpdateError::Security(
-            "不能解析当前用户 LocalAppData".into(),
-        ));
+        return Err(UpdateError::Security("不能解析当前用户的系统目录".into()));
     }
     let mut length = 0;
     unsafe {
@@ -857,10 +885,9 @@ pub fn current_user_update_root() -> Result<PathBuf> {
         }
     }
     let path = if length < 32768 {
-        Ok(PathBuf::from(String::from_utf16_lossy(unsafe {
-            std::slice::from_raw_parts(text, length)
-        }))
-        .join("LightImageTool/updater-state"))
+        String::from_utf16(unsafe { std::slice::from_raw_parts(text, length) })
+            .map(PathBuf::from)
+            .map_err(|_| UpdateError::Security("无效的系统目录名称".into()))
     } else {
         Err(UpdateError::Security("用户目录路径过长".into()))
     };

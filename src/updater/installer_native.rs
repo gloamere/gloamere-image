@@ -462,6 +462,7 @@ fn reconcile_previous(state: &Path, installation: &Path) -> Result<()> {
     };
     match previous.journal.phase {
         Phase::Committed | Phase::RolledBack => Ok(()),
+        Phase::RepairRequired => previous.retry_interrupted_format_upgrade(),
         Phase::Preparing | Phase::Prepared | Phase::Installing | Phase::RollingBack => {
             previous.rollback("Previous Setup was interrupted; verified recovery before retry")
         }
@@ -549,7 +550,7 @@ impl Transaction {
             helper,
             package,
             explorer,
-            platform::reboot_operations_clear,
+            || platform::reboot_operations_clear(installation),
         )
     }
     // Keep the real production probe as the default; injection is private and
@@ -811,7 +812,7 @@ impl Transaction {
                 native_file_unlocked(&p)?;
             }
         }
-        if !platform::reboot_operations_clear()? {
+        if !platform::reboot_operations_clear(&self.journal.installation)? {
             return Err(repair("Restart operations appeared before install"));
         }
         let target = self
@@ -870,7 +871,7 @@ impl Transaction {
         if self.journal.phase != Phase::Installing {
             return Err(refused("Setup state is not installing"));
         }
-        if !platform::reboot_operations_clear()? {
+        if !platform::reboot_operations_clear(&self.journal.installation)? {
             return self.block("Pending or unknown restart operations; no automatic restore");
         }
         // Removed legacy files are known preimages, never wildcard deletion.
@@ -928,6 +929,48 @@ impl Transaction {
         self.persist()?;
         Err(repair(message))
     }
+    // Older Setup helpers stopped on the first new format menu when file copy
+    // failed. A new Setup may retry that specific repair only after proving the
+    // exact intermediate registration and the original pre-copy file layout.
+    fn retry_interrupted_format_upgrade(&mut self) -> Result<()> {
+        let j = &self.journal;
+        if j.phase != Phase::RepairRequired
+            || !j.bootstrap
+            || j.health_attempted
+            || j.previous_version.is_none()
+            || !j
+                .failure
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("Integration recovery preflight failed:"))
+            || !j
+                .integration
+                .preflight_restore(&j.installation, &self.directory)?
+        {
+            return Err(repair("Previous installation requires explicit repair"));
+        }
+        let mut launcher_verified = false;
+        for file in &j.files {
+            let current =
+                file_identity_optional(&storage::owned_join(&j.installation, &file.path)?)?;
+            if file.path == LAUNCHER {
+                launcher_verified = file.before.is_some()
+                    && file.after.as_ref() == Some(&j.helper)
+                    && current == file.after;
+            } else if current != file.before
+                && (file.generated || current.is_some() || file.after.is_none())
+            {
+                return Err(repair("Installation changed after interrupted file copy"));
+            }
+        }
+        if !launcher_verified {
+            return Err(repair("Cannot verify interrupted bootstrap launcher"));
+        }
+        // No durable transition until rollback repeats all normal guards,
+        // including backup hashes, restart state and integration preflight.
+        self.journal.phase = Phase::Installing;
+        self.rollback("Verified interrupted format upgrade before Setup retry")
+    }
+
     fn rollback(&mut self, reason: &str) -> Result<()> {
         if matches!(
             self.journal.phase,
@@ -940,7 +983,9 @@ impl Transaction {
             self.journal.failure = Some(reason.into());
             return self.persist();
         }
-        if !self.journal.reboot_clear || !platform::reboot_operations_clear()? {
+        if !self.journal.reboot_clear
+            || !platform::reboot_operations_clear(&self.journal.installation)?
+        {
             return self.block("Restart operations cannot be excluded; retain snapshot for repair");
         }
         self.verify_backups()?;
@@ -1177,7 +1222,7 @@ pub fn recover_before_launch_locked(installation: &Path) -> Result<Startup> {
             Ok(Startup::Ready)
         }
         Phase::PendingHealth if !txn.journal.health_attempted => {
-            if !platform::reboot_operations_clear()? {
+            if !platform::reboot_operations_clear(installation)? {
                 return txn.block(
                     "Pending restart operations detected before health launch; preserve snapshot",
                 );
@@ -1240,7 +1285,7 @@ pub fn record_setup_exit(installation: &Path, code: i32) -> Result<()> {
     let _locks = acquire_locks(&state)?;
     let mut txn = active(&state, installation)?
         .ok_or_else(|| repair("Setup returned without a persistent transaction"))?;
-    if code == 3010 || !platform::reboot_operations_clear()? {
+    if code == 3010 || !platform::reboot_operations_clear(installation)? {
         return txn.block(
             "Setup requested restart or pending rename operations are ambiguous; preserve snapshot",
         );
@@ -1288,7 +1333,7 @@ pub fn confirm_health(
     {
         return Err(refused("Native health report is incomplete or mismatched"));
     }
-    if !platform::reboot_operations_clear()? {
+    if !platform::reboot_operations_clear(installation)? {
         return txn
             .block("Pending restart operations detected before health commit; preserve snapshot");
     }

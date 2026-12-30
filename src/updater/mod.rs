@@ -1,5 +1,5 @@
 //! Opt-in updater. Production activation is deliberately impossible in this
-//! development candidate: no deployment trust root or IP HTTPS service is provisioned.
+//! development candidate: no approved public trust bundle is embedded.
 pub mod client;
 pub mod engine;
 pub mod installer_native;
@@ -11,6 +11,8 @@ pub mod platform;
 pub(crate) mod private_paths;
 #[cfg(windows)]
 mod private_publish;
+#[cfg(any(windows, test))]
+mod reboot;
 pub mod recovery;
 pub mod storage;
 #[cfg(test)]
@@ -19,7 +21,7 @@ mod test_support;
 pub const PRODUCT_ID: &str = "9CCB6F43-7782-4F69-9E91-67C6D144737B";
 pub const UPDATER_PROTOCOL: u32 = 1;
 pub const LAUNCHER_PROTOCOL: u32 = 1;
-pub const PRODUCTION_DISABLED_REASON: &str = "正式更新尚未开放：IP HTTPS 更新源、可信发布根及 Windows 安装恢复验收尚未配置完成。不会联网下载或自动安装。";
+pub const PRODUCTION_DISABLED_REASON: &str = "当前安装包未配置可信的发布公钥，不会联网检查、下载或自动安装。启用在线更新需要先安装带有正式公钥的版本。";
 
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {

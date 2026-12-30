@@ -297,6 +297,24 @@ class PrivatePathContracts(unittest.TestCase):
                 # READ|WRITE sharing for byte-range lock contention semantics.
                 self.assertEqual(int(sharing), 3 if name == "PinExistingNativeLock" else 1)
 
+    def test_file_copy_only_allows_write_sharing_on_the_verified_install_leaf(self):
+        pin = routine(RECOVERY, "PinNativeAncestors")
+        self.assertIn("(J = 0) and (Path = RemoveBackslashUnlessRoot(ExpandConstant('{app}')))", pin)
+        self.assertIn("(Path <> NativeState)", pin)
+        self.assertIn("end else NativeKeepPin(Handle)", pin)
+        copy = routine(RECOVERY, "NativeAllowPayloadRename")
+        self.assertIn("if NativeAppPin = 0 then Exit", copy)
+        self.assertIn("Path := RemoveBackslashUnlessRoot(ExpandConstant('{app}'))", copy)
+        opened = copy.index("CreateFileW(Path, $20081, 3, 0, 3, $02200000, 0)")
+        audited = copy.index("NativeVerifyHandleSecurity(Handle, Path, True, False)", opened)
+        closed = copy.index("CloseHandle(NativeAppPin)", audited)
+        self.assertIn("NativeAppPin := Handle", copy[closed:])
+        self.assertEqual(copy.count("NativeVerifyHandleType(Handle, Path, True)"), 2)
+        self.assertIn("not NativeAllowPayloadRename", routine(RECOVERY, "RecoveryStart"))
+        finish = routine(RECOVERY, "RecoveryInstalled")
+        self.assertLess(finish.index("PinNativeAncestors"), finish.index("NativeCommand('pending-health'"))
+        self.assertIn("CloseHandle(NativeAppPin)", routine(RECOVERY, "ReleaseNativeLocks"))
+
     def test_raced_creation_reopens_nofollow_and_audits_before_use(self):
         code = routine(RECOVERY, "EnsureNativeProductDirectory")
         self.assertIn("or not AllowCreate", code)

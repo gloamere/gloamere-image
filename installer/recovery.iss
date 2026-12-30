@@ -31,7 +31,7 @@ const
   NativeLauncherMaxBytes = 536870912;
 var
   NativeHelper, NativePlan, NativeState, NativeLaunchError, NativeAcquireError, NativeVerifiedLauncherHash: String;
-  NativeMaintenance, NativeSessions, NativeStampPin, NativeLauncherPin: THandle;
+  NativeMaintenance, NativeSessions, NativeStampPin, NativeLauncherPin, NativeAppPin: THandle;
   NativePathPins: array of THandle;
   NativeUserBuffer, NativeUserSid, NativeSystemSid, NativeAdminsSid, NativeTrustedInstallerSid: UINT_PTR;
   NativeNewDescriptor, NativeNewAcl: UINT_PTR;
@@ -144,6 +144,7 @@ procedure ReleaseNativeLocks;
 var I: Integer;
 begin
   ReleaseNativeBootstrapPins;
+  if NativeAppPin <> 0 then begin CloseHandle(NativeAppPin); NativeAppPin := 0; end;
   if NativeSessions <> 0 then begin CloseHandle(NativeSessions); NativeSessions := 0; end;
   if NativeMaintenance <> 0 then begin CloseHandle(NativeMaintenance); NativeMaintenance := 0; end;
   for I := GetArrayLength(NativePathPins)-1 downto 0 do CloseHandle(NativePathPins[I]);
@@ -439,7 +440,11 @@ begin
          not NativeVerifyHandleType(Handle, Path, True) then begin
         CloseHandle(Handle); Exit;
       end;
-      NativeKeepPin(Handle);
+      if (J = 0) and (Path = RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) and
+         (Path <> NativeState) and (Path <> ExpandConstant('{localappdata}\LightImageTool')) then begin
+        if NativeAppPin <> 0 then CloseHandle(NativeAppPin);
+        NativeAppPin := Handle;
+      end else NativeKeepPin(Handle);
     end;
     Result := True;
   finally
@@ -645,12 +650,36 @@ begin
   end;
 end;
 
+// MoveFileW opens the destination directory for FILE_ADD_FILE. Only the
+// private installation leaf needs write sharing during Inno's file copy.
+// Overlap the handles so the directory can never be renamed or deleted.
+function NativeAllowPayloadRename: Boolean;
+var Path: String; Handle: THandle;
+begin
+  Result := False;
+  if NativeAppPin = 0 then Exit;
+  Path := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  Handle := CreateFileW(Path, $20081, 3, 0, 3, $02200000, 0);
+  if Handle = THandle(-1) then begin
+    Result := NativeWindowsRefusal('Cannot pin installation directory for file copy', DLLGetLastError); Exit;
+  end;
+  if not NativeVerifyHandleType(Handle, Path, True) or
+     not NativeVerifyHandleSecurity(Handle, Path, True, False) or
+     not NativeVerifyHandleType(Handle, Path, True) then begin
+    CloseHandle(Handle); Exit;
+  end;
+  CloseHandle(NativeAppPin);
+  NativeAppPin := Handle;
+  Result := True;
+end;
+
 procedure RecoveryStart;
 var Code: Integer;
 begin
   if not RecoveryReady or not NativeCommand('begin', Code) or (Code <> 0) then
     RaiseException('Cannot durably begin installation. Preserve the native recovery journal.');
-  if not PinNativeAncestors(ExpandConstant('{app}')) then
+  if not PinNativeAncestors(RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) or
+     not NativeAllowPayloadRename then
     RaiseException('Installation directory changed before file copy.');
   RecoveryStarted := True;
 end;
@@ -658,6 +687,8 @@ end;
 procedure RecoveryInstalled;
 var Code: Integer;
 begin
+  if not PinNativeAncestors(RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) then
+    RaiseException('Cannot revalidate installation directory after file copy.');
   if not NativeCommand('pending-health', Code) or (Code <> 0) then
     RaiseException('Installed files or registration did not pass readback. Preserve the native recovery journal.');
   NativePendingHealth := True;

@@ -2,10 +2,17 @@ use super::*;
 impl ImageApp {
     pub(super) fn update_settings_ui(&mut self, ui: &mut egui::Ui) {
         use light_image_tool::updater::client::State;
-        let offline =
-            matches!(self.updater.state, State::Disabled(_)) && !self.updater.is_configured();
+        let offline = !self.updater.is_configured();
+        dialog_ui::field_label(
+            ui,
+            concat!(
+                "当前版本  ",
+                env!("CARGO_PKG_VERSION"),
+                "   ·   Windows x64"
+            ),
+        );
         if offline {
-            dialog_ui::note(ui, "此版本未开启在线更新，不会联网下载或自动安装。")
+            dialog_ui::note(ui, "在线更新尚未开放。下方偏好仅保存在本机，不会发起下载。")
                 .on_hover_text(self.updater.state.text());
         } else {
             dialog_ui::note(ui, self.updater.state.text());
@@ -14,12 +21,23 @@ impl ImageApp {
             ui,
             dialog_ui::Tone::Secondary,
             "检查更新",
-            !offline && !matches!(self.updater.state, State::Ready { .. }),
+            !offline
+                && !matches!(
+                    self.updater.state,
+                    State::Ready { .. }
+                        | State::Checking
+                        | State::Downloading { .. }
+                        | State::Installing
+                        | State::PendingHealth
+                        | State::WaitingExit(_)
+                ),
         )
         .on_disabled_hover_text(if offline {
-            "当前版本没有可用的在线更新源"
-        } else {
+            "此版本未配置正式发布公钥"
+        } else if matches!(self.updater.state, State::Ready { .. }) {
             "已有通过校验的更新，请先取消或正常退出安装"
+        } else {
+            "已有更新任务正在进行"
         })
         .on_hover_text("手动检查不会自动下载")
         .clicked()
@@ -66,13 +84,13 @@ impl ImageApp {
         let mut models = self.updater.preferences.automatic_installed_model_updates;
         if ui.checkbox(&mut models, "自动更新已安装的模型").changed() {
             self.updater.set_model_updates(models);
-            if models {
+            if models && !offline {
                 self.model_updater.request();
             } else {
                 self.model_updater.pause();
             }
         }
-        if models {
+        if models && !offline {
             ui.checkbox(
                 &mut self.model_updater.allow_metered_once,
                 "本次允许在计费或费用未知的网络下载模型",

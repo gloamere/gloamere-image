@@ -485,7 +485,7 @@ impl Transaction {
             Phase::Prepared => Ok(()),
             Phase::Installing => {
                 if self.journal.reboot_safety == RebootSafety::Pending
-                    || !platform::reboot_operations_clear()?
+                    || !platform::reboot_operations_clear(&self.journal.installation)?
                 {
                     self.journal.phase = Phase::RepairRequired;
                     self.journal.failure =
