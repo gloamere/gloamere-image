@@ -145,7 +145,18 @@ fn capture(state: &Path, installation: &Path, name: &str) -> Result<Option<Inten
     if fs::read_to_string(directory.join(OWNER))? != PRODUCT_ID {
         return Err(refused("Retention owner differs"));
     }
-    let journal: Journal = storage::read_json(&directory.join("journal.json"))?;
+    let journal_path = directory.join("journal.json");
+    if !journal_path.try_exists()? {
+        // Early Setup builds could stop after writing just the owner marker.
+        // Preserve it without granting deletion authority or blocking unrelated
+        // terminal snapshots. Missing journals with any other file still fail.
+        let (files, dirs) = paths(&directory)?;
+        if files.len() == 1 && files.contains(OWNER) && dirs.len() == 1 && dirs.contains("") {
+            return Ok(None);
+        }
+        return Err(refused("Incomplete recovery snapshot; retention preserved"));
+    }
+    let journal: Journal = storage::read_json(&journal_path)?;
     if journal.installation != installation
         || !matches!(journal.phase, Phase::Committed | Phase::RolledBack)
     {

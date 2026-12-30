@@ -706,8 +706,8 @@ impl Transaction {
                 .as_nanos()
         );
         let directory = state.join(&transaction);
-        let _new_directory_pins = platform::create_private_data_directory_new(&directory)?;
-        storage::atomic_bytes(&directory.join("PRODUCT-OWNER.txt"), PRODUCT_ID.as_bytes())?;
+        // Inspect the shell integration before allocating a transaction. An
+        // inadmissible menu must not leave a marker with no recovery journal.
         let snapshot =
             integration::Snapshot::capture(installation, &directory, explorer, &plan.version)?;
         let snapshot = if let Some(legacy) = snapshot.launcher_bridge_snapshot()? {
@@ -723,6 +723,8 @@ impl Transaction {
         } else {
             snapshot
         };
+        let _new_directory_pins = platform::create_private_data_directory_new(&directory)?;
+        storage::atomic_bytes(&directory.join("PRODUCT-OWNER.txt"), PRODUCT_ID.as_bytes())?;
         let mut pins = platform::pin_directories(&directory)?;
         let mut existing = installation;
         while !existing.exists() {
@@ -2421,6 +2423,31 @@ mod tests {
             transactions.push(t);
         }
         (f, transactions)
+    }
+    #[test]
+    fn retention_preserves_abandoned_preflight_markers_without_blocking_valid_sets() {
+        let (f, transactions) = retention_fixture();
+        let current = &transactions[2].journal;
+        let orphan = f.state.join("installer-0-1");
+        let _pin = platform::create_private_data_directory_new(&orphan).unwrap();
+        let owner = orphan.join("PRODUCT-OWNER.txt");
+        storage::atomic_bytes(&owner, PRODUCT_ID.as_bytes()).unwrap();
+        let unexpected = orphan.join("unclassified.bin");
+        fs::write(&unexpected, b"keep").unwrap();
+        assert!(retention::run(&f.state, current).is_err());
+        assert_eq!(fs::read(&unexpected).unwrap(), b"keep");
+        fs::remove_file(unexpected).unwrap();
+        retention::run(&f.state, current).unwrap();
+        assert_eq!(fs::read_to_string(&owner).unwrap(), PRODUCT_ID);
+        assert!(!transactions[0].directory.exists());
+        assert!(
+            !f.state
+                .join("installer-retention/installer-0-1.json")
+                .exists()
+        );
+        for t in &transactions[1..] {
+            t.verify_backups().unwrap();
+        }
     }
     #[test]
     fn retention_keeps_active_and_previous_exact_terminal_sets() {
