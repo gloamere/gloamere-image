@@ -51,6 +51,9 @@ enum Done {
     Open(Arc<Pixels>),
     Pin(Arc<Pixels>, Option<Bounds>),
     Read(Arc<Pixels>),
+    CopyText(Arc<Pixels>),
+    Codes(Arc<Pixels>),
+    Refreshed(capture::Desktop, Arc<Pixels>),
     Roll(Bounds, Bounds),
     WithWarning(Box<Done>, String),
 }
@@ -95,14 +98,37 @@ fn finish(
     Ok(done)
 }
 
+#[derive(Default)]
+struct RecentRegions(Vec<Bounds>);
+
+impl RecentRegions {
+    fn record(&mut self, area: Bounds) {
+        self.0.retain(|previous| *previous != area);
+        self.0.insert(0, area);
+        self.0.truncate(8);
+    }
+
+    fn for_desktop(&self, base: Bounds) -> Vec<Zone> {
+        self.0
+            .iter()
+            .filter_map(|&area| {
+                let z = base.local(area)?;
+                (base.crop(z) == area).then_some(z)
+            })
+            .collect()
+    }
+}
+
+type WindowResult = (Result<Done>, Option<Bounds>);
+
 struct Window {
     id: egui::ViewportId,
     builder: egui::ViewportBuilder,
     content: Arc<Mutex<Content>>,
     painted: Arc<AtomicBool>,
     created: Instant,
-    result: mpsc::Receiver<Result<Done>>,
-    tx: mpsc::SyncSender<Result<Done>>,
+    result: mpsc::Receiver<WindowResult>,
+    tx: mpsc::SyncSender<WindowResult>,
 }
 enum Content {
     Still(Box<overlay::Overlay>),
@@ -125,7 +151,22 @@ impl Window {
             tx,
         }
     }
-    fn show(&self, ctx: &egui::Context) {
+    fn show(&mut self, ctx: &egui::Context) {
+        // A hidden viewport may stop repainting. The root can finish placement
+        // even if the picker has not received its first UI callback.
+        if self.builder.visible == Some(false)
+            && let Content::Still(view) = &mut *lock(&self.content)
+        {
+            match view.present(ctx, self.id) {
+                Ok(true) => self.builder.visible = Some(true),
+                Ok(false) => ctx.request_repaint_after(Duration::from_millis(4)),
+                Err(e) => {
+                    let _ = self.tx.try_send((Err(e), None));
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+        }
         let handle = Arc::downgrade(&self.content);
         let painted = self.painted.clone();
         let tx = self.tx.clone();
@@ -149,8 +190,16 @@ impl Window {
                 Ok(Some(done)) => Ok(done),
                 Err(e) => Err(e),
             };
+            let area = match &*state {
+                Content::Still(view)
+                    if result.as_ref().is_ok_and(|d| !matches!(d, Done::Cancel)) =>
+                {
+                    view.selected_bounds()
+                }
+                _ => None,
+            };
             *state = Content::Closed;
-            let _ = tx.try_send(result);
+            let _ = tx.try_send((result, area));
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Visible(false));
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
@@ -168,6 +217,7 @@ pub(super) struct Capture {
     pending: Option<(Scope, Instant)>,
     temporarily_hidden: Option<host::HiddenViewer>,
     probe: Option<probe::Probe>,
+    pub(super) overlay_preview: Option<Box<overlay::Preview>>,
     shot: Option<Task<Still>>,
     other: Option<Task<Done>>,
     window: Option<Window>,
@@ -175,6 +225,7 @@ pub(super) struct Capture {
     serial: u64,
     panel: Option<panel::Page>,
     history: panel::History,
+    recent: RecentRegions,
     held: Option<retry::Held>,
     pub tray_minimized: bool,
     pub tray_probe: Option<Arc<std::sync::atomic::AtomicU8>>,
@@ -307,14 +358,44 @@ impl Capture {
             return;
         }
         self.escape();
-        self.pending = Some((
-            scope,
-            Instant::now() + Duration::from_millis(delay as u64 * 1000 + 150),
-        ));
+        self.pending = Some((scope, Instant::now() + Duration::from_secs(delay.into())));
         ctx.request_repaint();
     }
+
+    fn start_shot(&mut self, ctx: &egui::Context, scope: Scope) {
+        self.pending = None;
+        let probe = self.probe.as_mut().map(probe::Probe::scene);
+        let hidden = self.temporarily_hidden.is_some();
+        self.shot = Some(Task::spawn(ctx, move |t| {
+            if hidden {
+                capture::wait_for_compositor()?;
+            }
+            t.check()?;
+            if let Some(scene) = probe {
+                scene.image.prepare_display(t)?;
+                return Ok(scene);
+            }
+            let desktop = capture::desktop()?;
+            let base = if scope == Scope::Display
+                || scope == Scope::Pick && desktop.all.checked_bytes().is_err()
+            {
+                desktop.screen(desktop.cursor)
+            } else {
+                desktop.all
+            };
+            let image = Arc::new(capture::grab(base)?);
+            image.prepare_display_with_alpha(t, Some(false))?;
+            Ok(Still {
+                desktop,
+                base,
+                image,
+                mode: scope,
+            })
+        }));
+    }
+
     fn poll(&mut self, ctx: &egui::Context) -> Result<Option<Done>> {
-        if let Some((scope, at)) = self.pending {
+        if let Some((_, at)) = self.pending {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.pending = None;
                 return Ok(Some(Done::Cancel));
@@ -339,32 +420,11 @@ impl Capture {
                         });
                 }
                 ctx.request_repaint_after(remaining.min(Duration::from_millis(95)));
-                return Ok(None);
+            } else {
+                // Only logic has the native window handle to prepare a capture.
+                ctx.request_repaint();
             }
-            self.pending = None;
-            let probe = self.probe.as_mut().map(probe::Probe::scene);
-            self.shot = Some(Task::spawn(ctx, move |t| {
-                if let Some(scene) = probe {
-                    scene.image.prepare_display(t)?;
-                    return Ok(scene);
-                }
-                let desktop = capture::desktop()?;
-                let base = if scope == Scope::Display
-                    || scope == Scope::Pick && desktop.all.checked_bytes().is_err()
-                {
-                    desktop.screen(desktop.cursor)
-                } else {
-                    desktop.all
-                };
-                let image = Arc::new(capture::grab(base)?);
-                image.prepare_display(t)?;
-                Ok(Still {
-                    desktop,
-                    base,
-                    image,
-                    mode: scope,
-                })
-            }));
+            return Ok(None);
         }
         if let Some(task) = &self.other
             && let Some(value) = task.poll(ctx)
@@ -372,18 +432,27 @@ impl Capture {
             self.other = None;
             return value.map(Some);
         }
-        if let Some(task) = &self.shot
-            && let Some(value) = task.poll(ctx)
-        {
+        if let Some(task) = &self.shot {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.shot = None;
+                return Ok(Some(Done::Cancel));
+            }
+            let Some(value) = task.poll(ctx) else {
+                ctx.request_repaint_after(Duration::from_millis(6));
+                return Ok(None);
+            };
             self.shot = None;
             self.serial += 1;
+            let still = value?;
+            let recent = self.recent.for_desktop(still.base);
             let mut overlay = overlay::Overlay::new(
                 ctx,
-                value?,
+                still,
                 &self.options,
                 self.archive().map(|v| v.0),
                 self.serial,
             )?;
+            overlay.recent = recent;
             if self.probe.is_some() {
                 overlay.pin_after_placement();
             }
@@ -394,8 +463,11 @@ impl Capture {
                 builder,
             ));
         }
-        if let Some(w) = &self.window {
-            if let Ok(done) = w.result.try_recv() {
+        if let Some(w) = &mut self.window {
+            if let Ok((done, area)) = w.result.try_recv() {
+                if let Some(area) = area {
+                    self.recent.record(area);
+                }
                 ctx.send_viewport_cmd_to(w.id, egui::ViewportCommand::Close);
                 self.window = None;
                 ctx.request_repaint();
@@ -415,7 +487,7 @@ impl Capture {
             } else {
                 // A deferred viewport gets its native window on the next event.
                 // Nothing else may wake the event loop while the viewer is cloaked.
-                if !w.painted.load(Ordering::Relaxed) {
+                if w.builder.visible == Some(false) || !w.painted.load(Ordering::Relaxed) {
                     if w.created.elapsed() >= Duration::from_secs(5) {
                         ctx.send_viewport_cmd_to(w.id, egui::ViewportCommand::Close);
                         self.window = None;
@@ -505,30 +577,30 @@ impl ImageApp {
         if self.capture.temporarily_hidden.is_some() {
             return;
         }
-        let guard = if let Some((scope, at)) = self.capture.pending {
+        let guard = if let Some((_, at)) = self.capture.pending {
             let remaining = at.saturating_duration_since(Instant::now());
-            if remaining > Duration::from_millis(225) {
+            if !remaining.is_zero() {
+                ctx.request_repaint_after(remaining);
                 return;
             }
-            let result = host::HiddenViewer::prepare(
+            host::HiddenViewer::prepare(
                 frame,
                 ctx,
                 self.capture.options.hide_viewer,
                 self.capture.tray_minimized,
-            );
-            if matches!(result, Ok(Some(_))) {
-                let settle = remaining.max(Duration::from_millis(135));
-                self.capture.pending = Some((scope, Instant::now() + settle));
-                ctx.request_repaint_after(settle);
-            }
-            result
+            )
         } else if self.capture.other.is_some() && self.capture.tray_minimized {
             host::HiddenViewer::prepare(frame, ctx, false, true)
         } else {
             return;
         };
         match guard {
-            Ok(guard) => self.capture.temporarily_hidden = guard,
+            Ok(guard) => {
+                self.capture.temporarily_hidden = guard;
+                if let Some((scope, _)) = self.capture.pending {
+                    self.capture.start_shot(ctx, scope);
+                }
+            }
             Err(e) => {
                 self.capture.pending = None;
                 self.capture.other = None;
@@ -603,6 +675,17 @@ impl ImageApp {
 #[cfg(test)]
 mod preference_tests {
     use super::*;
+
+    #[test]
+    fn immediate_capture_does_not_add_a_countdown_or_pad_a_timed_capture() {
+        let ctx = egui::Context::default();
+        for delay in [0, 3] {
+            let mut c = Capture::default();
+            c.schedule(&ctx, Scope::Pick, delay);
+            let deadline = c.pending.unwrap().1;
+            assert!(deadline <= Instant::now() + Duration::from_secs(delay.into()));
+        }
+    }
 
     #[test]
     fn independent_profiles_never_register_a_conflicting_global_key_at_startup() {

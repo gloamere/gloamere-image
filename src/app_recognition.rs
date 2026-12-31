@@ -14,6 +14,42 @@ use controls::{Style, button};
 #[path = "recognition_ui/search.rs"]
 mod search;
 
+/// Drag across “素材” in the shared 1440 × 920 test image, then click
+/// the floating copy button. Only used in isolated viewer smoke tests.
+pub(super) fn selection_gesture(
+    rect: Rect,
+    popup: Option<Rect>,
+    step: u8,
+) -> Option<gloamere_ui_probe::Command> {
+    use gloamere_ui_probe::Command;
+    let at = |x: f32| rect.min + rect.size() * Vec2::new(x / 1440., 149. / 920.);
+    let start = at(377.);
+    let end = at(341.);
+    Some(match step {
+        0 => Command::MoveTo(start.x, start.y),
+        1 => Command::Pointer {
+            x: start.x,
+            y: start.y,
+            pressed: true,
+        },
+        2 => Command::MoveTo(end.x, end.y),
+        3 => Command::Pointer {
+            x: end.x,
+            y: end.y,
+            pressed: false,
+        },
+        _ => {
+            let popup = popup?;
+            let button = popup.left_center() + Vec2::new(56., 0.);
+            if step == 4 {
+                Command::MoveTo(button.x, button.y)
+            } else {
+                Command::ClickAt(button.x, button.y)
+            }
+        }
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Action {
     Text,
@@ -98,6 +134,8 @@ pub(super) struct Reader {
     notice: Option<(String, Instant)>,
     isolated: bool,
     copy_receipt: Option<(usize, [u32; 2])>,
+    copy_after_read: bool,
+    copied: bool,
     pub(super) popup: Option<Rect>,
 }
 
@@ -132,6 +170,18 @@ impl Reader {
         reader
     }
 
+    #[cfg(all(windows, test))]
+    pub(super) fn capture_fixture(source: Source, zone: Zone, text: &str) -> Self {
+        let mut reader = Self::inline_fixture(source);
+        reader.bounds = Some(zone);
+        reader.report = Some(Document::from_lines(vec![recognition::Line::plain(
+            text,
+            Zone::new(400, 220, 240, 42),
+        )]));
+        reader.format();
+        reader
+    }
+
     // Passive OCR must not steal image shortcuts or the first Escape.
     pub(super) fn owns_copy(&self) -> bool {
         self.active() && (!self.direct || self.selection.is_some())
@@ -154,6 +204,9 @@ impl Reader {
         self.flow.hit(q.x, q.y).is_some()
     }
     pub(super) fn start_direct(&mut self, pixels: Source, isolated: bool) {
+        self.start_direct_in(pixels, None, isolated);
+    }
+    pub(super) fn start_direct_in(&mut self, pixels: Source, bounds: Option<Zone>, isolated: bool) {
         *self = Self {
             pixels: Some(pixels),
             direct: true,
@@ -161,7 +214,34 @@ impl Reader {
             isolated,
             ..Default::default()
         };
-        self.request(Mode::Text, None);
+        self.request(Mode::Text, bounds);
+    }
+    #[cfg(windows)]
+    pub(super) fn reading_area(&self) -> Option<Zone> {
+        self.bounds.filter(|_| self.direct)
+    }
+    pub(super) fn copy_succeeded(&self) -> bool {
+        self.copied && self.notice.is_some()
+    }
+    #[cfg(windows)]
+    pub(super) fn pending(&self) -> bool {
+        self.task.is_some()
+    }
+    #[cfg(windows)]
+    pub(super) fn failed(&self) -> bool {
+        self.error.is_some()
+    }
+    pub(super) fn copy_recognized_text(&mut self) {
+        self.copied = false;
+        if self.busy() {
+            self.copy_after_read = true;
+        } else if let Some(error) = self.error.clone() {
+            self.notify(error);
+        } else if self.edited.trim().is_empty() {
+            self.notify("选区内没有识别到文字");
+        } else {
+            self.copy_text(self.edited.clone());
+        }
     }
     pub(super) fn panel_open(&self) -> bool {
         self.active() && !self.collapsed && !self.region
@@ -172,7 +252,7 @@ impl Reader {
     fn changed(&self) -> bool {
         self.edited != self.baseline
     }
-    fn has_text(&self) -> bool {
+    pub(super) fn has_text(&self) -> bool {
         !self.baseline.is_empty()
     }
     pub(super) fn busy(&self) -> bool {
@@ -280,6 +360,7 @@ impl Reader {
             self.other_tab = None;
         }
         self.mode = Some(mode);
+        self.copy_after_read = false;
         self.bounds = bounds;
         self.region = false;
         self.clear_selection();
@@ -349,6 +430,7 @@ impl Reader {
         self.refresh_matches();
     }
     fn notify(&mut self, message: impl Into<String>) {
+        self.copied = false;
         self.notice = Some((message.into(), Instant::now() + Duration::from_millis(2200)));
     }
     pub(super) fn poll(&mut self, ctx: &egui::Context) {
@@ -377,9 +459,15 @@ impl Reader {
                 self.report = Some(doc);
                 self.format();
             }
-            Ok(Output::Copied(msg)) => self.notify(msg),
+            Ok(Output::Copied(msg)) => {
+                self.notify(msg);
+                self.copied = true;
+            }
             Err(e) if reading => self.error = Some(e.to_string()),
             Err(e) => self.notify(e.to_string()),
+        }
+        if reading && std::mem::take(&mut self.copy_after_read) {
+            self.copy_recognized_text();
         }
         ctx.request_repaint();
     }
@@ -416,11 +504,10 @@ impl Reader {
         let count = text.chars().count();
         let message = format!("已复制 {count} 个字符");
         if self.isolated {
-            if self.direct {
-                self.copied_for_test = Some(text);
-            }
+            self.copied_for_test = Some(text);
             self.copy_receipt = Some((count, [0, 0]));
             self.notify(message);
+            self.copied = true;
             return;
         }
         self.launch(false, move |cancel| {

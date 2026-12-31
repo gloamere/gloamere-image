@@ -2,6 +2,41 @@
 use super::*;
 use light_image_tool::recognition::Zone;
 
+/// The cursor may already be elsewhere when a complete press / move /
+/// release sequence first reaches the UI thread.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PrimaryButtons {
+    pub press: Option<Pos2>,
+    pub release: Option<Pos2>,
+    pub modifiers: egui::Modifiers,
+}
+impl PrimaryButtons {
+    pub fn read(input: &egui::InputState) -> Self {
+        let mut buttons = Self {
+            modifiers: input.modifiers,
+            ..Self::default()
+        };
+        for event in &input.events {
+            if let egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pos,
+                pressed,
+                modifiers,
+            } = event
+            {
+                if *pressed {
+                    buttons.press = Some(*pos);
+                    buttons.release = None;
+                } else {
+                    buttons.release = Some(*pos);
+                }
+                buttons.modifiers = *modifiers;
+            }
+        }
+        buttons
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Map {
     pub(super) rect: Rect,

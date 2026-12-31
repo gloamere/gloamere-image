@@ -85,7 +85,7 @@ impl Board {
     }
 }
 
-pub(super) fn icon(p: &egui::Painter, center: Pos2, tool: Tool, color: Color32) {
+pub(in crate::app) fn icon(p: &egui::Painter, center: Pos2, tool: Tool, color: Color32) {
     let at = |x: f32, y: f32| center + Vec2::new(x, y);
     let stroke = Stroke::new(1.65, color);
     let segment = |a: (f32, f32), b: (f32, f32)| {

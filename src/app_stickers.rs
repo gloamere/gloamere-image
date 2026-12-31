@@ -467,7 +467,6 @@ impl Stickers {
     // Replay a reverse drag across the fixture title and click its floating
     // copy button. Isolated runs discard all OS input, including clipboard keys.
     pub(super) fn selection_smoke_input(&self, input: &mut egui::RawInput) {
-        use gloamere_ui_probe::Command;
         let Some(pin) = self.stickers.iter().find(|pin| pin.id == input.viewport_id) else {
             return;
         };
@@ -485,31 +484,8 @@ impl Stickers {
         let Some(step) = smoke.selection_step else {
             return;
         };
-        let at = |x: f32| rect.min + rect.size() * Vec2::new(x / 1440., 149. / 920.);
-        let start = at(377.);
-        let end = at(341.);
-        let command = match step {
-            0 => Command::MoveTo(start.x, start.y),
-            1 => Command::Pointer {
-                x: start.x,
-                y: start.y,
-                pressed: true,
-            },
-            2 => Command::MoveTo(end.x, end.y),
-            3 => Command::Pointer {
-                x: end.x,
-                y: end.y,
-                pressed: false,
-            },
-            _ => {
-                let Some(popup) = popup else { return };
-                let button = popup.left_center() + Vec2::new(56., 0.);
-                if step == 4 {
-                    Command::MoveTo(button.x, button.y)
-                } else {
-                    Command::ClickAt(button.x, button.y)
-                }
-            }
+        let Some(command) = crate::app::recognition_ui::selection_gesture(rect, popup, step) else {
+            return;
         };
         if let Ok(events) = gloamere_ui_probe::input::events(&command, None) {
             input.events.extend(events);

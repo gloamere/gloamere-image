@@ -2848,6 +2848,10 @@ impl eframe::App for ImageApp {
             if smoke.sticker_select_smoke {
                 self.stickers.selection_smoke_input(input);
             }
+            #[cfg(windows)]
+            if let Some(preview) = &mut self.capture.overlay_preview {
+                preview.input(ctx, input);
+            }
         }
         #[cfg(windows)]
         self.probe_raw_input(ctx, input);
@@ -3006,6 +3010,10 @@ impl eframe::App for ImageApp {
                 #[cfg(windows)]
                 if let Some(report_item) = self.capture.screenshot_report() {
                     report["screen_pin"] = report_item;
+                }
+                #[cfg(windows)]
+                if let Some(preview) = &self.capture.overlay_preview {
+                    report["selection"] = preview.report();
                 }
                 #[cfg(windows)]
                 if let Some(state) = &self.capture.tray_probe {
@@ -3340,7 +3348,10 @@ impl eframe::App for ImageApp {
                 #[cfg(windows)]
                 "pin-limit" => self.preview_pin_limit(&ctx),
                 #[cfg(windows)]
-                "overlay" | "overlay-mark" | "overlay-brush" | "lens" => (),
+                "overlay" | "overlay-mark" | "overlay-brush" | "lens" | "overlay-text"
+                | "overlay-copy" | "overlay-codes" | "overlay-no-code" => {
+                    self.preview_overlay(&ctx, &name)
+                }
                 "detail" => self.actual_pixels(),
                 "sticker-menu" | "roll" | "roll-x" | "formats" => (),
                 "brush" => self.open_brush(),
@@ -3367,7 +3378,11 @@ impl eframe::App for ImageApp {
         }
         self.dialogs(&ctx);
         #[cfg(windows)]
-        self.overlay_smoke(&ctx);
+        if let Some(preview) = &mut self.capture.overlay_preview
+            && let Err(error) = preview.show(&ctx)
+        {
+            self.error = Some(error.to_string());
+        }
         #[cfg(windows)]
         self.scroll_smoke(&ctx);
         self.window_edges(&ctx);
@@ -3418,6 +3433,11 @@ impl eframe::App for ImageApp {
                     || self.error.is_some();
                 #[cfg(windows)]
                 let detail_ready = detail_ready
+                    && self
+                        .capture
+                        .overlay_preview
+                        .as_ref()
+                        .is_none_or(|preview| preview.settled())
                     && !self.capture.gallery_loading()
                     && (smoke.tool.as_deref() != Some("tray") || !self.capture.tray_minimized)
                     && (smoke.tool.as_deref() != Some("native-pin") || !self.capture.busy());

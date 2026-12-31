@@ -177,8 +177,8 @@ impl Capture {
         ui.checkbox(&mut o.snap, "自动选择鼠标下的窗口");
         ui.checkbox(&mut o.hide_viewer, "截图时临时隐藏看图窗口")
             .on_hover_text("结束或取消后自动恢复。如需截取当前图片，可取消勾选。");
-        ui.checkbox(&mut o.pick_text, "贴图后在本机识别文字，直接拖选复制")
-            .on_hover_text("仅在本机识别，Alt 拖动贴图");
+        ui.checkbox(&mut o.pick_text, "在截图选区和贴图上直接拖选文字")
+            .on_hover_text("选区停稳后在本机识别。按住 Alt 拖动可移动选区或贴图。");
         ui.horizontal(|ui| {
             ui.label("延时截图");
             ui.add(

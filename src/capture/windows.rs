@@ -114,6 +114,15 @@ pub fn desktop() -> Result<Desktop> {
     })
 }
 
+/// Wait for this process's previous window changes, off the UI thread.
+pub fn wait_for_compositor() -> Result<()> {
+    // SAFETY: DwmFlush takes no arguments and retains no references.
+    if unsafe { DwmFlush() } < 0 {
+        return Err(ToolError::Invalid("桌面画面还未就绪，请重试截图".into()));
+    }
+    Ok(())
+}
+
 pub fn grab(b: Bounds) -> Result<Pixels> {
     let _dpi = Dpi::physical()?;
     // The desktop DC is acquired and released by the same calling thread.
@@ -171,7 +180,10 @@ unsafe fn copy_area(screen: HDC, b: Bounds) -> Result<Pixels> {
             }
             if copied {
                 // Top-down 32bpp DIB has a DWORD-aligned stride with no padding.
-                std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), img.as_mut_ptr(), bytes as usize);
+                let src = std::slice::from_raw_parts(ptr.cast::<[u8; 4]>(), bytes as usize / 4);
+                for (out, &[b, g, r, _]) in img.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                    *out = [r, g, b, 255];
+                }
             }
             copied
         };
@@ -187,10 +199,6 @@ unsafe fn copy_area(screen: HDC, b: Bounds) -> Result<Pixels> {
             ));
         }
     }
-    for p in img.pixels_mut() {
-        p.0.swap(0, 2);
-        p[3] = 255;
-    }
     Pixels::from_reserved(img, &mut permit)
 }
 
@@ -205,6 +213,64 @@ fn own_window(name: &str) -> Option<HWND> {
             && pid == std::process::id())
         .then_some(hwnd)
     }
+}
+
+// Hide only this process's picker. The viewer stays in its existing capture
+// state. Always restore on early returns, including a changed monitor layout.
+struct HiddenPicker(HWND);
+
+impl HiddenPicker {
+    fn set(hwnd: HWND, hide: bool) -> bool {
+        let flag = i32::from(hide);
+        // SAFETY: the window was checked against this process. DWM copies
+        // the BOOL synchronously and does not retain its address.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK as u32,
+                (&flag as *const i32).cast(),
+                size_of::<i32>() as u32,
+            ) == 0
+        }
+    }
+}
+
+impl Drop for HiddenPicker {
+    fn drop(&mut self) {
+        Self::set(self.0, false);
+    }
+}
+
+pub fn refresh_picker(name: &str, base: Bounds, screens: &[Bounds]) -> Result<(Desktop, Pixels)> {
+    let hwnd = own_window(name).ok_or_else(|| ToolError::Invalid("截图窗口已关闭".into()))?;
+    if !HiddenPicker::set(hwnd, true) {
+        return Err(ToolError::Invalid(
+            "无法隐藏截图工具栏，已保留原画面".into(),
+        ));
+    }
+    let _hidden = HiddenPicker(hwnd);
+    wait_for_compositor()?;
+    let mut state = 0u32;
+    // SAFETY: DWMWA_CLOAKED returns a single DWORD.
+    let hidden = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&mut state as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        ) == 0
+            && state & DWM_CLOAKED_APP != 0
+    };
+    if !hidden {
+        return Err(ToolError::Invalid(
+            "无法确认窗口已隐藏，已保留原画面".into(),
+        ));
+    }
+    let next = desktop()?;
+    if next.screens.len() != screens.len() || !next.screens.iter().all(|s| screens.contains(s)) {
+        return Err(ToolError::Invalid("显示器布局已变化，请重新截图".into()));
+    }
+    Ok((next, grab(base)?))
 }
 
 /// The controller may overlap a full-screen scroll target. Older Windows
@@ -273,24 +339,74 @@ pub fn scroll(
     Ok(true)
 }
 
-/// Correct the logical sizing done by winit when the overlay spans monitors with different scales.
+// A borderless winit window with a DWM shadow can have its client origin
+// one row below the outside edge, even when both rectangles have equal size.
+// Keep the last pixel inside the window as well as inside its client area.
+fn overlay_frame(target: Bounds, outer: Bounds, client: Bounds) -> Option<Bounds> {
+    let axis = |start: i32, size: u32, frame: i32, total: u32, origin: i32, inner: u32| {
+        let inset = u32::try_from(origin.checked_sub(frame)?).ok()?;
+        let extra = inset.max(total.saturating_sub(inner));
+        let size = size.checked_add(extra)?;
+        let start = start.checked_sub_unsigned(inset)?;
+        (size <= i32::MAX as u32).then_some((start, size))
+    };
+    let (x, w) = axis(target.x, target.w, outer.x, outer.w, client.x, client.w)?;
+    let (y, h) = axis(target.y, target.h, outer.y, outer.h, client.y, client.h)?;
+    Some(Bounds { x, y, w, h })
+}
+
+/// An early paint on a still-hidden native window isn't a presented frame.
+pub fn overlay_visible(name: &str) -> bool {
+    own_window(name).is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd) != 0 })
+}
+
+/// Align the client with physical desktop pixels before presenting the picker.
 pub fn place_overlay(name: &str, b: Bounds) -> Result<bool> {
     let _dpi = Dpi::physical()?;
     let Some(hwnd) = own_window(name) else {
         return Ok(false);
     };
+    // SAFETY: own_window restricts these calls to our picker. All output
+    // pointers refer to live stack storage for the synchronous Win32 calls.
     unsafe {
-        let mut r = RECT::default();
-        if GetWindowRect(hwnd, &mut r) != 0 && bounds(r) == b {
+        if IsWindowVisible(hwnd) == 0 {
+            // Disable only this window's zoom/fade. A compositor without
+            // transition control can still display the screenshot.
+            let disabled = 1i32;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                (&disabled as *const i32).cast(),
+                size_of::<i32>() as u32,
+            );
+        }
+        let mut outside = RECT::default();
+        let mut inside = RECT::default();
+        let mut origin = POINT::default();
+        if GetWindowRect(hwnd, &mut outside) == 0
+            || GetClientRect(hwnd, &mut inside) == 0
+            || ClientToScreen(hwnd, &mut origin) == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let outer = bounds(outside);
+        let client = Bounds {
+            x: origin.x,
+            y: origin.y,
+            ..bounds(inside)
+        };
+        let rect = overlay_frame(b, outer, client)
+            .ok_or_else(|| ToolError::Invalid("截图窗口的坐标超出范围".into()))?;
+        if outer == rect {
             return Ok(true);
         }
         if SetWindowPos(
             hwnd,
             HWND_TOPMOST,
-            b.x,
-            b.y,
-            b.w as i32,
-            b.h as i32,
+            rect.x,
+            rect.y,
+            rect.w as i32,
+            rect.h as i32,
             SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         ) == 0
         {
@@ -486,6 +602,45 @@ mod tests {
         }
     }
     #[test]
+    fn overlay_compensates_shadow_inset_without_losing_the_bottom_row() {
+        let area = Bounds {
+            x: -2560,
+            y: -48,
+            w: 2560,
+            h: 1440,
+        };
+        let client = Bounds {
+            y: area.y + 1,
+            ..area
+        };
+        let frame = overlay_frame(area, area, client).unwrap();
+        assert_eq!(
+            frame,
+            Bounds {
+                y: -49,
+                h: 1441,
+                ..area
+            }
+        );
+        assert_eq!(frame.y + 1, area.y);
+        assert_eq!(frame.y + frame.h as i32, area.y + area.h as i32);
+        let placed_client = Bounds { y: area.y, ..frame };
+        assert_eq!(overlay_frame(area, frame, placed_client), Some(frame));
+        assert_eq!(overlay_frame(area, area, area), Some(area));
+        assert!(
+            overlay_frame(
+                Bounds {
+                    y: i32::MIN,
+                    ..area
+                },
+                area,
+                client
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn native_overlay_placement_only_accepts_our_owned_hidden_window() {
         let name = format!("gloamere-capture-test-{}", std::process::id());
         let title: Vec<u16> = name.encode_utf16().chain([0]).collect();
@@ -495,7 +650,7 @@ mod tests {
                 WS_EX_TOOLWINDOW,
                 windows_sys::w!("STATIC"),
                 title.as_ptr(),
-                WS_POPUP,
+                WS_POPUP | WS_BORDER,
                 10,
                 10,
                 70,
@@ -514,12 +669,22 @@ mod tests {
             };
             let first = place_overlay(&name, bounds);
             let second = place_overlay(&name, bounds);
-            let shown = IsWindowVisible(hwnd);
+            let mut origin = POINT::default();
+            let mut client = RECT::default();
+            let aligned = ClientToScreen(hwnd, &mut origin) != 0
+                && GetClientRect(hwnd, &mut client) != 0
+                && [origin.x, origin.y] == [bounds.x, bounds.y]
+                && [client.right, client.bottom] == [bounds.w as i32, bounds.h as i32];
+            let shown = overlay_visible(&name);
             let excluded = exclude_scroll_controls(&name);
             DestroyWindow(hwnd);
             assert!(!first.unwrap());
             assert!(second.unwrap());
-            assert_eq!(shown, 0);
+            assert!(
+                aligned,
+                "the client area, including its last row, must match the desktop"
+            );
+            assert!(!shown);
             eprintln!("Windows scroll controller supports display exclusion = {excluded}");
         }
     }

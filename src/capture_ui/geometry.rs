@@ -11,6 +11,7 @@ struct Drag {
     kind: Hit,
     at: Pos2,
     initial: Zone,
+    moved: bool,
 }
 #[derive(Default)]
 pub(super) struct Selection {
@@ -70,6 +71,10 @@ impl Selection {
     pub fn active(&self) -> bool {
         self.drag.is_some()
     }
+    pub fn inside(&self, map: Map, pos: Pos2) -> bool {
+        self.zone
+            .is_some_and(|z| hit(map.project(z), pos) == Hit::Move)
+    }
     pub fn key(&mut self, ctx: &egui::Context, size: [u32; 2]) {
         let Some(r) = self.zone else { return };
         ctx.input(|i| {
@@ -99,9 +104,13 @@ impl Selection {
         map: Map,
         hover: Option<Zone>,
         outside_tools: bool,
+        buttons: PrimaryButtons,
     ) {
         let ctx = ui.ctx();
-        let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) else {
+        let Some(pos) = buttons
+            .release
+            .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+        else {
             return;
         };
         let kind = |p| {
@@ -119,24 +128,55 @@ impl Selection {
                 _ => egui::CursorIcon::Crosshair,
             });
         }
-        if outside_tools && r.drag_started_by(egui::PointerButton::Primary) {
-            let origin = ctx.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+        let down = ctx.input(|i| i.pointer.primary_down());
+        let shift = buttons.modifiers.shift;
+        if let Some(origin) = buttons
+            .press
+            .filter(|p| outside_tools && map.rect.contains(*p))
+        {
             self.drag = Some(Drag {
                 kind: kind(origin),
                 at: map.point(origin),
                 initial: self.zone.unwrap_or(Zone::new(0, 0, 1, 1)),
+                moved: false,
             });
         }
-        if let Some(d) = self.drag {
-            self.zone = if d.kind == Hit::New {
-                map.region(d.at, map.point(pos))
-            } else {
-                Some(adjusted(d.initial, map.size, d.kind, map.point(pos) - d.at))
-            };
-        } else if outside_tools && r.clicked() && kind(pos) == Hit::New {
-            self.zone = hover;
+        if let Some(d) = &mut self.drag {
+            let mut delta = map.point(buttons.release.unwrap_or(pos)) - d.at;
+            d.moved |= delta.abs().max_elem() >= 2.;
+            if d.moved {
+                if shift && d.kind == Hit::Move {
+                    if delta.x.abs() >= delta.y.abs() {
+                        delta.y = 0.;
+                    } else {
+                        delta.x = 0.;
+                    }
+                }
+                let mut start = d.at;
+                if shift && d.kind == Hit::New {
+                    let max = Vec2::new(map.size[0] as f32, map.size[1] as f32);
+                    start =
+                        Pos2::new(d.at.x.round(), d.at.y.round()).clamp(Pos2::ZERO, max.to_pos2());
+                    let room = |i| {
+                        if delta[i] < 0. {
+                            start[i]
+                        } else {
+                            max[i] - start[i]
+                        }
+                    };
+                    let side = delta.abs().max_elem().round().min(room(0)).min(room(1));
+                    delta = Vec2::new(side.copysign(delta.x), side.copysign(delta.y));
+                }
+                self.zone = if d.kind == Hit::New {
+                    map.region(start, start + delta)
+                } else {
+                    Some(adjusted(d.initial, map.size, d.kind, delta))
+                };
+            } else if buttons.release.is_some() && d.kind == Hit::New {
+                self.zone = hover;
+            }
         }
-        if !ctx.input(|i| i.pointer.primary_down()) {
+        if !down {
             self.drag = None;
         }
     }

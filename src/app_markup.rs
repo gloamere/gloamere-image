@@ -3,6 +3,8 @@
 use super::*;
 #[path = "markup/icons.rs"]
 mod icons;
+#[cfg(windows)]
+pub(super) use icons::icon as tool_icon;
 #[path = "markup/number.rs"]
 mod number;
 #[path = "markup/preview.rs"]
@@ -291,6 +293,14 @@ impl Board {
                 && self.undo.len() > 1
         {
             self.undo.remove(0);
+        }
+    }
+    #[cfg(windows)]
+    pub(super) fn can_undo(&self, redo: bool) -> bool {
+        if redo {
+            !self.redo.is_empty()
+        } else {
+            !self.undo.is_empty()
         }
     }
     pub fn undo(&mut self, redo: bool) {

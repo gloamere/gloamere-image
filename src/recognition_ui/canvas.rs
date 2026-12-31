@@ -1,7 +1,7 @@
 use super::*;
 use egui::{Align, Align2, CursorIcon, FontId, PointerButton, Stroke, StrokeKind, Ui};
 
-use crate::app::selection::{Map, popup_rect, shade};
+use crate::app::selection::{Map, PrimaryButtons, popup_rect, shade};
 
 // A sticker's transparent viewport covers the work area. The native window
 // clips out everything except the image and one additional control surface.
@@ -91,19 +91,31 @@ impl Reader {
         {
             return;
         }
-        let pointer = ui.input(|i| i.pointer.latest_pos());
-        let over_panel = pointer.is_some_and(|p| previous.is_some_and(|panel| panel.contains(p)));
-        let input = enabled && !ui.input(|i| i.modifiers.alt) && !over_panel;
+        let buttons = ui.input(PrimaryButtons::read);
+        let pointer = buttons
+            .release
+            .or_else(|| ui.input(|i| i.pointer.latest_pos()));
+        let over_panel = buttons
+            .press
+            .or(pointer)
+            .is_some_and(|p| previous.is_some_and(|panel| panel.contains(p)));
+        let input = enabled && !buttons.modifiers.alt && !over_panel;
         let painter = ui.painter_at(view.intersect(rect));
         let p = app_theme::palette(ui.ctx());
         let accent = Color32::from_rgb(10, 163, 134);
         let hover = pointer
             .filter(|pos| input && response.hovered() && rect.contains(*pos))
             .map(|pos| map.point(pos));
-        let clicked = input && response.clicked_by(PointerButton::Primary);
-        let started = input && response.drag_started_by(PointerButton::Primary);
-        let origin = ui
-            .input(|i| i.pointer.press_origin())
+        let sweep = self.direct
+            && buttons
+                .press
+                .zip(buttons.release)
+                .is_some_and(|(a, b)| rect.contains(a) && a.distance(b) >= 2.);
+        let clicked = input && !sweep && response.clicked_by(PointerButton::Primary);
+        let started = input && (sweep || response.drag_started_by(PointerButton::Primary));
+        let origin = buttons
+            .press
+            .or_else(|| ui.input(|i| i.pointer.press_origin()))
             .filter(|pos| rect.contains(*pos))
             .map(|pos| map.point(pos));
         let down = ui.input(|i| i.pointer.primary_down());
@@ -169,7 +181,9 @@ impl Reader {
                 }
             }
         } else {
-            if let Some(r) = self.bounds {
+            if let Some(r) = self.bounds
+                && !self.direct
+            {
                 painter.rect_stroke(
                     map.project(r),
                     2.,
@@ -265,7 +279,19 @@ impl Reader {
                         && enabled
                         && !response.dragged_by(PointerButton::Primary)
                     {
-                        let popup = text_tools_rect(view, a, |candidate| {
+                        let mut anchor = a;
+                        if self.direct
+                            && let Some(zone) = self.bounds
+                        {
+                            let region = map.project(zone);
+                            if region.bottom() - a.bottom() < 48. {
+                                anchor.max.y = region.bottom();
+                            }
+                            if a.top() - region.top() < 48. {
+                                anchor.min.y = region.top();
+                            }
+                        }
+                        let popup = text_tools_rect(view, anchor, |candidate| {
                             self.direct
                                 && self
                                     .flow
@@ -340,6 +366,15 @@ impl Reader {
                 }
             }
         }
+        if sticker
+            && self.collapsed
+            && self.mode == Some(Mode::Codes)
+            && !self.region
+            && view.width() >= 260.
+        {
+            self.code_summary(ui, view, area);
+            return;
+        }
         if sticker && self.panel_open() {
             let panel = sticker_panel(view, area);
             self.popup = Some(panel);
@@ -367,7 +402,7 @@ impl Reader {
             self.mini(ui, view, sticker.then_some(area));
         }
         if let Some((message, _)) = &self.notice
-            && (!self.panel_open() || area.height() < 440.)
+            && (!self.panel_open() || !sticker && area.height() < 440.)
         {
             let painter = ui.painter_at(area);
             let center = area.center_bottom() - Vec2::new(0., 25.);
@@ -433,6 +468,106 @@ impl Reader {
             .clicked()
         {
             self.close();
+        }
+    }
+
+    fn code_summary(&mut self, ui: &mut Ui, view: Rect, area: Rect) {
+        let codes = self.report.as_ref().map_or(&[][..], |doc| &doc.codes[..]);
+        let code = codes.get(self.code_index);
+        let title = match code {
+            Some(item) if codes.len() > 1 => {
+                format!("{}  {}/{}", item.format, self.code_index + 1, codes.len())
+            }
+            Some(item) => item.format.clone(),
+            None if self.busy() => "正在识别…".into(),
+            None if self.error.is_some() => "识别未完成".into(),
+            None => "未发现二维码或条码".into(),
+        };
+        let rect = popup_rect(view, area, 332., if code.is_some() { 74. } else { 42. });
+        self.popup = Some(rect);
+        let mut surface = surface(ui, rect, "code-summary");
+        let row = Rect::from_min_size(
+            rect.min + Vec2::splat(6.),
+            Vec2::new(rect.width() - 12., 30.),
+        );
+        let mut bar = surface.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row)
+                .layout(egui::Layout::left_to_right(Align::Center)),
+        );
+        let next = codes.len() > 1 && row.width() >= 300.;
+        let width =
+            row.width() - 34. - if code.is_some() { 76. } else { 0. } - if next { 34. } else { 0. };
+        let expand = button(
+            &mut bar,
+            "code-more",
+            &title,
+            Some(Icon::Qr),
+            Style::Quiet,
+            width,
+        )
+        .on_hover_text("展开完整结果")
+        .clicked();
+        let advance = next
+            && button(
+                &mut bar,
+                "code-next",
+                "",
+                Some(Icon::Next),
+                Style::Quiet,
+                30.,
+            )
+            .on_hover_text("下一个")
+            .clicked();
+        let copied = self.copy_succeeded();
+        let copy = code.is_some()
+            && button(
+                &mut bar,
+                "copy-code",
+                if copied { "已复制" } else { "复制" },
+                (!copied).then_some(Icon::Copy),
+                Style::Main,
+                72.,
+            )
+            .on_hover_text("复制内容  Ctrl+C")
+            .clicked();
+        let close = button(
+            &mut bar,
+            "close-code",
+            "",
+            Some(Icon::Close),
+            Style::Quiet,
+            30.,
+        )
+        .on_hover_text("返回截图  Esc")
+        .clicked();
+        if let Some(item) = code {
+            let p = app_theme::palette(ui.ctx());
+            let (value, color) = self
+                .notice
+                .as_ref()
+                .filter(|_| !copied)
+                .map_or((&item.value, p.text), |(message, _)| (message, p.error));
+            let content = Rect::from_min_max(
+                rect.min + Vec2::new(14., 40.),
+                rect.max - Vec2::new(14., 7.),
+            );
+            surface.place(
+                content,
+                egui::Label::new(egui::RichText::new(value).size(14.).color(color))
+                    .truncate()
+                    .selectable(false),
+            );
+        }
+        if close {
+            self.close();
+        } else if expand {
+            self.collapsed = false;
+        } else if advance {
+            self.code_index = (self.code_index + 1) % codes.len();
+            self.notice = None;
+        } else if copy {
+            self.copy();
         }
     }
 

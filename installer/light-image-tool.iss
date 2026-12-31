@@ -16,7 +16,7 @@
 #endif
 #define ProductId "9CCB6F43-7782-4F69-9E91-67C6D144737B"
 #ifndef ProductVersion
-  #define ProductVersion "1.0.1"
+  #define ProductVersion "1.0.2"
 #endif
 #define ProductExe "gloamere-image.exe"
 #define ProductWorker "runtime\gloamere-image-worker.exe"

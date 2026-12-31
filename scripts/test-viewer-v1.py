@@ -21,7 +21,8 @@ LAYERS = ("compare", "wipe", "blend", "diff")
 CASES = tuple("""
     main main.dark main.smallhigh fallback idle more more.smallhigh capture capture.dark capture.smallhigh
     capture-history capture-history.dark capture-history.smallhigh capture-settings capture-settings.smallhigh
-    overlay overlay-mark overlay-mark.dark overlay-mark.smallhigh lens lens.dark
+    overlay overlay.smallhigh overlay-mark overlay-mark.dark overlay-mark.smallhigh lens lens.dark
+    overlay-text overlay-text.highdark overlay-copy overlay-codes overlay-codes.smallhigh overlay-no-code.smallhighdark
     brush brush.smallhighdark overlay-brush overlay-brush.smallhighdark
     roll roll.dark roll.smallhigh roll-x native-pin native-pin.highdark pin-limit pin-limit.smallhigh
     sticker sticker-menu sticker-menu.highdark sticker-read sticker-read.dark sticker-select sticker-select.highdark
@@ -345,6 +346,26 @@ def run(exe, root, inputs, case):
         x1, _, x2, _ = report["canvas"]["image_rect"]
         with Image.open(out / "window.png") as image:
             require((x2 - x1) * report["ui_scale"] < image.width - 218, "Brush panel is clipped")
+    if tool == "overlay-no-code":
+        selection = report["selection"]
+        reader = selection["reader"]
+        require(reader["open"] and not reader["pending"] and not reader["error"], selection)
+        require(not reader["codes"] and not reader["receipt"] and selection["steps"] == 2, selection)
+    if tool in ("overlay-text", "overlay-copy", "overlay-codes"):
+        selection = report["selection"]
+        reader = selection["reader"]
+        expected = {
+            "overlay-text": "素材", "overlay-copy": "图片素材清单", "overlay-codes": "Gloamere-选区-2026",
+        }[tool]
+        require(not reader["error"] and not reader["pending"], selection)
+        require(reader["isolated_sha256"] == hashlib.sha256(expected.encode()).hexdigest(), selection)
+        require(selection["finished"] == (tool == "overlay-copy"), selection)
+        if tool == "overlay-codes":
+            require(reader["codes"] == 1 and not reader["panel"] and selection["steps"] == 4, selection)
+        else:
+            require(reader["direct"] and not reader["panel"], selection)
+            require(reader["bounds"] == selection["area"] == {"x": 232, "y": 98, "w": 316, "h": 104}, selection)
+            require(reader["chars"] == 6, selection)
     if tool in ("overlay", "overlay-mark", "overlay-brush"):
         with Image.open(out / "window.png") as image:
             colors = image.convert("RGB").getcolors(image.width * image.height)
